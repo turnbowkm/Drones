@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<title>DJI Waypoint Planner</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,sans-serif;font-size:14px;color:#111;background:#f0f0f0;height:100vh;display:flex;flex-direction:column}
+h1{font-size:15px;font-weight:500;padding:0 12px;white-space:nowrap}
+.app{display:flex;flex-direction:column;flex:1;min-height:0;border:1px solid #ddd;border-radius:10px;overflow:hidden;margin:12px;background:#fff;box-shadow:0 2px 8px rgba(0,0,0,0.08)}
+.toolbar{display:flex;align-items:center;gap:8px;padding:8px 12px;background:#fff;border-bottom:1px solid #e5e5e5;flex-wrap:wrap}
+.toolbar-label{font-size:12px;color:#666;white-space:nowrap}
+.btn{padding:5px 12px;border:1px solid #ccc;border-radius:6px;background:#fff;color:#111;cursor:pointer;font-size:13px;white-space:nowrap}
+.btn:hover{background:#f5f5f5}
+.btn.active{background:#185FA5;color:#fff;border-color:#185FA5}
+.btn.success{background:#3B6D11;color:#fff;border-color:#3B6D11}
+.btn.danger{background:#993C1D;color:#fff;border-color:#993C1D}
+.sep{width:1px;height:20px;background:#e5e5e5;flex-shrink:0}
+.main{display:flex;flex:1;min-height:0}
+#map{flex:1;min-height:0}
+.sidebar{width:230px;flex-shrink:0;display:flex;flex-direction:column;border-left:1px solid #e5e5e5;background:#fff;overflow-y:auto}
+.panel{padding:12px;border-bottom:1px solid #e5e5e5}
+.panel-title{font-size:11px;font-weight:500;color:#888;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:10px}
+.field{margin-bottom:10px}
+.field label{display:block;font-size:12px;color:#666;margin-bottom:3px}
+.field input,.field select{width:100%;padding:5px 8px;border:1px solid #ccc;border-radius:6px;font-size:13px}
+.stats{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px}
+.stat{background:#f5f5f5;border-radius:6px;padding:8px;text-align:center}
+.stat-val{font-size:15px;font-weight:500}
+.stat-lbl{font-size:10px;color:#666;margin-top:1px}
+.status{padding:6px 12px;font-size:12px;color:#666;background:#f9f9f9;border-top:1px solid #e5e5e5}
+.wp-list{max-height:120px;overflow-y:auto;border:1px solid #e5e5e5;border-radius:6px}
+.wp-row{display:flex;justify-content:space-between;padding:3px 8px;font-size:11px;border-bottom:1px solid #f0f0f0;font-family:monospace}
+.wp-row:last-child{border-bottom:none}
+.wp-row:nth-child(even){background:#f9f9f9}
+.export-btns{display:flex;flex-direction:column;gap:6px}
+.hint{font-size:11px;color:#888;line-height:1.5;margin-top:6px}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="toolbar">
+    <h1>DJI Waypoint Planner</h1>
+    <div class="sep"></div>
+    <span class="toolbar-label">Mode:</span>
+    <button class="btn active" id="btnDraw" onclick="setMode('draw')">✏ Draw polygon</button>
+    <button class="btn" id="btnPan" onclick="setMode('pan')">✋ Pan</button>
+    <div class="sep"></div>
+    <button class="btn" onclick="undoPoint()">↩ Undo</button>
+    <button class="btn danger" onclick="clearAll()">✕ Clear</button>
+    <div class="sep"></div>
+    <button class="btn success" onclick="generateGrid()">⚡ Generate grid</button>
+    <div class="sep"></div>
+    <span class="toolbar-label">Basemap:</span>
+    <select id="basemapSelect" onchange="switchBasemap(this.value)" style="padding:5px 8px;border:1px solid #ccc;border-radius:6px;font-size:13px;background:#fff;color:#111;cursor:pointer">
+      <option value="osm">OpenStreetMap</option>
+      <option value="satellite">Satellite (ESRI)</option>
+      <option value="topo">Topo (USGS)</option>
+      <option value="imagery">Imagery+Labels</option>
+      <option value="dark">Dark</option>
+    </select>
+  </div>
+  <div class="main">
+    <div id="map"></div>
+    <div class="sidebar">
+      <div class="panel">
+        <div class="panel-title">Flight parameters</div>
+        <div class="field"><label>Altitude (m AGL)</label><input type="number" id="altitude" value="80" min="10" max="500"/></div>
+        <div class="field"><label>Speed (m/s)</label><input type="number" id="speed" value="8" min="1" max="20" step="0.5"/></div>
+        <div class="field"><label>Line spacing (m)</label><input type="number" id="spacing" value="60" min="5" max="500" oninput="spacingToOverlap()"/></div>
+        <div class="field"><label>Camera FOV (°)</label><input type="number" id="fov" value="84" min="20" max="150" step="1" oninput="overlapToSpacing()"/></div>
+        <div class="field">
+          <label>Side overlap %</label>
+          <div style="display:flex;align-items:center;gap:6px">
+            <input type="range" id="sideOverlapRange" min="0" max="95" value="60" step="1" style="flex:1" oninput="syncOverlapSlider('side',this.value)"/>
+            <input type="number" id="sideOverlap" value="60" min="0" max="95" step="1" style="width:52px;padding:5px 6px;border:1px solid #ccc;border-radius:6px;font-size:13px" oninput="syncOverlapNumber('side',this.value)"/>
+            <span style="font-size:12px;color:#666">%</span>
+          </div>
+        </div>
+        <div class="field">
+          <label>Front overlap %</label>
+          <div style="display:flex;align-items:center;gap:6px">
+            <input type="range" id="frontOverlapRange" min="0" max="95" value="75" step="1" style="flex:1" oninput="syncOverlapSlider('front',this.value)"/>
+            <input type="number" id="frontOverlap" value="75" min="0" max="95" step="1" style="width:52px;padding:5px 6px;border:1px solid #ccc;border-radius:6px;font-size:13px" oninput="syncOverlapNumber('front',this.value)"/>
+            <span style="font-size:12px;color:#666">%</span>
+          </div>
+        </div>
+        <div class="field"><label>Heading (°) — sweep direction</label><input type="number" id="heading" value="0" min="0" max="179"/></div>
+        <div class="field"><label>Gimbal pitch</label><input type="number" id="gimbal" value="-90" min="-90" max="0"/></div>
+        <div class="field"><label>Waypoint action</label>
+          <select id="action">
+            <option value="TAKE_PHOTO">TAKE_PHOTO</option>
+            <option value="START_RECORD">START_RECORD</option>
+            <option value="NONE">NONE</option>
+          </select>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-title">Mission stats</div>
+        <div class="stats">
+          <div class="stat"><div class="stat-val" id="s-wpts">—</div><div class="stat-lbl">Waypoints</div></div>
+          <div class="stat"><div class="stat-val" id="s-dist">—</div><div class="stat-lbl">Distance km</div></div>
+          <div class="stat"><div class="stat-val" id="s-time">—</div><div class="stat-lbl">Est. min</div></div>
+          <div class="stat"><div class="stat-val" id="s-area">—</div><div class="stat-lbl">Area ha</div></div>
+          <div class="stat"><div class="stat-val" id="s-gsd">—</div><div class="stat-lbl">GSD cm/px</div></div>
+          <div class="stat"><div class="stat-val" id="s-swath">—</div><div class="stat-lbl">Swath m</div></div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-title">Waypoint list</div>
+        <div class="wp-list" id="wpList"><div style="padding:8px;font-size:11px;color:#888">Generate grid first</div></div>
+      </div>
+      <div class="panel">
+        <div class="panel-title">Export</div>
+        <div class="export-btns">
+          <button class="btn" onclick="exportCSV()">⬇ Download DJI CSV</button>
+          <button class="btn" onclick="exportKMZ()">⬇ Download KMZ</button>
+        </div>
+        <div class="hint">DJI Fly (Air 3S / RC 2): Create a dummy waypoint mission in DJI Fly first, then replace its KMZ at /Android/data/dji.go.v5/files/waypoint/[folder]/ with this file, keeping the original filename.</div>
+      </div>
+    </div>
+  </div>
+  <div class="status" id="status">Draw your survey polygon by clicking on the map. Click near the first point to close it.</div>
+</div>
+<script>
+const map = L.map('map').setView([37.742, -88.910], 13);
+
+const basemaps = {
+  osm: L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '© OpenStreetMap', maxZoom: 19
+  }),
+  satellite: L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+    attribution: '© Esri, Maxar, Earthstar Geographics', maxZoom: 19
+  }),
+  topo: L.tileLayer('https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}', {
+    attribution: '© USGS National Map', maxZoom: 16
+  }),
+  imagery: L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', {
+    attribution: '© Esri', maxZoom: 19, opacity: 0.85
+  }),
+  dark: L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+    attribution: '© OpenStreetMap © CARTO', maxZoom: 19
+  })
+};
+
+let currentBasemap = basemaps.osm.addTo(map);
+let imageryBase = null;
+
+function switchBasemap(key) {
+  if (imageryBase) { map.removeLayer(imageryBase); imageryBase = null; }
+  map.removeLayer(currentBasemap);
+  if (key === 'imagery') {
+    imageryBase = basemaps.satellite.addTo(map);
+    currentBasemap = basemaps.imagery.addTo(map);
+  } else {
+    currentBasemap = basemaps[key].addTo(map);
+  }
+}
+
+let mode='draw', polyPoints=[], polyLine=null, polyFill=null, closeLine=null;
+let gridLayer=null, waypointMarkers=L.layerGroup().addTo(map);
+let waypoints=[], markers=[];
+
+function setMode(m){
+  mode=m;
+  document.getElementById('btnDraw').classList.toggle('active',m==='draw');
+  document.getElementById('btnPan').classList.toggle('active',m==='pan');
+}
+
+map.on('click',function(e){
+  if(mode!=='draw') return;
+  const pt=[e.latlng.lat,e.latlng.lng];
+  if(polyPoints.length>2){
+    const first=polyPoints[0];
+    const dist=Math.sqrt(Math.pow(pt[0]-first[0],2)+Math.pow(pt[1]-first[1],2));
+    if(dist<0.0003){closePolygon();return;}
+  }
+  polyPoints.push(pt);
+  const m2=L.circleMarker(pt,{radius:5,color:'#185FA5',fillColor:'#378ADD',fillOpacity:1,weight:2}).addTo(map);
+  markers.push(m2);
+  updatePolyLine();
+  setStatus(`${polyPoints.length} vertices. Click near first point to close, or keep adding.`);
+});
+
+function updatePolyLine(){
+  if(polyLine) map.removeLayer(polyLine);
+  if(closeLine) map.removeLayer(closeLine);
+  if(polyPoints.length<2) return;
+  polyLine=L.polyline(polyPoints,{color:'#378ADD',weight:2,dashArray:'6 4'}).addTo(map);
+  if(polyPoints.length>2){
+    closeLine=L.polyline([polyPoints[polyPoints.length-1],polyPoints[0]],{color:'#378ADD',weight:1,dashArray:'3 5',opacity:0.5}).addTo(map);
+  }
+}
+
+function closePolygon(){
+  if(polyFill) map.removeLayer(polyFill);
+  if(closeLine){map.removeLayer(closeLine);closeLine=null;}
+  polyFill=L.polygon(polyPoints,{color:'#185FA5',fillColor:'#B5D4F4',fillOpacity:0.3,weight:2}).addTo(map);
+  mode='pan';
+  document.getElementById('btnDraw').classList.remove('active');
+  document.getElementById('btnPan').classList.add('active');
+  setStatus(`Polygon closed (${polyPoints.length} vertices). Adjust parameters and click Generate grid.`);
+}
+
+function undoPoint(){
+  if(!polyPoints.length) return;
+  polyPoints.pop();
+  const m2=markers.pop();
+  if(m2) map.removeLayer(m2);
+  updatePolyLine();
+  setStatus(`Removed last point. ${polyPoints.length} vertices remain.`);
+}
+
+function clearAll(){
+  polyPoints=[];
+  markers.forEach(m2=>map.removeLayer(m2));markers=[];
+  [polyLine,polyFill,closeLine].forEach(l=>{if(l)map.removeLayer(l)});
+  polyLine=polyFill=closeLine=null;
+  if(gridLayer){map.removeLayer(gridLayer);gridLayer=null;}
+  waypointMarkers.clearLayers();
+  waypoints=[];
+  setMode('draw');
+  resetStats();
+  setStatus('Cleared. Draw a new polygon by clicking on the map.');
+}
+
+function resetStats(){
+  ['s-wpts','s-dist','s-time','s-area','s-gsd','s-swath'].forEach(id=>document.getElementById(id).textContent='—');
+  document.getElementById('wpList').innerHTML='<div style="padding:8px;font-size:11px;color:#888">Generate grid first</div>';
+}
+
+// ── Overlap ↔ spacing helpers ─────────────────────────────────────────────────
+// swath width (m) = 2 * altitude * tan(FOV/2)
+function getSwath() {
+  const alt = parseFloat(document.getElementById('altitude').value) || 80;
+  const fov = parseFloat(document.getElementById('fov').value) || 84;
+  return 2 * alt * Math.tan((fov / 2) * Math.PI / 180);
+}
+
+function overlapToSpacing() {
+  const swath = getSwath();
+  const side = parseFloat(document.getElementById('sideOverlap').value) / 100;
+  const sp = Math.max(1, swath * (1 - side));
+  document.getElementById('spacing').value = sp.toFixed(1);
+}
+
+function spacingToOverlap() {
+  const swath = getSwath();
+  const sp = parseFloat(document.getElementById('spacing').value);
+  if (!sp || sp <= 0) return;
+  const side = Math.max(0, Math.min(95, (1 - sp / swath) * 100));
+  document.getElementById('sideOverlap').value = side.toFixed(1);
+  document.getElementById('sideOverlapRange').value = side.toFixed(1);
+}
+
+function syncOverlapSlider(type, val) {
+  document.getElementById(type + 'Overlap').value = val;
+  if (type === 'side') overlapToSpacing();
+}
+
+function syncOverlapNumber(type, val) {
+  const clamped = Math.max(0, Math.min(95, parseFloat(val) || 0));
+  document.getElementById(type + 'OverlapRange').value = clamped;
+  if (type === 'side') overlapToSpacing();
+}
+
+// When altitude changes, recalculate spacing from current overlap
+document.addEventListener('DOMContentLoaded', function() {
+  document.getElementById('altitude').addEventListener('input', overlapToSpacing);
+  overlapToSpacing(); // init
+});
+// ─────────────────────────────────────────────────────────────────────────────
+
+function setStatus(msg){document.getElementById('status').textContent=msg;}
+function metersToLat(m){return m/111320;}
+function metersToLon(m,lat){return m/(111320*Math.cos(lat*Math.PI/180));}
+function latToMeters(d){return d*111320;}
+function lonToMeters(d,lat){return d*111320*Math.cos(lat*Math.PI/180);}
+
+function polyArea(pts){
+  let a=0;
+  for(let i=0,j=pts.length-1;i<pts.length;j=i++){
+    const xi=lonToMeters(pts[i][1]-pts[0][1],pts[0][0]);
+    const yi=latToMeters(pts[i][0]-pts[0][0]);
+    const xj=lonToMeters(pts[j][1]-pts[0][1],pts[0][0]);
+    const yj=latToMeters(pts[j][0]-pts[0][0]);
+    a+=xi*yj-xj*yi;
+  }
+  return Math.abs(a/2)/10000;
+}
+
+function generateGrid(){
+  if(polyPoints.length<3){alert('Draw a polygon with at least 3 points first.');return;}
+  if(!polyFill) closePolygon();
+  const spacing=parseFloat(document.getElementById('spacing').value);
+  const altitude=parseFloat(document.getElementById('altitude').value);
+  const heading=parseFloat(document.getElementById('heading').value)*Math.PI/180;
+  const lats=polyPoints.map(p=>p[0]),lons=polyPoints.map(p=>p[1]);
+  const minLat=Math.min(...lats),maxLat=Math.max(...lats);
+  const minLon=Math.min(...lons),maxLon=Math.max(...lons);
+  const refLat=(minLat+maxLat)/2,refLon=(minLon+maxLon)/2;
+  const wM=lonToMeters(maxLon-minLon,refLat);
+  const hM=latToMeters(maxLat-minLat);
+  const diag=Math.sqrt(wM*wM+hM*hM)*1.2;
+  const perp=heading+Math.PI/2;
+  const nLines=Math.ceil(diag/spacing)+2;
+  const startOff=-(Math.floor(nLines/2))*spacing;
+  waypoints=[];
+  let reverse=false;
+  for(let i=0;i<nLines;i++){
+    const off=startOff+i*spacing;
+    const lcLon=refLon+metersToLon(off*Math.cos(perp),refLat);
+    const lcLat=refLat+metersToLat(off*Math.sin(perp));
+    const half=diag/2;
+    const lon1=lcLon+metersToLon(-half*Math.cos(heading),refLat);
+    const lat1=lcLat+metersToLat(-half*Math.sin(heading));
+    const lon2=lcLon+metersToLon(half*Math.cos(heading),refLat);
+    const lat2=lcLat+metersToLat(half*Math.sin(heading));
+    const pts=linePolyIntersect([lat1,lon1],[lat2,lon2],polyPoints);
+    if(!pts.length) continue;
+    pts.sort((a,b)=>(a[0]*Math.cos(heading)+a[1]*Math.sin(heading))-(b[0]*Math.cos(heading)+b[1]*Math.sin(heading)));
+    if(reverse) pts.reverse();
+    reverse=!reverse;
+    pts.forEach(p=>waypoints.push([p[0],p[1],altitude]));
+  }
+  if(!waypoints.length){alert('No waypoints generated. Try adjusting spacing or polygon size.');return;}
+  if(gridLayer) map.removeLayer(gridLayer);
+  waypointMarkers.clearLayers();
+  gridLayer=L.polyline(waypoints.map(w=>[w[0],w[1]]),{color:'#1D9E75',weight:2}).addTo(map);
+  waypoints.forEach((w,i)=>{
+    const dot=L.circleMarker([w[0],w[1]],{radius:4,color:'#0F6E56',fillColor:'#1D9E75',fillOpacity:1,weight:1.5});
+    dot.bindPopup(`WP${i+1}<br>Lat: ${w[0].toFixed(6)}<br>Lon: ${w[1].toFixed(6)}<br>Alt: ${w[2]} m`);
+    waypointMarkers.addLayer(dot);
+  });
+  let totalDist=0;
+  for(let i=1;i<waypoints.length;i++){
+    const dlat=latToMeters(waypoints[i][0]-waypoints[i-1][0]);
+    const dlon=lonToMeters(waypoints[i][1]-waypoints[i-1][1],waypoints[i][0]);
+    totalDist+=Math.sqrt(dlat*dlat+dlon*dlon);
+  }
+  const speed=parseFloat(document.getElementById('speed').value);
+  const timeMin=totalDist/speed/60;
+  const area=polyArea(polyPoints);
+  document.getElementById('s-wpts').textContent=waypoints.length;
+  document.getElementById('s-dist').textContent=(totalDist/1000).toFixed(2);
+  document.getElementById('s-time').textContent=timeMin.toFixed(1);
+  document.getElementById('s-area').textContent=area.toFixed(1);
+  // GSD and swath
+  const swath=getSwath();
+  // GSD (cm/px): approximate using FOV and a 4000px sensor width assumption
+  const sensorPx=4000;
+  const gsd=(swath/sensorPx)*100;
+  document.getElementById('s-gsd').textContent=gsd.toFixed(1);
+  document.getElementById('s-swath').textContent=swath.toFixed(0);
+  const wpList=document.getElementById('wpList');
+  wpList.innerHTML='';
+  waypoints.forEach((w,i)=>{
+    const row=document.createElement('div');
+    row.className='wp-row';
+    row.innerHTML=`<span>WP${i+1}</span><span>${w[0].toFixed(5)}</span><span>${w[1].toFixed(5)}</span>`;
+    wpList.appendChild(row);
+  });
+  setStatus(`Grid generated: ${waypoints.length} waypoints, ~${(totalDist/1000).toFixed(1)} km, ~${timeMin.toFixed(0)} min`);
+}
+
+function linePolyIntersect(p1,p2,polygon){
+  const pts=[];
+  const n=polygon.length;
+  for(let i=0,j=n-1;i<n;j=i++){
+    const ix=segIntersect(p1,p2,polygon[i],polygon[j]);
+    if(ix) pts.push(ix);
+  }
+  return pts;
+}
+
+function segIntersect(p1,p2,p3,p4){
+  const d1=[p2[0]-p1[0],p2[1]-p1[1]];
+  const d2=[p4[0]-p3[0],p4[1]-p3[1]];
+  const cross=d1[0]*d2[1]-d1[1]*d2[0];
+  if(Math.abs(cross)<1e-12) return null;
+  const t=((p3[0]-p1[0])*d2[1]-(p3[1]-p1[1])*d2[0])/cross;
+  const u=((p3[0]-p1[0])*d1[1]-(p3[1]-p1[1])*d1[0])/cross;
+  if(t>=0&&t<=1&&u>=0&&u<=1) return [p1[0]+t*d1[0],p1[1]+t*d1[1]];
+  return null;
+}
+
+function exportCSV(){
+  if(!waypoints.length){alert('Generate the grid first.');return;}
+  const speed=document.getElementById('speed').value;
+  const gimbal=document.getElementById('gimbal').value;
+  const action=document.getElementById('action').value;
+  let csv='latitude,longitude,altitude(m),speed(m/s),gimbalPitch,heading,actionType,actionParam,turnMode,altitudeMode\n';
+  waypoints.forEach(w=>{
+    csv+=`${w[0].toFixed(8)},${w[1].toFixed(8)},${w[2].toFixed(1)},${parseFloat(speed).toFixed(1)},${gimbal},0,${action},0,AUTO,AGL\n`;
+  });
+  download('mission_grid.csv',csv,'text/csv');
+}
+
+function exportKMZ(){
+  if(!waypoints.length){alert('Generate the grid first.');return;}
+  const speed   = parseFloat(document.getElementById('speed').value);
+  const gimbal  = parseFloat(document.getElementById('gimbal').value);
+  const action  = document.getElementById('action').value;
+  const now     = Date.now();
+
+  // droneEnumValue 68 = Air 3 / Air 3S / Mavic 3 Classic consumer series (DJI Fly app)
+  // droneSubEnumValue 0 = default sub-type
+  const DRONE_ENUM = 68;
+  const DRONE_SUB  = 0;
+
+  // ── template.kml ────────────────────────────────────────────────────────────
+  // Minimal waypoint template — DJI Fly reads this to populate the mission UI.
+  const wpTemplate = waypoints.map((w, i) => `
+    <Placemark>
+      <Point><coordinates>${w[1].toFixed(8)},${w[0].toFixed(8)},${w[2].toFixed(1)}</coordinates></Point>
+      <wpml:index>${i}</wpml:index>
+      <wpml:executeHeight>${w[2].toFixed(1)}</wpml:executeHeight>
+      <wpml:waypointSpeed>${speed.toFixed(1)}</wpml:waypointSpeed>
+      <wpml:waypointHeadingParam>
+        <wpml:waypointHeadingMode>followWayline</wpml:waypointHeadingMode>
+      </wpml:waypointHeadingParam>
+      <wpml:waypointTurnParam>
+        <wpml:waypointTurnMode>toPointAndStopWithDiscontinuityCurvature</wpml:waypointTurnMode>
+      </wpml:waypointTurnParam>
+      <wpml:useStraightLine>1</wpml:useStraightLine>
+      <wpml:gimbalPitchAngle>${gimbal.toFixed(1)}</wpml:gimbalPitchAngle>
+    </Placemark>`).join('');
+
+  const templateKml =
+`<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="http://www.dji.com/wpmz/1.0.2">
+<Document>
+  <wpml:author>WaypointPlanner</wpml:author>
+  <wpml:createTime>${now}</wpml:createTime>
+  <wpml:updateTime>${now}</wpml:updateTime>
+  <wpml:missionConfig>
+    <wpml:flyToWaylineMode>safely</wpml:flyToWaylineMode>
+    <wpml:finishAction>goHome</wpml:finishAction>
+    <wpml:exitOnRCLost>executeLostAction</wpml:exitOnRCLost>
+    <wpml:executeRCLostAction>goBack</wpml:executeRCLostAction>
+    <wpml:takeOffSecurityHeight>20</wpml:takeOffSecurityHeight>
+    <wpml:globalTransitionalSpeed>${speed.toFixed(1)}</wpml:globalTransitionalSpeed>
+    <wpml:droneInfo>
+      <wpml:droneEnumValue>${DRONE_ENUM}</wpml:droneEnumValue>
+      <wpml:droneSubEnumValue>${DRONE_SUB}</wpml:droneSubEnumValue>
+    </wpml:droneInfo>
+  </wpml:missionConfig>
+  <Folder>
+    <wpml:templateType>waypoint</wpml:templateType>
+    <wpml:templateId>0</wpml:templateId>
+    <wpml:autoFlightSpeed>${speed.toFixed(1)}</wpml:autoFlightSpeed>
+    <wpml:globalHeight>${waypoints[0][2].toFixed(1)}</wpml:globalHeight>
+    <wpml:executeHeightMode>relativeToStartPoint</wpml:executeHeightMode>
+    <wpml:globalWaypointHeadingParam>
+      <wpml:waypointHeadingMode>followWayline</wpml:waypointHeadingMode>
+    </wpml:globalWaypointHeadingParam>
+    <wpml:globalWaypointTurnMode>toPointAndStopWithDiscontinuityCurvature</wpml:globalWaypointTurnMode>
+    ${wpTemplate}
+  </Folder>
+</Document>
+</kml>`;
+
+  // ── waylines.wpml ────────────────────────────────────────────────────────────
+  // Execution file — this is what the firmware actually flies.
+  // Each waypoint gets a takePhoto action group if TAKE_PHOTO was selected.
+  const buildActionGroup = (i) => {
+    if(action !== 'TAKE_PHOTO') return '';
+    return `
+      <wpml:actionGroup>
+        <wpml:actionGroupId>${i}</wpml:actionGroupId>
+        <wpml:actionGroupStartIndex>${i}</wpml:actionGroupStartIndex>
+        <wpml:actionGroupEndIndex>${i}</wpml:actionGroupEndIndex>
+        <wpml:actionGroupMode>sequence</wpml:actionGroupMode>
+        <wpml:actionTrigger>
+          <wpml:actionTriggerType>reachPoint</wpml:actionTriggerType>
+        </wpml:actionTrigger>
+        <wpml:action>
+          <wpml:actionId>0</wpml:actionId>
+          <wpml:actionActuatorFunc>takePhoto</wpml:actionActuatorFunc>
+          <wpml:actionActuatorFuncParam>
+            <wpml:payloadPositionIndex>0</wpml:payloadPositionIndex>
+          </wpml:actionActuatorFuncParam>
+        </wpml:action>
+      </wpml:actionGroup>`;
+  };
+
+  const wpLines = waypoints.map((w, i) => `
+    <Placemark>
+      <Point><coordinates>${w[1].toFixed(8)},${w[0].toFixed(8)},${w[2].toFixed(1)}</coordinates></Point>
+      <wpml:index>${i}</wpml:index>
+      <wpml:executeHeight>${w[2].toFixed(1)}</wpml:executeHeight>
+      <wpml:waypointSpeed>${speed.toFixed(1)}</wpml:waypointSpeed>
+      <wpml:waypointHeadingParam>
+        <wpml:waypointHeadingMode>followWayline</wpml:waypointHeadingMode>
+      </wpml:waypointHeadingParam>
+      <wpml:waypointTurnParam>
+        <wpml:waypointTurnMode>toPointAndStopWithDiscontinuityCurvature</wpml:waypointTurnMode>
+      </wpml:waypointTurnParam>
+      <wpml:useStraightLine>1</wpml:useStraightLine>
+      <wpml:gimbalPitchAngle>${gimbal.toFixed(1)}</wpml:gimbalPitchAngle>
+      ${buildActionGroup(i)}
+    </Placemark>`).join('');
+
+  const waylinesWpml =
+`<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:wpml="http://www.dji.com/wpmz/1.0.2">
+<Document>
+  <wpml:missionConfig>
+    <wpml:flyToWaylineMode>safely</wpml:flyToWaylineMode>
+    <wpml:finishAction>goHome</wpml:finishAction>
+    <wpml:exitOnRCLost>executeLostAction</wpml:exitOnRCLost>
+    <wpml:executeRCLostAction>goBack</wpml:executeRCLostAction>
+    <wpml:takeOffSecurityHeight>20</wpml:takeOffSecurityHeight>
+    <wpml:globalTransitionalSpeed>${speed.toFixed(1)}</wpml:globalTransitionalSpeed>
+    <wpml:droneInfo>
+      <wpml:droneEnumValue>${DRONE_ENUM}</wpml:droneEnumValue>
+      <wpml:droneSubEnumValue>${DRONE_SUB}</wpml:droneSubEnumValue>
+    </wpml:droneInfo>
+  </wpml:missionConfig>
+  <Folder>
+    <wpml:templateId>0</wpml:templateId>
+    <wpml:waylineId>0</wpml:waylineId>
+    <wpml:autoFlightSpeed>${speed.toFixed(1)}</wpml:autoFlightSpeed>
+    <wpml:executeHeightMode>relativeToStartPoint</wpml:executeHeightMode>
+    ${wpLines}
+  </Folder>
+</Document>
+</kml>`;
+
+  // ── Pack into wpmz/ folder structure ────────────────────────────────────────
+  const zip = new JSZip();
+  zip.file('wpmz/template.kml', templateKml);
+  zip.file('wpmz/waylines.wpml', waylinesWpml);
+  zip.generateAsync({type:'blob', compression:'DEFLATE'}).then(blob => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'mission_grid.kmz';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+}
+
+function download(filename,text,mime){
+  const a=document.createElement('a');
+  a.href='data:'+mime+';charset=utf-8,'+encodeURIComponent(text);
+  a.download=filename;
+  a.click();
+}
+</script>
+</body>
+</html>
