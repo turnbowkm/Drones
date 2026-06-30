@@ -5,6 +5,15 @@ library(sf)
 library(dplyr)
 library(zip)
 
+# ── Unit conversion constants ─────────────────────────────────────────────────
+FT_PER_M    <- 3.28084
+M_PER_FT    <- 1 / FT_PER_M
+MPH_PER_MPS <- 2.23694
+MPS_PER_MPH <- 1 / MPH_PER_MPS
+ACRES_PER_HA<- 2.47105
+IN_PER_CM   <- 0.393701
+MI_PER_M    <- 1 / 1609.344
+
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 meters_to_lat <- function(m) m / 111320
@@ -46,6 +55,8 @@ line_poly_intersect <- function(p1, p2, poly) {
   do.call(rbind, pts)
 }
 
+# generate_grid works entirely in meters/degrees internally.
+# altitude and spacing must be passed in METERS.
 generate_grid <- function(poly_pts, altitude, spacing, heading_deg) {
   # poly_pts: data.frame(lat, lon)
   ref_lat <- mean(poly_pts$lat)
@@ -95,6 +106,23 @@ generate_grid <- function(poly_pts, altitude, spacing, heading_deg) {
 
   if (length(waypoints) == 0) return(NULL)
   bind_rows(waypoints)
+}
+
+# Generates a single pass or a crosshatch (double) pass.
+# altitude / spacing in METERS. Returns combined waypoint data.frame
+# with a `pass` column (1 = primary heading, 2 = heading+90).
+generate_mission <- function(poly_pts, altitude, spacing, heading_deg, hatch_mode) {
+  wps1 <- generate_grid(poly_pts, altitude, spacing, heading_deg)
+  if (!is.null(wps1)) wps1$pass <- 1L
+
+  if (identical(hatch_mode, "double")) {
+    heading2 <- (heading_deg + 90) %% 180
+    wps2 <- generate_grid(poly_pts, altitude, spacing, heading2)
+    if (!is.null(wps2)) wps2$pass <- 2L
+    return(bind_rows(wps1, wps2))
+  }
+
+  wps1
 }
 
 build_kmz <- function(wps, speed, gimbal, output_path) {
@@ -190,6 +218,8 @@ swath_m <- function(alt, fov_deg) {
   2 * alt * tan((fov_deg / 2) * pi / 180)
 }
 
+`%||%` <- function(a, b) if (!is.null(a) && length(a) > 0 && !is.na(a)) a else b
+
 # ── UI ────────────────────────────────────────────────────────────────────────
 
 ui <- fluidPage(
@@ -220,6 +250,7 @@ ui <- fluidPage(
                   transform: translateX(-50%); background: rgba(0,0,0,.65);
                   color: #fff; padding: 6px 14px; border-radius: 20px;
                   font-size: 12px; pointer-events: none; z-index: 999; }
+    .radio-inline { font-size: 12px !important; font-weight: 500 !important; }
   "))),
 
   fluidRow(
@@ -228,8 +259,8 @@ ui <- fluidPage(
 
       div(class = "panel-title", "Flight Parameters"),
       fluidRow(
-        column(6, numericInput("altitude", "Altitude (m AGL)", 80, 10, 500, 5)),
-        column(6, numericInput("speed",    "Speed (m/s)",       8,  1,  20, 0.5))
+        column(6, numericInput("altitude", "Altitude (ft AGL)", 262, 33, 1640, 5)),
+        column(6, numericInput("speed",    "Speed (mph)",        18,  2,   45, 0.5))
       ),
       fluidRow(
         column(6, numericInput("fov",     "Camera FOV (°)",  84, 20, 150, 1)),
@@ -237,29 +268,34 @@ ui <- fluidPage(
       ),
       fluidRow(
         column(6, numericInput("gimbal",  "Gimbal pitch (°)", -90, -90, 0, 1)),
-        column(6, numericInput("spacing", "Line spacing (m)",  60,   5, 500, 1))
+        column(6, numericInput("spacing", "Line spacing (ft)", 197,  16, 5280, 1))
+      ),
+
+      radioButtons("hatch_mode", "Flight Pattern",
+        choices  = c("Single pass" = "single", "Double (crosshatch)" = "double"),
+        selected = "single", inline = TRUE
       ),
 
       div(class = "panel-title", "Overlap"),
       fluidRow(
         column(6,
           tags$label("Side overlap %"),
-          sliderInput("side_overlap", NULL, 0, 95, 60, 1, ticks = FALSE)
+          sliderInput("side_overlap", NULL, 0, 95, 75, 1, ticks = FALSE)
         ),
         column(6,
           tags$label("Front overlap %"),
-          sliderInput("front_overlap", NULL, 0, 95, 75, 1, ticks = FALSE)
+          sliderInput("front_overlap", NULL, 0, 95, 85, 1, ticks = FALSE)
         )
       ),
 
       div(class = "panel-title", "Mission Stats"),
       div(class = "stat-grid",
         div(class = "stat-box", div(class = "stat-val", textOutput("s_wpts", inline=TRUE)), div(class = "stat-lbl", "Waypoints")),
-        div(class = "stat-box", div(class = "stat-val", textOutput("s_dist", inline=TRUE)), div(class = "stat-lbl", "Distance km")),
+        div(class = "stat-box", div(class = "stat-val", textOutput("s_dist", inline=TRUE)), div(class = "stat-lbl", "Distance mi")),
         div(class = "stat-box", div(class = "stat-val", textOutput("s_time", inline=TRUE)), div(class = "stat-lbl", "Est. min")),
-        div(class = "stat-box", div(class = "stat-val", textOutput("s_area", inline=TRUE)), div(class = "stat-lbl", "Area ha")),
-        div(class = "stat-box", div(class = "stat-val", textOutput("s_gsd",  inline=TRUE)), div(class = "stat-lbl", "GSD cm/px")),
-        div(class = "stat-box", div(class = "stat-val", textOutput("s_swath",inline=TRUE)), div(class = "stat-lbl", "Swath m"))
+        div(class = "stat-box", div(class = "stat-val", textOutput("s_area", inline=TRUE)), div(class = "stat-lbl", "Area acres")),
+        div(class = "stat-box", div(class = "stat-val", textOutput("s_gsd",  inline=TRUE)), div(class = "stat-lbl", "GSD in/px")),
+        div(class = "stat-box", div(class = "stat-val", textOutput("s_swath",inline=TRUE)), div(class = "stat-lbl", "Swath ft"))
       ),
 
       div(class = "panel-title", "Export"),
@@ -270,7 +306,8 @@ ui <- fluidPage(
       br(),
       div(class = "hint",
         "Air 3S / RC 2: create a dummy waypoint mission in DJI Fly, then replace",
-        "its KMZ at /Android/data/dji.go.v5/files/waypoint/[folder]/ keeping the original filename."
+        "its KMZ at /Android/data/dji.go.v5/files/waypoint/[folder]/ keeping the original filename.",
+        "Double (crosshatch) flies the grid twice — once at your heading, once rotated 90° — for stronger photogrammetry overlap on roof facets."
       ),
       br(),
       actionButton("clear_all", "🗑 Clear All", class = "btn-default btn-sm")
@@ -289,7 +326,7 @@ server <- function(input, output, session) {
 
   rv <- reactiveValues(
     poly_pts  = NULL,   # data.frame(lat, lon)
-    waypoints = NULL,   # data.frame(lat, lon, alt)
+    waypoints = NULL,   # data.frame(lat, lon, alt, pass)  -- alt always in METERS
     status    = "Draw a polygon on the map to define the survey area"
   )
 
@@ -346,23 +383,24 @@ server <- function(input, output, session) {
       clearGroup("waypoints")
   })
 
-  # ── Overlap ↔ spacing sync ──────────────────────────────────────────────────
+  # ── Overlap ↔ spacing sync (all internal math in meters) ────────────────────
   observeEvent(list(input$side_overlap, input$altitude, input$fov), {
-    alt  <- input$altitude %||% 80
-    fov  <- input$fov      %||% 84
-    sw   <- swath_m(alt, fov)
-    side <- (input$side_overlap %||% 60) / 100
-    sp   <- max(1, sw * (1 - side))
-    updateNumericInput(session, "spacing", value = round(sp, 1))
+    alt_ft <- input$altitude %||% 262
+    fov    <- input$fov      %||% 84
+    sw_m   <- swath_m(alt_ft * M_PER_FT, fov)
+    side   <- (input$side_overlap %||% 60) / 100
+    sp_ft  <- max(1, sw_m * FT_PER_M * (1 - side))
+    updateNumericInput(session, "spacing", value = round(sp_ft, 1))
   }, ignoreInit = FALSE)
 
   observeEvent(input$spacing, {
-    alt <- input$altitude %||% 80
-    fov <- input$fov      %||% 84
-    sp  <- input$spacing  %||% 60
-    sw  <- swath_m(alt, fov)
-    if (sw > 0) {
-      side_pct <- max(0, min(95, (1 - sp / sw) * 100))
+    alt_ft <- input$altitude %||% 262
+    fov    <- input$fov      %||% 84
+    sp_ft  <- input$spacing  %||% 197
+    sw_m   <- swath_m(alt_ft * M_PER_FT, fov)
+    sw_ft  <- sw_m * FT_PER_M
+    if (sw_ft > 0) {
+      side_pct <- max(0, min(95, (1 - sp_ft / sw_ft) * 100))
       updateSliderInput(session, "side_overlap", value = round(side_pct, 1))
     }
   }, ignoreInit = TRUE)
@@ -370,35 +408,50 @@ server <- function(input, output, session) {
   # ── Generate grid ───────────────────────────────────────────────────────────
   observeEvent(input$gen_grid, {
     req(rv$poly_pts)
-    wps <- generate_grid(
+
+    alt_m <- (input$altitude %||% 262) * M_PER_FT
+    sp_m  <- (input$spacing  %||% 197) * M_PER_FT
+
+    wps <- generate_mission(
       poly_pts    = rv$poly_pts,
-      altitude    = input$altitude,
-      spacing     = input$spacing,
-      heading_deg = input$heading
+      altitude    = alt_m,
+      spacing     = sp_m,
+      heading_deg = input$heading,
+      hatch_mode  = input$hatch_mode
     )
+
     if (is.null(wps) || nrow(wps) == 0) {
       rv$status <- "No waypoints generated — try smaller spacing or larger polygon."
       return()
     }
     rv$waypoints <- wps
 
-    # Draw on map
-    leafletProxy("map") |>
+    # Draw on map (each pass gets its own polyline so the crosshatch is visible)
+    proxy <- leafletProxy("map") |>
       clearGroup("grid") |>
-      clearGroup("waypoints") |>
-      addPolylines(data = wps, lat = ~lat, lng = ~lon,
-                   color = "#1D9E75", weight = 2, group = "grid") |>
+      clearGroup("waypoints")
+
+    for (p in unique(wps$pass)) {
+      seg_color <- if (p == 1) "#1D9E75" else "#9E1D5A"
+      proxy <- proxy |>
+        addPolylines(data = wps[wps$pass == p, ], lat = ~lat, lng = ~lon,
+                     color = seg_color, weight = 2, group = "grid")
+    }
+
+    proxy |>
       addCircleMarkers(data = wps, lat = ~lat, lng = ~lon,
                        radius = 4, color = "#0F6E56", fillColor = "#1D9E75",
                        fillOpacity = 1, weight = 1.5, group = "waypoints",
                        popup = ~paste0("WP", seq_len(nrow(wps)),
+                                       " (pass ", pass, ")",
                                        "<br>", round(lat,6), ", ", round(lon,6),
-                                       "<br>Alt: ", alt, " m"))
+                                       "<br>Alt: ", round(alt * FT_PER_M), " ft"))
 
-    rv$status <- paste0("Grid: ", nrow(wps), " waypoints generated")
+    pattern_txt <- if (input$hatch_mode == "double") "crosshatch (2 passes)" else "single pass"
+    rv$status <- paste0("Grid: ", nrow(wps), " waypoints generated (", pattern_txt, ")")
   })
 
-  # ── Stats ───────────────────────────────────────────────────────────────────
+  # ── Stats (display converted to imperial) ───────────────────────────────────
   stats <- reactive({
     wps <- rv$waypoints
     if (is.null(wps) || nrow(wps) < 2)
@@ -408,18 +461,18 @@ server <- function(input, output, session) {
       (diff(wps$lat) * 111320)^2 +
       (diff(wps$lon) * 111320 * cos(mean(wps$lat) * pi / 180))^2
     )
-    total_m  <- sum(dists)
-    speed    <- input$speed %||% 8
-    sw       <- swath_m(input$altitude %||% 80, input$fov %||% 84)
-    gsd_cm   <- (sw / 4000) * 100
+    total_m   <- sum(dists)
+    speed_mps <- (input$speed %||% 18) * MPS_PER_MPH
+    sw_m      <- swath_m((input$altitude %||% 262) * M_PER_FT, input$fov %||% 84)
+    gsd_cm    <- (sw_m / 4000) * 100
 
     list(
       wpts  = nrow(wps),
-      dist  = round(total_m / 1000, 2),
-      time  = round(total_m / speed / 60, 1),
-      area  = round(poly_area_ha(rv$poly_pts), 1),
-      gsd   = round(gsd_cm, 1),
-      swath = round(sw, 0)
+      dist  = round(total_m * MI_PER_M, 2),
+      time  = round(total_m / speed_mps / 60, 1),
+      area  = round(poly_area_ha(rv$poly_pts) * ACRES_PER_HA, 2),
+      gsd   = round(gsd_cm * IN_PER_CM, 2),
+      swath = round(sw_m * FT_PER_M, 0)
     )
   })
 
@@ -431,12 +484,13 @@ server <- function(input, output, session) {
   output$s_swath <- renderText(stats()$swath)
   output$status  <- renderText(rv$status)
 
-  # ── Downloads ───────────────────────────────────────────────────────────────
+  # ── Downloads (KMZ/CSV always written in meters & m/s per DJI WPML spec) ────
   output$dl_kmz <- downloadHandler(
     filename = function() paste0("mission_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".kmz"),
     content  = function(file) {
       req(rv$waypoints)
-      build_kmz(rv$waypoints, input$speed, input$gimbal, file)
+      speed_mps <- input$speed * MPS_PER_MPH
+      build_kmz(rv$waypoints, speed_mps, input$gimbal, file)
     }
   )
 
@@ -445,7 +499,9 @@ server <- function(input, output, session) {
     content  = function(file) {
       req(rv$waypoints)
       wps <- rv$waypoints
-      wps$speed      <- input$speed
+      wps$alt_ft     <- wps$alt * FT_PER_M
+      wps$speed_mps  <- input$speed * MPS_PER_MPH
+      wps$speed_mph  <- input$speed
       wps$gimbal     <- input$gimbal
       wps$heading    <- 0
       wps$turnMode   <- "AUTO"
@@ -474,7 +530,5 @@ server <- function(input, output, session) {
       )
   })
 }
-
-`%||%` <- function(a, b) if (!is.null(a) && length(a) > 0 && !is.na(a)) a else b
 
 shinyApp(ui, server)
