@@ -55,73 +55,101 @@ line_poly_intersect <- function(p1, p2, poly) {
   do.call(rbind, pts)
 }
 
-# generate_grid works entirely in meters/degrees internally.
-# altitude and spacing must be passed in METERS.
-generate_grid <- function(poly_pts, altitude, spacing, heading_deg) {
-  # poly_pts: data.frame(lat, lon)
+# Builds raw per-line point sets (each already boundary-clipped and
+# sorted along heading direction), but does NOT flatten to waypoints yet.
+generate_grid_lines <- function(poly_pts, spacing, heading_deg) {
   ref_lat <- mean(poly_pts$lat)
   ref_lon <- mean(poly_pts$lon)
   heading <- heading_deg * pi / 180
   perp    <- heading + pi / 2
-
-  # bounding diagonal
+  
   x <- (poly_pts$lon - ref_lon) * 111320 * cos(ref_lat * pi / 180)
   y <- (poly_pts$lat - ref_lat) * 111320
   diag <- sqrt(diff(range(x))^2 + diff(range(y))^2) * 1.5
-
+  
   n_lines   <- ceiling(diag / spacing) + 1
   start_off <- -(floor(n_lines / 2)) * spacing
-
-  # polygon in lat/lon matrix form
-  poly_mat <- as.matrix(poly_pts[, c("lat", "lon")])
-
-  waypoints <- list()
-  reverse   <- FALSE
-
+  poly_mat  <- as.matrix(poly_pts[, c("lat", "lon")])
+  
+  lines <- list()
   for (i in seq_len(n_lines)) {
     off    <- start_off + (i - 1) * spacing
     lc_lon <- ref_lon + meters_to_lon(off * cos(perp), ref_lat)
     lc_lat <- ref_lat + meters_to_lat(off * sin(perp))
     half   <- diag / 2
-
+    
     p1 <- c(lc_lat + meters_to_lat(-half * sin(heading)),
             lc_lon + meters_to_lon(-half * cos(heading), ref_lat))
     p2 <- c(lc_lat + meters_to_lat( half * sin(heading)),
             lc_lon + meters_to_lon( half * cos(heading), ref_lat))
-
+    
     pts <- line_poly_intersect(p1, p2, poly_mat)
     if (is.null(pts) || nrow(pts) < 2) next
+    
+    proj <- pts[, 1] * sin(heading) + pts[, 2] * cos(heading)
+    pts  <- pts[order(proj), , drop = FALSE]
+    
+    lines[[length(lines) + 1]] <- list(pts = pts, heading = heading)
+  }
+  lines
+}
 
-    # sort along heading direction
-    proj  <- pts[, 1] * sin(heading) + pts[, 2] * cos(heading)
-    pts   <- pts[order(proj), , drop = FALSE]
-    if (reverse) pts <- pts[nrow(pts):1, , drop = FALSE]
-    reverse <- !reverse
-
-    for (k in seq_len(nrow(pts))) {
-      waypoints[[length(waypoints) + 1]] <-
-        data.frame(lat = pts[k, 1], lon = pts[k, 2], alt = altitude)
+# Splices crossing points from lines_b into each line of lines_a,
+# re-sorted along that line's own heading direction.
+insert_crossings <- function(lines_a, lines_b) {
+  for (a in seq_along(lines_a)) {
+    la <- lines_a[[a]]$pts
+    extra <- list()
+    for (b in seq_along(lines_b)) {
+      lb <- lines_b[[b]]$pts
+      ix <- seg_intersect(la[1, ], la[nrow(la), ], lb[1, ], lb[nrow(lb), ])
+      if (!is.null(ix)) extra[[length(extra) + 1]] <- ix
+    }
+    if (length(extra) > 0) {
+      combined <- rbind(la, do.call(rbind, extra))
+      heading  <- lines_a[[a]]$heading
+      proj     <- combined[, 1] * sin(heading) + combined[, 2] * cos(heading)
+      combined <- combined[order(proj), , drop = FALSE]
+      combined <- combined[!duplicated(round(combined, 8)), , drop = FALSE]
+      lines_a[[a]]$pts <- combined
     }
   }
+  lines_a
+}
 
-  if (length(waypoints) == 0) return(NULL)
+flatten_lines <- function(lines, altitude) {
+  if (length(lines) == 0) return(NULL)
+  waypoints <- list()
+  reverse <- FALSE
+  for (ln in lines) {
+    pts <- ln$pts
+    if (reverse) pts <- pts[nrow(pts):1, , drop = FALSE]
+    reverse <- !reverse
+    for (k in seq_len(nrow(pts)))
+      waypoints[[length(waypoints) + 1]] <-
+      data.frame(lat = pts[k, 1], lon = pts[k, 2], alt = altitude)
+  }
   bind_rows(waypoints)
 }
 
-# Generates a single pass or a crosshatch (double) pass.
-# altitude / spacing in METERS. Returns combined waypoint data.frame
-# with a `pass` column (1 = primary heading, 2 = heading+90).
 generate_mission <- function(poly_pts, altitude, spacing, heading_deg, hatch_mode) {
-  wps1 <- generate_grid(poly_pts, altitude, spacing, heading_deg)
-  if (!is.null(wps1)) wps1$pass <- 1L
-
+  lines1 <- generate_grid_lines(poly_pts, spacing, heading_deg)
+  if (length(lines1) == 0) return(NULL)
+  
   if (identical(hatch_mode, "double")) {
     heading2 <- (heading_deg + 90) %% 180
-    wps2 <- generate_grid(poly_pts, altitude, spacing, heading2)
-    if (!is.null(wps2)) wps2$pass <- 2L
+    lines2 <- generate_grid_lines(poly_pts, spacing, heading2)
+    
+    lines1 <- insert_crossings(lines1, lines2)
+    lines2 <- insert_crossings(lines2, lines1)
+    
+    wps1 <- flatten_lines(lines1, altitude); if (!is.null(wps1)) wps1$pass <- 1L
+    wps2 <- flatten_lines(lines2, altitude); if (!is.null(wps2)) wps2$pass <- 2L
     return(bind_rows(wps1, wps2))
   }
-
+  
+  wps1 <- flatten_lines(lines1, altitude)
+  if (!is.null(wps1)) wps1$pass <- 1L
   wps1
 }
 
