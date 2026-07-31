@@ -1,48 +1,40 @@
 # =============================================================================
-# Topographic Position Index (TPI) Analysis for Deer Hunting
-# Identifies saddles, benches, ridges, and pinch points from a DEM
+# Topographic Position Index (TPI) Analysis for Deer Hunting (Tuned)
 # =============================================================================
 
 library(terra)
 library(sf)
-library(elevatr)     # fetch DEM from AWS terrain tiles
 library(leaflet)
 library(leafem)
 library(dplyr)
 
 # =============================================================================
-# 1. DEFINE YOUR STUDY AREA
+# 1. LOAD LOCAL DEM & PROJECT
 # =============================================================================
-xmin <- -89.10
-xmax <- -88.95
-ymin <- 37.75
-ymax <- 37.85
-
-study_bbox <- st_bbox(
-  c(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
-  crs = st_crs(4326)
-) |> st_as_sfc() |> st_as_sf()
-
-# =============================================================================
-# 2. FETCH DEM & PROJECT
-# =============================================================================
-cat("Fetching DEM...\n")
-# Coerce to terra SpatRaster directly via get_elev_raster wrapper
-dem_raw <- get_elev_raster(
-  locations = study_bbox,
-  z         = 13,
-  src       = "aws",
-  clip      = "bbox"
-)
+cat("Loading local DEM...\n")
 dem <- rast("C:/Users/kevin.turnbow/GIS/pitts.tif")
 dem_utm <- project(dem, "EPSG:32616")
 
 cat(sprintf("DEM resolution: %.1f m x %.1f m\n", res(dem_utm)[1], res(dem_utm)[2]))
 
 # =============================================================================
-# 3. CALCULATE MULTI-SCALE TPI
+# 2. CALCULATE MULTI-SCALE TPI
 # =============================================================================
 cat("Calculating TPI...\n")
+
+res_m <- res(dem_utm)[1]
+
+TPI_FINE_RADIUS_M  <- 15   # Slightly expanded to capture true saddle width (~30m neighborhood)
+TPI_BROAD_RADIUS_M <- 180  # Broad hilltop-vs-valley context
+
+to_odd_cells <- function(radius_m, res_m) {
+  w <- round((radius_m * 2) / res_m)
+  if (w %% 2 == 0) w <- w + 1
+  max(w, 3)
+}
+
+w_fine  <- to_odd_cells(TPI_FINE_RADIUS_M,  res_m)
+w_broad <- to_odd_cells(TPI_BROAD_RADIUS_M, res_m)
 
 tpi_focal <- function(dem, w) {
   stopifnot(w %% 2 == 1)
@@ -50,8 +42,8 @@ tpi_focal <- function(dem, w) {
   dem - focal_mean
 }
 
-tpi_fine  <- tpi_focal(dem_utm, w = 5)
-tpi_broad <- tpi_focal(dem_utm, w = 15)
+tpi_fine  <- tpi_focal(dem_utm, w_fine)
+tpi_broad <- tpi_focal(dem_utm, w_broad)
 names(tpi_fine)  <- "tpi_fine"
 names(tpi_broad) <- "tpi_broad"
 
@@ -59,13 +51,13 @@ slope_r <- terrain(dem_utm, v = "slope", unit = "degrees")
 names(slope_r) <- "slope_deg"
 
 # =============================================================================
-# 4. LANDFORM CLASSIFICATION (Weiss 2001)
+# 3. LANDFORM CLASSIFICATION (Weiss 2001)
 # =============================================================================
 cat("Classifying landforms (Weiss 2001)...\n")
 
 sd_fine  <- global(tpi_fine,  "sd", na.rm = TRUE)[[1]]
 sd_broad <- global(tpi_broad, "sd", na.rm = TRUE)[[1]]
-slope_threshold <- 5  # degrees
+slope_threshold <- 5
 
 landforms <- ifel(
   tpi_broad < -sd_broad,
@@ -78,21 +70,19 @@ landforms <- ifel(
 names(landforms) <- "landform_class"
 
 # =============================================================================
-# 5. IDENTIFY SADDLES & PINCH POINTS
+# 4. IDENTIFY SADDLES & PINCH POINTS (TIGHTENED)
 # =============================================================================
 cat("Extracting saddle and pinch point candidates...\n")
 
-agg_fact <- round(100 / res(dem_utm)[1])   # ~100m grid for thin aggregation
+agg_fact <- round(100 / res(dem_utm)[1])   
 dem_agg  <- aggregate(dem_utm, fact = max(agg_fact, 1))
 
-# Helper function for thinning point features safely
 thin_points <- function(pts_raw, min_dist) {
   if (nrow(pts_raw) == 0) return(pts_raw)
   keep <- rep(FALSE, nrow(pts_raw))
   keep[1] <- TRUE
   if (nrow(pts_raw) > 1) {
     for (i in seq(2, nrow(pts_raw))) {
-      # Calculate distance against only currently selected points
       dists <- st_distance(pts_raw[i, ], pts_raw[keep, , drop = FALSE])
       if (min(dists) > min_dist) keep[i] <- TRUE
     }
@@ -100,14 +90,16 @@ thin_points <- function(pts_raw, min_dist) {
   return(pts_raw[keep, ])
 }
 
-# --- SADDLES ---
-# --- SADDLES (LOOSENED) ---
+# --- SADDLES (Strictly tuned to true ridge depressions) ---
+# A saddle must be locally lower than its immediate surroundings (tpi_fine < 0) 
+# but sitting on an overall macro-elevation high (tpi_broad > 0).
 saddle_mask <- (
-  abs(tpi_fine)  < 2.5  &   # Slightly wider tolerance for the flat "seat" of the saddle
-    tpi_broad      > 0.3  &   # Lowered: Just needs to be marginally higher than the macro-average
-    tpi_broad      < 5.0  &   # Filters out distinct knobs/peaks
-    slope_r        > 2    &   # Lowered: Southern Illinois benches can be quite flat
-    slope_r        < 25       # Filters out steep drops
+  tpi_fine       > -3.0 &
+  tpi_fine       < -0.5 &   # Must be a local depression relative to immediate neighborhood
+  tpi_broad      > 0.5  &   # Must sit atop the broader ridge network (not a valley floor)
+  tpi_broad      < 4.5  &   # Filters out massive peaks
+  slope_r        > 3    &   # Filters out dead flats
+  slope_r        < 20
 )
 
 saddle_rast <- mask(dem_utm, classify(saddle_mask, cbind(0, NA)))
@@ -123,20 +115,21 @@ if (nrow(saddle_pts_raw) > 0) {
     ungroup() |>
     arrange(elev)
   
-  saddle_pts <- thin_points(saddle_pts_thin, units::set_units(60, "m")) |> 
+  # Enforce a wider minimum spacing (100m) to isolate primary ridge crossings
+  saddle_pts <- thin_points(saddle_pts_thin, units::set_units(100, "m")) |> 
     st_transform(4326)
-  saddle_pts$feature_type <- "saddle" # FIXED: Was missing!
-  cat(sprintf("  Found %d saddle candidates\n", nrow(saddle_pts)))
+  saddle_pts$feature_type <- "saddle"
+  cat(sprintf("  Found %d refined saddle candidates\n", nrow(saddle_pts)))
 } else {
   saddle_pts <- st_sf(feature_type = character(), elev = numeric(), geometry = st_sfc(), crs = 4326)
 }
 
-# --- PINCH POINTS ---
+# --- PINCH POINTS (Strictly tuned to ridge finger bottlenecks) ---
 pinch_mask <- (
-  tpi_fine       > 0.8  &   # Must be a distinct local high point (the ridge spine)
-    tpi_fine       > tpi_broad & # CRITICAL: Fine scale peaks above the broad scale (indicates a sharp neck)
-    slope_r        > 4    &   # Lowered: Accommodates usable, gentler ridge travel
-    slope_r        < 22       # Deer avoid traveling directly along side-hills steeper than this
+  tpi_fine       > 1.0  &   # Distinct local spine
+  tpi_fine       > tpi_broad & # Strongly elevated above broad context
+  slope_r        > 6    &   # Confined side-slopes
+  slope_r        < 20       
 )
 pinch_rast <- mask(dem_utm, classify(pinch_mask, cbind(0, NA)))
 pinch_pts_raw <- as.points(pinch_rast, na.rm = TRUE) |> st_as_sf()
@@ -151,22 +144,21 @@ if (nrow(pinch_pts_raw) > 0) {
     ungroup() |>
     arrange(desc(elev))
   
-  pinch_pts <- thin_points(pinch_pts_thin, units::set_units(80, "m")) |> 
+  pinch_pts <- thin_points(pinch_pts_thin, units::set_units(120, "m")) |> 
     st_transform(4326)
   pinch_pts$feature_type <- "pinch_point"
-  cat(sprintf("  Found %d pinch point candidates\n", nrow(pinch_pts)))
+  cat(sprintf("  Found %d refined pinch point candidates\n", nrow(pinch_pts)))
 } else {
   pinch_pts <- st_sf(feature_type = character(), elev = numeric(), geometry = st_sfc(), crs = 4326)
 }
 
-# Combine features safely
 hunting_features <- bind_rows(
   saddle_pts |> select(feature_type, elev),
   pinch_pts  |> select(feature_type, elev)
 )
 
 # =============================================================================
-# 6. EXPORT OUTPUTS
+# 5. EXPORT OUTPUTS & MAP GENERATION
 # =============================================================================
 cat("Writing outputs...\n")
 if(nrow(hunting_features) > 0) {
@@ -176,13 +168,26 @@ writeRaster(tpi_fine,   "tpi_fine.tif",   overwrite = TRUE)
 writeRaster(tpi_broad,  "tpi_broad.tif",  overwrite = TRUE)
 writeRaster(landforms,  "landforms.tif",  overwrite = TRUE)
 
-# =============================================================================
-# 7. INTERACTIVE LEAFLET MAP
-# =============================================================================
 cat("Building interactive map...\n")
 
 landforms_wgs <- project(landforms, "EPSG:4326", method = "near")
 writeRaster(landforms_wgs, "landforms_wgs84.tif", overwrite = TRUE, datatype = "INT1U")
+
+slope_rad  <- terrain(dem_utm, v = "slope",  unit = "radians")
+aspect_rad <- terrain(dem_utm, v = "aspect", unit = "radians")
+hillshade  <- shade(slope_rad, aspect_rad, angle = 45, direction = 315)
+names(hillshade) <- "hillshade"
+
+hillshade_wgs <- project(hillshade, "EPSG:4326", method = "bilinear")
+writeRaster(hillshade_wgs, "dem_hillshade_wgs84.tif", overwrite = TRUE)
+
+dem_wgs <- project(dem_utm, "EPSG:4326", method = "bilinear")
+writeRaster(dem_wgs, "dem_elevation_wgs84.tif", overwrite = TRUE)
+elev_range <- as.numeric(global(dem_utm, "range", na.rm = TRUE))
+
+elev_pal_colors <- c("#0b6623","#4a9c2d","#a4c639","#e5d24a",
+                     "#d9a441","#b06b34","#8b4a2b","#6e3c2b",
+                     "#8c8c8c","#e8e8e8")
 
 colors_vector <- c("#1a5276","#2980b9","#76d7c4","#a9dfbf","#f9e79f",
                    "#f0b27a","#e59866","#d35400","#922b21","#641e16")
@@ -199,6 +204,23 @@ lf_labels <- c("1-Canyon","2-Shallow valley","3-Upland drain","4-U-valley","5-Pl
 map <- leaflet() |>
   addProviderTiles("Esri.WorldTopoMap", group = "Topo") |>
   addProviderTiles("Esri.WorldImagery",  group = "Imagery") |>
+  addGeotiff(
+    file = "dem_hillshade_wgs84.tif",
+    colorOptions = colorOptions(palette = gray.colors(10, start = 0, end = 1),
+                                domain = c(0, 1), na.color = "transparent"),
+    opacity = 1,
+    group   = "DEM Hillshade"
+  ) |>
+  addGeotiff(
+    file = "dem_elevation_wgs84.tif",
+    colorOptions = colorOptions(
+      palette  = elev_pal_colors,
+      domain   = elev_range,
+      na.color = "transparent"
+    ),
+    opacity = 1,
+    group   = "DEM Elevation"
+  ) |>
   addGeotiff(
     file = "landforms_wgs84.tif",
     colorOptions = colorOptions(
@@ -236,17 +258,16 @@ map <- map |>
     pal       = lf_pal,
     values    = 1:10,
     title     = "Landform Class",
-    # Pass a custom function directly to labFormat:
     labFormat = function(type, cuts, p) {
-      # 'cuts' represents the numeric values (1:10) being evaluated
       return(lf_labels[round(cuts)])
     }
   ) |>
   addLayersControl(
-    baseGroups    = c("Topo", "Imagery"),
+    baseGroups    = c("Topo", "Imagery", "DEM Hillshade", "DEM Elevation"),
     overlayGroups = c("Landforms", "Hunting Features"),
     options       = layersControlOptions(collapsed = FALSE)
-  )
+  ) |>
+  hideGroup("Landforms")
 
 htmlwidgets::saveWidget(map, "deer_tpi_map.html", selfcontained = TRUE)
 cat("Done.\n")
