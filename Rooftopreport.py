@@ -43,6 +43,28 @@ PRICING = {
 SQM_TO_SQFT = 10.7639104
 M_TO_FT = 3.2808399
 
+# ==========================================
+# INPUT CHECKS
+# ==========================================
+REQUIRED_INPUTS = {"GEOJSON_PATH": GEOJSON_PATH, "LAZ_PATH": LAZ_PATH}
+OPTIONAL_INPUTS = {"ORTHO_PATH": ORTHO_PATH}
+
+def check_inputs():
+    missing = [(k, p) for k, p in REQUIRED_INPUTS.items() if not os.path.isfile(p)]
+    for k, p in missing:
+        print(f"ERROR: {k} not found: {p}", file=sys.stderr)
+    for k, p in OPTIONAL_INPUTS.items():
+        if not os.path.isfile(p):
+            print(f"WARNING: {k} not found: {p} (continuing without it)", file=sys.stderr)
+    for k, p in (("OUT_PDF", OUT_PDF), ("OUT_CSV", OUT_CSV)):
+        d = os.path.dirname(p) or "."
+        if not os.path.isdir(d):
+            print(f"ERROR: {k} directory does not exist: {d}", file=sys.stderr)
+            missing.append((k, p))
+    if missing:
+        sys.exit(1)
+
+check_inputs()
 
 # ==========================================
 # GEOMETRY, PLANE & RASTER HELPERS
