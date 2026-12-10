@@ -32,11 +32,9 @@ OUT_PDF = os.path.join(DOWNLOADS_DIR, "roof_estimate_pro_report.pdf")
 OUT_CSV = os.path.join(DOWNLOADS_DIR, "roof_takeoff_detailed.csv")
 OUT_EDGES_CSV = os.path.join(DOWNLOADS_DIR, "roof_edges.csv")
 OUT_EDGES_GEOJSON = os.path.join(DOWNLOADS_DIR, "roof_edges.geojson")  # WGS84, open in QGIS
+OUT_ESTIMATE_CSV = os.path.join(DOWNLOADS_DIR, "roof_estimates.csv")
 
 PROJECT_NAME = "Roof Inspection & Estimate"
-WASTE_FACTOR = 0.12        # 12% waste on shingles/underlayment (area)
-WASTE_FACTOR_LINEAR = 0.10 # 10% waste on ridge/valley/drip/starter (LF)
-SHINGLE_BUNDLES_PER_SQ = 3
 ORTHO_BUFFER_M = 4.5       # Padding around roof in meters for ortho views
 SITE_MAP_BUFFER_M = 35.0   # Padding for the page-1 site map
 BASEMAP_ZOOM = 16          # USGS USTopo tiles max out at zoom 16
@@ -60,16 +58,46 @@ MIN_SEG_M = 0.25           # Ignore segments / overlaps shorter than this
 COLLINEAR_TOL_M = 0.40     # Max perpendicular offset between matched edges
 ANGLE_TOL_DEG = 8.0        # Max angle between matched edges
 
-PRICING = {
-    "shingles_per_sq": 135.00,      # Architectural shingles (materials)
-    "underlayment_per_sq": 35.00,   # Synthetic underlayment + nails
-    "labor_tearoff_per_sq": 190.00, # Tear-off, disposal, & installation
-    "steep_charge_per_sq": 45.00,   # Extra labor for pitch >= STEEP_PITCH/12
-    "ridge_hip_per_lf": 6.50,       # Ridge cap + ridge vent
-    "valley_per_lf": 8.00,          # Ice & water shield + valley metal
-    "drip_edge_per_lf": 2.50,       # Drip edge metal (Eaves + Rakes)
-    "starter_strip_per_lf": 1.75,   # Starter strip shingles (Eaves only)
-    "overhead_profit_pct": 0.15     # 15% O&P / contingency
+# Each scenario prices the same measured quantities. ALL PRICES ARE PLACEHOLDERS - replace
+# with supplier / sub quotes. Line bases: order_sq (area + waste), total_sq (no waste),
+# steep_sq, ridge_hip_lf, valley_lf, eave_lf, rake_lf, eave_rake_lf (LF bases get waste_linear).
+# bundles_per_sq: round the first line up to whole bundles (None = no rounding).
+SCENARIOS = {
+    "Shingle": {
+        "title": "Architectural Shingle",
+        "waste_area": 0.12,
+        "waste_linear": 0.10,
+        "bundles_per_sq": 3,
+        "overhead_profit_pct": 0.15,
+        "lines": [
+            ("Shingles (rounded to bundles)", "order_sq", 135.00),
+            ("Underlayment & Fasteners", "order_sq", 35.00),
+            ("Tear-off & Install Labor", "total_sq", 190.00),
+            (f"Steep-Slope Charge (>={STEEP_PITCH}/12)", "steep_sq", 45.00),
+            ("Ridge Cap & Ventilation", "ridge_hip_lf", 6.50),
+            ("Valley Metal & Ice/Water", "valley_lf", 8.00),
+            ("Drip Edge (Eaves & Rakes)", "eave_rake_lf", 2.50),
+            ("Starter Strip (Eaves)", "eave_lf", 1.75),
+        ],
+    },
+    "Metal": {
+        "title": "Standing Seam Metal",
+        "waste_area": 0.10,
+        "waste_linear": 0.08,
+        "bundles_per_sq": None,
+        "overhead_profit_pct": 0.15,
+        "lines": [
+            ("Standing Seam Panels", "order_sq", 450.00),
+            ("High-Temp Underlayment", "order_sq", 55.00),
+            ("Clips, Fasteners & Sealant", "order_sq", 40.00),
+            ("Tear-off & Install Labor", "total_sq", 400.00),
+            (f"Steep-Slope Charge (>={STEEP_PITCH}/12)", "steep_sq", 75.00),
+            ("Ridge/Hip Cap & Closures", "ridge_hip_lf", 18.00),
+            ("Valley Flashing", "valley_lf", 20.00),
+            ("Eave Trim / Drip Edge", "eave_lf", 7.00),
+            ("Rake Trim", "rake_lf", 9.00),
+        ],
+    },
 }
 
 # Items photogrammetry can't see. Set qty to 0 to omit. (label, qty, unit, unit_cost)
@@ -106,7 +134,8 @@ def check_inputs():
     required = {"GEOJSON_PATH": GEOJSON_PATH, "LAZ_PATH": LAZ_PATH}
     optional = {"ORTHO_PATH": ORTHO_PATH}
     outputs = {"OUT_PDF": OUT_PDF, "OUT_CSV": OUT_CSV,
-               "OUT_EDGES_CSV": OUT_EDGES_CSV, "OUT_EDGES_GEOJSON": OUT_EDGES_GEOJSON}
+               "OUT_EDGES_CSV": OUT_EDGES_CSV, "OUT_EDGES_GEOJSON": OUT_EDGES_GEOJSON,
+               "OUT_ESTIMATE_CSV": OUT_ESTIMATE_CSV}
 
     errors = 0
     for k, p in required.items():
@@ -483,6 +512,55 @@ def compute_non_overlapping_labels(facet_records, map_width, map_height):
 # ==========================================
 # MAIN
 # ==========================================
+def build_estimate(key, sc, q):
+    """Price one scenario from measured quantities q. Returns a dict of rows and totals."""
+    wa = 1.0 + sc["waste_area"]
+    wl = 1.0 + sc["waste_linear"]
+    bundles = sc.get("bundles_per_sq")
+    order_sq = q["total_sq"] * wa
+    n_bundles = None
+    if bundles:
+        n_bundles = math.ceil(order_sq * bundles)
+        order_sq = n_bundles / bundles
+
+    bases = {
+        "order_sq": order_sq,
+        "total_sq": q["total_sq"],
+        "steep_sq": q["steep_sq"],
+        "ridge_hip_lf": q["ridge_hip_lf"] * wl,
+        "valley_lf": q["valley_lf"] * wl,
+        "eave_lf": q["eave_lf"] * wl,
+        "rake_lf": q["rake_lf"] * wl,
+        "eave_rake_lf": (q["eave_lf"] + q["rake_lf"]) * wl,
+    }
+
+    rows = []
+    for i, (label, basis, rate) in enumerate(sc["lines"]):
+        qty = bases[basis]
+        unit = "sq" if basis.endswith("_sq") else "LF"
+        qty_txt = f"{qty:.2f} {unit}" if unit == "sq" else f"{qty:.1f} {unit}"
+        if i == 0 and n_bundles:
+            qty_txt = f"{n_bundles} bdl ({qty:.2f} sq)"
+        rows.append([label, qty_txt, f"${rate:,.2f}/{unit}", qty * rate])
+
+    for label, qty, unit, unit_cost in ALLOWANCES:
+        if qty > 0:
+            rows.append([f"{label} (allow.)", f"{qty:g} {unit}", f"${unit_cost:,.2f}/{unit}", qty * unit_cost])
+
+    subtotal = sum(r[3] for r in rows)
+    op = subtotal * sc["overhead_profit_pct"]
+    total = subtotal + op
+
+    table = [[r[0], r[1], r[2], f"${r[3]:,.2f}"] for r in rows]
+    table.append(["Subtotal", "", "", f"${subtotal:,.2f}"])
+    table.append([f"Overhead & Profit ({int(sc['overhead_profit_pct'] * 100)}%)", "", "", f"${op:,.2f}"])
+    table.append(["ESTIMATED TOTAL", "", "", f"${total:,.2f}"])
+
+    order_txt = f"{n_bundles} bdl / {order_sq:.2f} sq" if n_bundles else f"{order_sq:.2f} sq"
+    return {"key": key, "title": sc["title"], "rows": rows, "table": table,
+            "subtotal": subtotal, "op": op, "total": total, "order_txt": order_txt}
+
+
 def main():
     check_inputs()
 
@@ -662,8 +740,6 @@ def main():
     num_faces = len(facet_records)
     total_sqft = df_facets["True Area (sf)"].sum()
     total_squares = total_sqft / 100.0
-    order_bundles = math.ceil(total_squares * (1.0 + WASTE_FACTOR) * SHINGLE_BUNDLES_PER_SQ)
-    order_squares = order_bundles / SHINGLE_BUNDLES_PER_SQ
     steep_squares = sum(f["squares"] for f in facet_records if f["pitch_snapped"] >= STEEP_PITCH)
 
     rel_max_height_ft = (max(all_roof_z) - ground_z) * M_TO_FT
@@ -672,40 +748,28 @@ def main():
     pitch_by_area = pd.DataFrame(facet_records).groupby("pitch_label")["true_sqft"].sum().sort_values(ascending=False)
     predominant_pitch = pitch_by_area.index[0] if not pitch_by_area.empty else "N/A"
 
-    # ---- 5. Cost estimate ----
-    wl = 1.0 + WASTE_FACTOR_LINEAR
-    ridge_hip_lf = edge_summary["Ridge"]["length_ft"] + edge_summary["Hip"]["length_ft"]
-    valley_lf = edge_summary["Valley"]["length_ft"]
-    eave_lf = edge_summary["Eave"]["length_ft"]
-    eave_rake_lf = eave_lf + edge_summary["Rake"]["length_ft"]
+    # ---- 5. Cost scenarios ----
+    quantities = {
+        "total_sq": total_squares,
+        "steep_sq": steep_squares,
+        "ridge_hip_lf": edge_summary["Ridge"]["length_ft"] + edge_summary["Hip"]["length_ft"],
+        "valley_lf": edge_summary["Valley"]["length_ft"],
+        "eave_lf": edge_summary["Eave"]["length_ft"],
+        "rake_lf": edge_summary["Rake"]["length_ft"],
+    }
+    ridge_hip_lf = quantities["ridge_hip_lf"]
+    eave_rake_lf = quantities["eave_lf"] + quantities["rake_lf"]
+    estimates = [build_estimate(k, sc, quantities) for k, sc in SCENARIOS.items()]
 
-    ridge_order = ridge_hip_lf * wl
-    valley_order = valley_lf * wl
-    drip_order = eave_rake_lf * wl
-    starter_order = eave_lf * wl
-
-    cost_rows = [
-        ["Shingles (rounded to bundles)", f"{order_bundles} bdl ({order_squares:.2f} sq)", f"${PRICING['shingles_per_sq']:,.2f}/sq", order_squares * PRICING["shingles_per_sq"]],
-        ["Underlayment & Fasteners", f"{order_squares:.2f} sq", f"${PRICING['underlayment_per_sq']:,.2f}", order_squares * PRICING["underlayment_per_sq"]],
-        ["Tear-off & Install Labor", f"{total_squares:.2f} sq", f"${PRICING['labor_tearoff_per_sq']:,.2f}", total_squares * PRICING["labor_tearoff_per_sq"]],
-        [f"Steep-Slope Charge (≥{STEEP_PITCH}/12)", f"{steep_squares:.2f} sq", f"${PRICING['steep_charge_per_sq']:,.2f}", steep_squares * PRICING["steep_charge_per_sq"]],
-        ["Ridge Cap & Ventilation", f"{ridge_order:.1f} LF", f"${PRICING['ridge_hip_per_lf']:,.2f}", ridge_order * PRICING["ridge_hip_per_lf"]],
-        ["Valley Metal & Ice/Water", f"{valley_order:.1f} LF", f"${PRICING['valley_per_lf']:,.2f}", valley_order * PRICING["valley_per_lf"]],
-        ["Drip Edge (Eaves & Rakes)", f"{drip_order:.1f} LF", f"${PRICING['drip_edge_per_lf']:,.2f}", drip_order * PRICING["drip_edge_per_lf"]],
-        ["Starter Strip (Eaves)", f"{starter_order:.1f} LF", f"${PRICING['starter_strip_per_lf']:,.2f}", starter_order * PRICING["starter_strip_per_lf"]],
-    ]
-    for label, qty, unit, unit_cost in ALLOWANCES:
-        if qty > 0:
-            cost_rows.append([f"{label} (allow.)", f"{qty:g} {unit}", f"${unit_cost:,.2f}", qty * unit_cost])
-
-    subtotal = sum(r[3] for r in cost_rows)
-    op_cost = subtotal * PRICING["overhead_profit_pct"]
-    grand_total = subtotal + op_cost
-
-    cost_table_data = [[r[0], r[1], r[2], f"${r[3]:,.2f}"] for r in cost_rows]
-    cost_table_data.append(["Subtotal", "", "", f"${subtotal:,.2f}"])
-    cost_table_data.append([f"Overhead & Profit ({int(PRICING['overhead_profit_pct'] * 100)}%)", "", "", f"${op_cost:,.2f}"])
-    cost_table_data.append(["ESTIMATED TOTAL", "", "", f"${grand_total:,.2f}"])
+    est_records = []
+    for e in estimates:
+        for label, qty_txt, rate_txt, line_total in e["rows"]:
+            est_records.append({"Scenario": e["title"], "Line Item": label, "Quantity": qty_txt,
+                                "Unit Rate": rate_txt, "Line Total": round(line_total, 2)})
+        est_records.append({"Scenario": e["title"], "Line Item": "Subtotal", "Line Total": round(e["subtotal"], 2)})
+        est_records.append({"Scenario": e["title"], "Line Item": "Overhead & Profit", "Line Total": round(e["op"], 2)})
+        est_records.append({"Scenario": e["title"], "Line Item": "ESTIMATED TOTAL", "Line Total": round(e["total"], 2)})
+    pd.DataFrame(est_records).to_csv(OUT_ESTIMATE_CSV, index=False)
 
     # ---- 6. PDF ----
     with PdfPages(OUT_PDF) as pdf:
@@ -717,12 +781,13 @@ def main():
         ax.add_patch(FancyBboxPatch((0.05, 0.905), 0.90, 0.06, boxstyle="round,pad=0.01", facecolor="#1B365D", edgecolor="none"))
         ax.text(0.07, 0.942, PROJECT_NAME.upper(), color="white", fontsize=15, fontweight="bold", va="center")
         ax.text(0.07, 0.918, f"Generated: {date.today().strftime('%B %d, %Y')}  |  Source: WebODM Point Cloud & Roof Planes", color="#D0DCE8", fontsize=8.5, va="center")
-        ax.text(0.93, 0.933, f"${grand_total:,.0f}", color="#7FE5A3", fontsize=16, fontweight="bold", ha="right", va="center")
-        ax.text(0.93, 0.913, "ESTIMATED TOTAL", color="#D0DCE8", fontsize=7.5, ha="right", va="center")
+        for i, e in enumerate(estimates):
+            y_hdr = 0.947 - i * 0.019
+            ax.text(0.93, y_hdr, f"{e['title']}:  ${e['total']:,.0f}", color="#7FE5A3", fontsize=10.5, fontweight="bold", ha="right", va="center")
 
         kpis = [
             ("TOTAL TRUE AREA", f"{total_sqft:,.0f} sq ft", f"{total_squares:.2f} Squares"),
-            ("ORDER (+WASTE)", f"{order_squares:.2f} sq", f"{order_bundles} bundles, {int(WASTE_FACTOR * 100)}% waste"),
+            ("STEEP AREA", f"{steep_squares:.2f} sq", f"Pitch >= {STEEP_PITCH}/12"),
             ("ROOF FACES", f"{num_faces} Facets", f"Main Pitch: {predominant_pitch}"),
             ("MAX REL. HEIGHT", f"{rel_max_height_ft:.1f} ft", f"Roof Rise: {roof_rise_ft:.1f} ft")
         ]
@@ -769,31 +834,52 @@ def main():
         ax_map.set_xticks([])
         ax_map.set_yticks([])
 
-        ax.text(0.05, 0.425, "ITEMIZED COST ESTIMATE", fontsize=10, fontweight="bold", color="#1B365D")
-        t_cost = ax.table(
-            cellText=cost_table_data,
-            colLabels=["Line Item", "Quantity", "Unit Rate", "Line Total"],
+        def style_header_row(tbl, ncols_left=None):
+            for (r, c), cell in tbl.get_celld().items():
+                if r == 0:
+                    cell.set_facecolor("#1B365D")
+                    cell.set_text_props(color="white", fontweight="bold")
+
+        ax.text(0.05, 0.425, "SCENARIO COMPARISON", fontsize=10, fontweight="bold", color="#1B365D")
+        cmp_rows = [[e["title"], e["order_txt"], f"${e['subtotal']:,.0f}", f"${e['op']:,.0f}",
+                     f"${e['total']:,.0f}", f"${e['total'] / total_sqft:,.2f}"] for e in estimates]
+        t_cmp = ax.table(
+            cellText=cmp_rows,
+            colLabels=["Scenario", "Material Order", "Subtotal", "O&P", "Total", "$ / sq ft"],
             cellLoc="center",
-            bbox=[0.05, 0.075, 0.90, 0.34]
+            bbox=[0.05, 0.31, 0.90, 0.045 + 0.035 * len(cmp_rows)]
         )
-        t_cost.auto_set_font_size(False)
-        t_cost.set_fontsize(8.0)
-        n_cost = len(cost_table_data)
-        for (r, c), cell in t_cost.get_celld().items():
-            if r == 0:
-                cell.set_facecolor("#1B365D")
-                cell.set_text_props(color="white", fontweight="bold")
-            elif r == n_cost:
+        t_cmp.auto_set_font_size(False)
+        t_cmp.set_fontsize(8.6)
+        style_header_row(t_cmp)
+        lowest = min(range(len(estimates)), key=lambda i: estimates[i]["total"])
+        for (r, c), cell in t_cmp.get_celld().items():
+            if r == lowest + 1 and c == 4:
                 cell.set_facecolor("#E6F4EA")
                 cell.set_text_props(fontweight="bold", color="#137333")
-            elif r >= n_cost - 2:
-                cell.set_facecolor("#F4F6F9")
-                cell.set_text_props(fontweight="bold")
             if c == 0 and r > 0:
-                cell.set_text_props(ha="left")
+                cell.set_text_props(ha="left", fontweight="bold")
+
+        ax.text(0.05, 0.255, "KEY QUANTITIES", fontsize=10, fontweight="bold", color="#1B365D")
+        t_qty = ax.table(
+            cellText=[[f"{edge_summary['Ridge']['length_ft']:,.0f} LF", f"{edge_summary['Hip']['length_ft']:,.0f} LF",
+                       f"{edge_summary['Valley']['length_ft']:,.0f} LF", f"{edge_summary['Eave']['length_ft']:,.0f} LF",
+                       f"{edge_summary['Rake']['length_ft']:,.0f} LF", f"{steep_squares:.2f} sq"]],
+            colLabels=["Ridge", "Hip", "Valley", "Eave", "Rake", f"Steep (>={STEEP_PITCH}/12)"],
+            cellLoc="center",
+            bbox=[0.05, 0.175, 0.90, 0.07]
+        )
+        t_qty.auto_set_font_size(False)
+        t_qty.set_fontsize(8.6)
+        style_header_row(t_qty)
+
+        last_page = 3 + len(estimates)
+        ax.text(0.05, 0.135, f"Itemized estimates for each scenario: pages 4-{last_page}.", fontsize=8.5, color="#333333")
+        if flagged:
+            ax.text(0.05, 0.110, f"QA: {len(flagged)} facet(s) flagged - see page 3.", fontsize=8.5, color="#B3261E", fontweight="bold")
 
         ax.text(0.05, 0.048, DISCLAIMER, fontsize=7.2, color="#666666", style="italic", wrap=True)
-        ax.text(0.05, 0.030, "Allowance lines are placeholders; step flashing is not auto-detected. Edit ALLOWANCES in the config block.", fontsize=7.2, color="#666666", style="italic")
+        ax.text(0.05, 0.030, "Prices and allowance lines are placeholders; step flashing is not auto-detected. Edit SCENARIOS / ALLOWANCES in the config block.", fontsize=7.2, color="#666666", style="italic")
         pdf.savefig(fig, dpi=200)
         plt.close(fig)
 
@@ -964,7 +1050,47 @@ def main():
         pdf.savefig(fig, dpi=200)
         plt.close(fig)
 
-    print(f"Done! Saved 3-page PDF report to: {OUT_PDF}")
+        # PAGES 4+: itemized estimate per scenario
+        for e in estimates:
+            fig = plt.figure(figsize=(8.5, 11))
+            ax = fig.add_axes([0, 0, 1, 1])
+            ax.axis("off")
+            ax.add_patch(FancyBboxPatch((0.05, 0.905), 0.90, 0.06, boxstyle="round,pad=0.01", facecolor="#1B365D", edgecolor="none"))
+            ax.text(0.07, 0.942, f"{e['title'].upper()} ESTIMATE", color="white", fontsize=15, fontweight="bold", va="center")
+            ax.text(0.07, 0.918, f"{PROJECT_NAME}  |  {total_sqft:,.0f} sq ft true area  |  {total_squares:.2f} squares", color="#D0DCE8", fontsize=8.5, va="center")
+            ax.text(0.93, 0.933, f"${e['total']:,.0f}", color="#7FE5A3", fontsize=16, fontweight="bold", ha="right", va="center")
+            ax.text(0.93, 0.913, "ESTIMATED TOTAL", color="#D0DCE8", fontsize=7.5, ha="right", va="center")
+
+            n_rows = len(e["table"])
+            tbl_h = min(0.80, 0.045 * (n_rows + 1))
+            t_est = ax.table(
+                cellText=e["table"],
+                colLabels=["Line Item", "Quantity", "Unit Rate", "Line Total"],
+                cellLoc="center",
+                bbox=[0.05, 0.88 - tbl_h, 0.90, tbl_h]
+            )
+            t_est.auto_set_font_size(False)
+            t_est.set_fontsize(9)
+            for (r, c), cell in t_est.get_celld().items():
+                if r == 0:
+                    cell.set_facecolor("#1B365D")
+                    cell.set_text_props(color="white", fontweight="bold")
+                elif r == n_rows:
+                    cell.set_facecolor("#E6F4EA")
+                    cell.set_text_props(fontweight="bold", color="#137333")
+                elif r >= n_rows - 2:
+                    cell.set_facecolor("#F4F6F9")
+                    cell.set_text_props(fontweight="bold")
+                if c == 0 and r > 0:
+                    cell.set_text_props(ha="left")
+
+            ax.text(0.05, 0.048, DISCLAIMER, fontsize=7.2, color="#666666", style="italic", wrap=True)
+            ax.text(0.05, 0.030, "Prices and allowance lines are placeholders; replace with supplier / subcontractor quotes.", fontsize=7.2, color="#666666", style="italic")
+            pdf.savefig(fig, dpi=200)
+            plt.close(fig)
+
+    print(f"Done! Saved {3 + len(estimates)}-page PDF report to: {OUT_PDF}")
+    print(f"Saved scenario estimates CSV to: {OUT_ESTIMATE_CSV}")
     print(f"Saved facet CSV to: {OUT_CSV}")
     print(f"Saved edge CSV to: {OUT_EDGES_CSV}")
     if os.path.isfile(OUT_EDGES_GEOJSON):
