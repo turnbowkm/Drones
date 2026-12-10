@@ -2,6 +2,7 @@ import os
 import sys
 import json
 import math
+import textwrap
 from datetime import date
 import numpy as np
 import pandas as pd
@@ -10,12 +11,14 @@ import rasterio
 from rasterio.windows import from_bounds
 import contextily as cx
 import shapely
-from shapely.geometry import shape, LineString, Point
+from shapely.geometry import shape, LineString, Point, Polygon as ShpPolygon
 from shapely.ops import transform
 from pyproj import Transformer
 import matplotlib.pyplot as plt
 from matplotlib.patches import Polygon as MplPolygon, FancyBboxPatch
 from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.collections import LineCollection
+from matplotlib.lines import Line2D
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
 # ==========================================
@@ -24,6 +27,16 @@ from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 DOWNLOADS_DIR = r"C:\Users\Kevin\Downloads"
 TASK_PREFIX = "Task-of-2026-07-06T050521206Z"
 
+# ---- INPUT FILES (from the WebODM task export) ----
+# REQUIRED - the script exits with an error if either is missing:
+#   GEOJSON_PATH  Roof facet polygons you traced in WebODM (the "measurements" export).
+#                 One polygon per roof face; the "name" property is used as the facet label.
+#   LAZ_PATH      Georeferenced point cloud (COPC .laz). Used for plane fitting, edge
+#                 classification (ridge/hip/valley) and roof height. Must share the
+#                 GeoJSON's coordinate system (or the GeoJSON must be lon/lat).
+# OPTIONAL - a warning is printed and the report is built without it:
+#   ORTHO_PATH    Orthophoto GeoTIFF. Only used for the imagery on pages 1-2.
+# Also optional: an internet connection for the page-1 street basemap (skipped on failure).
 GEOJSON_PATH = os.path.join(DOWNLOADS_DIR, f"{TASK_PREFIX}-measurements.geojson")
 LAZ_PATH = os.path.join(DOWNLOADS_DIR, f"{TASK_PREFIX}-georeferenced_model.copc.laz")
 ORTHO_PATH = os.path.join(DOWNLOADS_DIR, f"{TASK_PREFIX}-orthophoto.tif")
@@ -33,6 +46,17 @@ OUT_CSV = os.path.join(DOWNLOADS_DIR, "roof_takeoff_detailed.csv")
 OUT_EDGES_CSV = os.path.join(DOWNLOADS_DIR, "roof_edges.csv")
 OUT_EDGES_GEOJSON = os.path.join(DOWNLOADS_DIR, "roof_edges.geojson")  # WGS84, open in QGIS
 OUT_ESTIMATE_CSV = os.path.join(DOWNLOADS_DIR, "roof_estimates.csv")
+OUT_CUTLIST_CSV = os.path.join(DOWNLOADS_DIR, "roof_metal_cutlist.csv")
+
+# ---- SCENARIO TOGGLES ----
+# True = include in the report. Each enabled scenario adds 2 pages (estimate + install layout)
+# and a row on the page-1 comparison; report order follows this dict. Keys must match SCENARIOS.
+SCENARIO_TOGGLES = {
+    "Shingle": True,            # Architectural shingle
+    "StandingSeam": True,       # Standing seam metal
+    "ExposedFastener": True,    # Exposed-fastener metal (R-panel / PBR)
+    "MetalTile": True,          # Stone-coated steel tile
+}
 
 PROJECT_NAME = "Roof Inspection & Estimate"
 ORTHO_BUFFER_M = 4.5       # Padding around roof in meters for ortho views
@@ -60,7 +84,8 @@ ANGLE_TOL_DEG = 8.0        # Max angle between matched edges
 
 # Each scenario prices the same measured quantities. ALL PRICES ARE PLACEHOLDERS - replace
 # with supplier / sub quotes. Line bases: order_sq (area + waste), total_sq (no waste),
-# steep_sq, ridge_hip_lf, valley_lf, eave_lf, rake_lf, eave_rake_lf (LF bases get waste_linear).
+# steep_sq, ridge_hip_lf, valley_lf, eave_lf, rake_lf, eave_rake_lf, eave_ridge_lf (LF bases get waste_linear).
+# layout style: "shingle" (staggered courses) or anything else = panels run eave to ridge.
 # bundles_per_sq: round the first line up to whole bundles (None = no rounding).
 SCENARIOS = {
     "Shingle": {
@@ -69,6 +94,27 @@ SCENARIOS = {
         "waste_linear": 0.10,
         "bundles_per_sq": 3,
         "overhead_profit_pct": 0.15,
+        "layout": {
+            "style": "shingle",
+            "exposure_in": 5.625,       # Course exposure (5-5/8 in typical)
+            "shingle_width_in": 39.375, # Shingle length (39-3/8 in typical)
+            "stagger_in": 6.0,          # Joint offset between courses
+            "edge_labels": {
+                "Eave": "Drip edge + starter strip",
+                "Rake": "Drip edge (over underlayment)",
+                "Ridge": "Ridge cap",
+                "Hip": "Hip cap",
+                "Valley": "Valley metal + ice & water",
+            },
+            "steps": [
+                "Tear off to the deck; repair or replace damaged decking.",
+                "Drip edge at eaves, then underlayment, then drip edge at rakes (over underlayment).",
+                "Ice & water shield at eaves and valleys per local code.",
+                "Valley metal, then starter strip along the eaves.",
+                "Shingle courses from the eave up at the exposure shown, staggering joints each course.",
+                "Hip and ridge cap last, working away from the prevailing wind.",
+            ],
+        },
         "lines": [
             ("Shingles (rounded to bundles)", "order_sq", 135.00),
             ("Underlayment & Fasteners", "order_sq", 35.00),
@@ -80,12 +126,31 @@ SCENARIOS = {
             ("Starter Strip (Eaves)", "eave_lf", 1.75),
         ],
     },
-    "Metal": {
+    "StandingSeam": {
         "title": "Standing Seam Metal",
         "waste_area": 0.10,
         "waste_linear": 0.08,
         "bundles_per_sq": None,
         "overhead_profit_pct": 0.15,
+        "layout": {
+            "style": "standing_seam",
+            "panel_width_in": 16.0,     # Panel coverage width
+            "edge_labels": {
+                "Eave": "Eave trim / drip edge",
+                "Rake": "Rake trim",
+                "Ridge": "Ridge cap + closures",
+                "Hip": "Hip cap + closures",
+                "Valley": "Valley flashing",
+            },
+            "steps": [
+                "Tear off to the deck; repair decking; install high-temp underlayment.",
+                "Eave trim first, then valley flashing.",
+                "Start the first panel square to the eave at a rake; fasten clips at manufacturer spacing.",
+                "Run panels eave to ridge, interlocking and seaming as you go. Hips need angle-cut panels.",
+                "Cut panels to the cut list (add eave overhang; not included in the list).",
+                "Rake trim, then ridge and hip caps with closures last.",
+            ],
+        },
         "lines": [
             ("Standing Seam Panels", "order_sq", 450.00),
             ("High-Temp Underlayment", "order_sq", 55.00),
@@ -98,7 +163,89 @@ SCENARIOS = {
             ("Rake Trim", "rake_lf", 9.00),
         ],
     },
+    "ExposedFastener": {
+        "title": "Exposed-Fastener Metal (R-Panel)",
+        "waste_area": 0.08,
+        "waste_linear": 0.08,
+        "bundles_per_sq": None,
+        "overhead_profit_pct": 0.15,
+        "layout": {
+            "style": "panel",
+            "panel_width_in": 36.0,     # R-panel / PBR coverage width
+            "rib_spacing_in": 9.0,      # Rib spacing drawn within each panel
+            "line_label": "Panel laps",
+            "edge_labels": {
+                "Eave": "Eave trim / drip edge",
+                "Rake": "Rake trim",
+                "Ridge": "Ridge cap + foam closures",
+                "Hip": "Hip cap + foam closures",
+                "Valley": "Valley flashing",
+            },
+            "steps": [
+                "Tear off to the deck; repair decking; install synthetic underlayment.",
+                "Eave trim first, then valley flashing.",
+                "Start at a rake; run panels eave to ridge, lapping each over the previous panel with butyl tape in the side lap.",
+                "Fasten with washered screws at the manufacturer's pattern; do not overdrive. Plan to re-check screws periodically.",
+                "Foam closure strips at eave and ridge, then rake trim, then ridge and hip caps.",
+                "Cut panels to the cut list (hips and valleys need angle cuts).",
+            ],
+        },
+        "lines": [
+            ("Exposed-Fastener Panels (R-Panel)", "order_sq", 260.00),
+            ("Synthetic Underlayment", "order_sq", 40.00),
+            ("Screws w/ Washers & Butyl Tape", "order_sq", 25.00),
+            ("Tear-off & Install Labor", "total_sq", 275.00),
+            (f"Steep-Slope Charge (>={STEEP_PITCH}/12)", "steep_sq", 60.00),
+            ("Ridge/Hip Cap", "ridge_hip_lf", 12.00),
+            ("Valley Flashing", "valley_lf", 14.00),
+            ("Eave Trim / Drip Edge", "eave_lf", 5.00),
+            ("Rake Trim", "rake_lf", 6.00),
+            ("Foam Closure Strips (Eave & Ridge)", "eave_ridge_lf", 3.50),
+        ],
+    },
+    "MetalTile": {
+        "title": "Stone-Coated Steel Tile",
+        "waste_area": 0.12,
+        "waste_linear": 0.10,
+        "bundles_per_sq": None,
+        "overhead_profit_pct": 0.15,
+        "layout": {
+            "style": "shingle",         # Courses of overlapping tiles
+            "exposure_in": 14.0,        # Course exposure
+            "shingle_width_in": 52.0,   # Tile panel length
+            "stagger_in": 0.0,          # 0 = joints line up; set e.g. 13 to stagger
+            "line_label": "Tile courses",
+            "edge_labels": {
+                "Eave": "Eave closure + drip edge",
+                "Rake": "Rake trim / drip edge",
+                "Ridge": "Ridge cap",
+                "Hip": "Hip cap",
+                "Valley": "Valley flashing",
+            },
+            "steps": [
+                "Tear off to the deck; repair decking; install underlayment (battens if required by the system).",
+                "Drip edge and eave closure, then valley flashing.",
+                "Lay tile panels from the eave up, overlapping courses at the exposure shown.",
+                "Fasten per manufacturer pattern; walk only on the supported areas of the tile.",
+                "Rake trim, then hip and ridge caps last.",
+                "Check the manufacturer's spec for stagger, headlap and batten spacing.",
+            ],
+        },
+        "lines": [
+            ("Stone-Coated Steel Tiles", "order_sq", 520.00),
+            ("Underlayment", "order_sq", 45.00),
+            ("Battens, Fasteners & Sealant", "order_sq", 60.00),
+            ("Tear-off & Install Labor", "total_sq", 450.00),
+            (f"Steep-Slope Charge (>={STEEP_PITCH}/12)", "steep_sq", 80.00),
+            ("Ridge/Hip Cap", "ridge_hip_lf", 24.00),
+            ("Valley Flashing", "valley_lf", 26.00),
+            ("Eave Closure / Starter", "eave_lf", 8.00),
+            ("Drip Edge (Eaves & Rakes)", "eave_rake_lf", 6.00),
+        ],
+    },
 }
+
+ACTIVE_SCENARIOS = [k for k, on in SCENARIO_TOGGLES.items() if on and k in SCENARIOS]
 
 # Items photogrammetry can't see. Set qty to 0 to omit. (label, qty, unit, unit_cost)
 # Step flashing LF must be entered by hand: wall-adjacent edges are not detectable here
@@ -135,9 +282,19 @@ def check_inputs():
     optional = {"ORTHO_PATH": ORTHO_PATH}
     outputs = {"OUT_PDF": OUT_PDF, "OUT_CSV": OUT_CSV,
                "OUT_EDGES_CSV": OUT_EDGES_CSV, "OUT_EDGES_GEOJSON": OUT_EDGES_GEOJSON,
-               "OUT_ESTIMATE_CSV": OUT_ESTIMATE_CSV}
+               "OUT_ESTIMATE_CSV": OUT_ESTIMATE_CSV, "OUT_CUTLIST_CSV": OUT_CUTLIST_CSV}
 
     errors = 0
+    bad = [k for k in SCENARIO_TOGGLES if k not in SCENARIOS]
+    if bad:
+        print(f"ERROR: SCENARIO_TOGGLES has unknown keys {bad}; valid: {list(SCENARIOS)}", file=sys.stderr)
+        errors += 1
+    for k in SCENARIOS:
+        if k not in SCENARIO_TOGGLES:
+            print(f"WARNING: scenario '{k}' is not in SCENARIO_TOGGLES (treated as off)", file=sys.stderr)
+    if not ACTIVE_SCENARIOS:
+        print("ERROR: no scenarios enabled in SCENARIO_TOGGLES", file=sys.stderr)
+        errors += 1
     for k, p in required.items():
         if not os.path.isfile(p):
             print(f"ERROR: {k} not found: {p}", file=sys.stderr)
@@ -512,6 +669,233 @@ def compute_non_overlapping_labels(facet_records, map_width, map_height):
 # ==========================================
 # MAIN
 # ==========================================
+def iter_lines(g):
+    if g is None or g.is_empty:
+        return
+    if g.geom_type == "LineString":
+        yield g
+    elif hasattr(g, "geoms"):
+        for sg in g.geoms:
+            yield from iter_lines(sg)
+
+
+def iter_polys(g):
+    if g is None or g.is_empty:
+        return
+    if g.geom_type == "Polygon":
+        yield g
+    elif hasattr(g, "geoms"):
+        for sg in g.geoms:
+            yield from iter_polys(sg)
+
+
+def clip_segments(poly, p0, p1):
+    """Clip many segments (arrays of start/end XY) to a polygon. Returns list of (N,2) arrays."""
+    p0, p1 = np.asarray(p0), np.asarray(p1)
+    if len(p0) == 0:
+        return []
+    lines = shapely.linestrings(np.stack([p0, p1], axis=1))
+    out = []
+    for g in shapely.intersection(lines, poly):
+        for ls in iter_lines(g):
+            out.append(np.array(ls.coords)[:, :2])
+    return out
+
+
+def facet_frame(f):
+    """Unit downslope direction d and along-eave direction e (plan view)."""
+    a, b = f["normal"][0], f["normal"][1]
+    h = math.hypot(a, b)
+    d = np.array([a / h, b / h]) if h > 1e-4 else np.array([0.0, -1.0])
+    e = np.array([-d[1], d[0]])
+    return d, e
+
+
+def facet_extents(f, d, e):
+    xy = np.array(f["poly"].exterior.coords)[:, :2]
+    s, t = xy @ d, xy @ e
+    return s.min(), s.max(), t.min(), t.max()
+
+
+def draw_shingle_layout(ax, f, lay):
+    d, e = facet_frame(f)
+    poly = f["poly"]
+    s_min, s_max, t_min, t_max = facet_extents(f, d, e)
+    nz = max(abs(f["normal"][2]), 0.1)
+    exp_m = lay["exposure_in"] * 0.0254
+    step = exp_m * nz  # course spacing in plan view
+    n_courses = max(1, int(math.ceil((s_max - s_min) / nz / exp_m)))
+
+    ks = np.arange(1, n_courses)
+    s_lines = s_max - ks * step
+    p0 = s_lines[:, None] * d + (t_min - 1.0) * e
+    p1 = s_lines[:, None] * d + (t_max + 1.0) * e
+    ax.add_collection(LineCollection(clip_segments(poly, p0, p1), colors="black",
+                                     linewidths=0.3, alpha=0.6, zorder=3))
+
+    W = lay["shingle_width_in"] * 0.0254
+    off = lay["stagger_in"] * 0.0254
+    n_cols = int(math.ceil((t_max - t_min) / W)) + 2
+    j0, j1 = [], []
+    for k in range(n_courses):
+        s_hi = s_max - k * step
+        phase = (k * off) % W
+        ts = t_min - W + phase + np.arange(n_cols + 1) * W
+        j0.append(s_hi * d + ts[:, None] * e)
+        j1.append((s_hi - step) * d + ts[:, None] * e)
+    ax.add_collection(LineCollection(clip_segments(poly, np.vstack(j0), np.vstack(j1)), colors="black",
+                                     linewidths=0.2, alpha=0.35, zorder=3))
+
+    return {"Facet": f["name"], "Pitch": f["pitch_label"], "Courses": n_courses, "Squares": f["squares"]}
+
+
+def draw_metal_layout(ax, f, lay, scenario_title, cutlist):
+    d, e = facet_frame(f)
+    poly = f["poly"]
+    s_min, s_max, t_min, t_max = facet_extents(f, d, e)
+    nz = max(abs(f["normal"][2]), 0.1)
+    cov = lay["panel_width_in"] * 0.0254
+    n_strips = max(1, int(math.ceil((t_max - t_min) / cov)))
+    ts = t_min + np.arange(n_strips + 1) * cov
+
+    p0 = (s_min - 1.0) * d + ts[:, None] * e
+    p1 = (s_max + 1.0) * d + ts[:, None] * e
+    ax.add_collection(LineCollection(clip_segments(poly, p0, p1), colors="black",
+                                     linewidths=0.5, alpha=0.7, zorder=3))
+
+    rib = lay.get("rib_spacing_in")
+    if rib:
+        rib_m = rib * 0.0254
+        n_ribs = int(math.ceil((t_max - t_min) / rib_m)) + 1
+        tr = t_min + np.arange(n_ribs + 1) * rib_m
+        r0 = (s_min - 1.0) * d + tr[:, None] * e
+        r1 = (s_max + 1.0) * d + tr[:, None] * e
+        ax.add_collection(LineCollection(clip_segments(poly, r0, r1), colors="black",
+                                         linewidths=0.2, alpha=0.3, zorder=3))
+
+    lens = []
+    for i in range(n_strips):
+        strip = ShpPolygon([(s_min - 1.0) * d + ts[i] * e, (s_max + 1.0) * d + ts[i] * e,
+                            (s_max + 1.0) * d + ts[i + 1] * e, (s_min - 1.0) * d + ts[i + 1] * e])
+        for pg in iter_polys(strip.intersection(poly)):
+            ax.add_patch(MplPolygon(np.array(pg.exterior.coords)[:, :2], closed=True,
+                                    facecolor=f["color"], edgecolor="none",
+                                    alpha=0.30 if i % 2 == 0 else 0.10, zorder=2))
+        tc = t_min + (i + 0.5) * cov
+        c0 = ((s_min - 1.0) * d + tc * e)[None, :]
+        c1 = ((s_max + 1.0) * d + tc * e)[None, :]
+        for pc in clip_segments(poly, c0, c1):
+            plan_len = float(np.linalg.norm(np.diff(pc, axis=0), axis=1).sum())
+            if plan_len < 0.15:
+                continue
+            lens.append(plan_len / nz * M_TO_FT)
+
+    for n, L in enumerate(lens, start=1):
+        cutlist.append({"Scenario": scenario_title, "Facet": f["name"], "Panel": n,
+                        "Length (ft)": round(L, 2), "Length (in)": round(L * 12.0, 1)})
+
+    return {"Facet": f["name"], "Panels": len(lens),
+            "Longest (ft)": round(max(lens), 1) if lens else 0.0,
+            "Total (LF)": round(sum(lens), 1)}
+
+
+def install_layout_page(pdf, sc, facet_records, edges, roof_bounds, cutlist):
+    """Plan-view installation layout (course / panel direction, trim locations) for one scenario."""
+    lay = sc["layout"]
+    style = lay["style"]
+
+    fig = plt.figure(figsize=(8.5, 11))
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.axis("off")
+    ax.add_patch(FancyBboxPatch((0.05, 0.905), 0.90, 0.06, boxstyle="round,pad=0.01", facecolor="#1B365D", edgecolor="none"))
+    ax.text(0.07, 0.942, f"{sc['title'].upper()} INSTALLATION LAYOUT", color="white", fontsize=15, fontweight="bold", va="center")
+    sub = (f"Courses at {lay['exposure_in']} in exposure, {lay['stagger_in']} in stagger" if style == "shingle"
+           else f"Panels run eave to ridge, {lay['panel_width_in']} in coverage")
+    ax.text(0.07, 0.918, sub + "  |  plan view, north up", color="#D0DCE8", fontsize=8.5, va="center")
+
+    ax_l = fig.add_axes([0.05, 0.47, 0.90, 0.42])
+    ax_l.set_aspect("equal", adjustable="box")
+    ax_l.axis("off")
+
+    for f in facet_records:
+        x, y = f["poly"].exterior.xy
+        ax_l.add_patch(MplPolygon(np.column_stack((x, y)), closed=True, facecolor=f["color"],
+                                  edgecolor="none", alpha=0.12, zorder=1))
+
+    schedule = []
+    for f in facet_records:
+        if style == "shingle":
+            schedule.append(draw_shingle_layout(ax_l, f, lay))
+        else:
+            schedule.append(draw_metal_layout(ax_l, f, lay, sc["title"], cutlist))
+
+    arrow_len = 0.04 * max(roof_bounds[2] - roof_bounds[0], roof_bounds[3] - roof_bounds[1])
+    for f in facet_records:
+        d, e = facet_frame(f)
+        pt = f["poly"].representative_point()
+        c = np.array([pt.x, pt.y])
+        ax_l.annotate("", xy=c + d * arrow_len / 2, xytext=c - d * arrow_len / 2,
+                      arrowprops=dict(arrowstyle="-|>", color="black", lw=1.0), zorder=6)
+        lp = c + e * arrow_len * 0.9
+        ax_l.text(lp[0], lp[1], f["name"], fontsize=5.5, fontweight="bold", ha="center", va="center", zorder=7,
+                  bbox=dict(boxstyle="round,pad=0.15", facecolor="white", edgecolor="none", alpha=0.8))
+
+    types_present = []
+    for ed in edges:
+        ax_l.plot([ed["p1"][0], ed["p2"][0]], [ed["p1"][1], ed["p2"][1]], color=EDGE_COLORS[ed["type"]],
+                  lw=2.0, solid_capstyle="round", zorder=5)
+        if ed["type"] not in types_present:
+            types_present.append(ed["type"])
+
+    pad = 1.5
+    ax_l.set_xlim(roof_bounds[0] - pad, roof_bounds[2] + pad)
+    ax_l.set_ylim(roof_bounds[1] - pad, roof_bounds[3] + pad)
+
+    handles = [Line2D([0], [0], color=EDGE_COLORS[t], lw=2.5, label=lay["edge_labels"][t])
+               for t in ["Eave", "Rake", "Ridge", "Hip", "Valley"] if t in types_present]
+    handles.append(Line2D([0], [0], color="black", lw=0.6,
+                          label=lay.get("line_label", "Shingle courses" if style == "shingle" else "Panel seams")))
+    ax_l.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, -0.01),
+                ncol=3, fontsize=7, frameon=True, facecolor="#F8FAFC")
+
+    ax.text(0.05, 0.415, "INSTALLATION SEQUENCE", fontsize=10, fontweight="bold", color="#1B365D")
+    steps_txt = "\n".join(textwrap.fill(f"{i}. {t}", width=58, subsequent_indent="    ")
+                          for i, t in enumerate(lay["steps"], start=1))
+    ax.text(0.05, 0.398, steps_txt, fontsize=7.8, color="#222222", va="top", linespacing=1.5)
+
+    title = "COURSE SCHEDULE" if style == "shingle" else "PANEL SCHEDULE"
+    ax.text(0.52, 0.415, title, fontsize=10, fontweight="bold", color="#1B365D")
+    cols = list(schedule[0].keys())
+    rows = [[str(r[c]) for c in cols] for r in schedule]
+    if style == "shingle":
+        total_row = ["TOTAL", "", "", f"{sum(r['Squares'] for r in schedule):.2f}"]
+    else:
+        total_row = ["TOTAL", str(sum(r["Panels"] for r in schedule)),
+                     f"{max(r['Longest (ft)'] for r in schedule):.1f}",
+                     f"{sum(r['Total (LF)'] for r in schedule):,.1f}"]
+    rows.append(total_row)
+    tbl_h = min(0.33, 0.025 * (len(rows) + 1))
+    t = ax.table(cellText=rows, colLabels=cols, cellLoc="center", bbox=[0.52, 0.40 - tbl_h, 0.43, tbl_h])
+    t.auto_set_font_size(False)
+    t.set_fontsize(8 if len(rows) <= 14 else 6.5)
+    for (r, c), cell in t.get_celld().items():
+        if r == 0:
+            cell.set_facecolor("#1B365D")
+            cell.set_text_props(color="white", fontweight="bold")
+        elif r == len(rows):
+            cell.set_facecolor("#E6F4EA")
+            cell.set_text_props(fontweight="bold")
+        elif c == 0:
+            col = facet_records[r - 1]["color"]
+            cell.set_facecolor(col)
+            cell.set_text_props(color=text_color_for_bg(col), fontweight="bold")
+
+    ax.text(0.05, 0.048, "Schematic layout: shows course/panel direction and trim locations, not exact cut positions. Arrows point downslope. "
+            "Follow manufacturer instructions and local code.", fontsize=7.2, color="#666666", style="italic", wrap=True)
+    pdf.savefig(fig, dpi=200)
+    plt.close(fig)
+
+
 def build_estimate(key, sc, q):
     """Price one scenario from measured quantities q. Returns a dict of rows and totals."""
     wa = 1.0 + sc["waste_area"]
@@ -532,6 +916,7 @@ def build_estimate(key, sc, q):
         "eave_lf": q["eave_lf"] * wl,
         "rake_lf": q["rake_lf"] * wl,
         "eave_rake_lf": (q["eave_lf"] + q["rake_lf"]) * wl,
+        "eave_ridge_lf": (q["eave_lf"] + q["ridge_hip_lf"]) * wl,
     }
 
     rows = []
@@ -759,7 +1144,7 @@ def main():
     }
     ridge_hip_lf = quantities["ridge_hip_lf"]
     eave_rake_lf = quantities["eave_lf"] + quantities["rake_lf"]
-    estimates = [build_estimate(k, sc, quantities) for k, sc in SCENARIOS.items()]
+    estimates = [build_estimate(k, SCENARIOS[k], quantities) for k in ACTIVE_SCENARIOS]
 
     est_records = []
     for e in estimates:
@@ -772,6 +1157,7 @@ def main():
     pd.DataFrame(est_records).to_csv(OUT_ESTIMATE_CSV, index=False)
 
     # ---- 6. PDF ----
+    cutlist = []
     with PdfPages(OUT_PDF) as pdf:
         # PAGE 1: header, KPIs, site map, costs
         fig = plt.figure(figsize=(8.5, 11))
@@ -781,9 +1167,10 @@ def main():
         ax.add_patch(FancyBboxPatch((0.05, 0.905), 0.90, 0.06, boxstyle="round,pad=0.01", facecolor="#1B365D", edgecolor="none"))
         ax.text(0.07, 0.942, PROJECT_NAME.upper(), color="white", fontsize=15, fontweight="bold", va="center")
         ax.text(0.07, 0.918, f"Generated: {date.today().strftime('%B %d, %Y')}  |  Source: WebODM Point Cloud & Roof Planes", color="#D0DCE8", fontsize=8.5, va="center")
+        hdr_step = min(0.019, 0.045 / max(len(estimates), 1))
         for i, e in enumerate(estimates):
-            y_hdr = 0.947 - i * 0.019
-            ax.text(0.93, y_hdr, f"{e['title']}:  ${e['total']:,.0f}", color="#7FE5A3", fontsize=10.5, fontweight="bold", ha="right", va="center")
+            y_hdr = 0.9565 - i * hdr_step
+            ax.text(0.93, y_hdr, f"{e['title']}:  ${e['total']:,.0f}", color="#7FE5A3", fontsize=10.5 if len(estimates) <= 2 else 8.5, fontweight="bold", ha="right", va="center")
 
         kpis = [
             ("TOTAL TRUE AREA", f"{total_sqft:,.0f} sq ft", f"{total_squares:.2f} Squares"),
@@ -841,13 +1228,14 @@ def main():
                     cell.set_text_props(color="white", fontweight="bold")
 
         ax.text(0.05, 0.425, "SCENARIO COMPARISON", fontsize=10, fontweight="bold", color="#1B365D")
+        cmp_bottom = 0.415 - 0.03 * (len(estimates) + 1)
         cmp_rows = [[e["title"], e["order_txt"], f"${e['subtotal']:,.0f}", f"${e['op']:,.0f}",
                      f"${e['total']:,.0f}", f"${e['total'] / total_sqft:,.2f}"] for e in estimates]
         t_cmp = ax.table(
             cellText=cmp_rows,
             colLabels=["Scenario", "Material Order", "Subtotal", "O&P", "Total", "$ / sq ft"],
             cellLoc="center",
-            bbox=[0.05, 0.31, 0.90, 0.045 + 0.035 * len(cmp_rows)]
+            bbox=[0.05, cmp_bottom, 0.90, 0.03 * (len(estimates) + 1)]
         )
         t_cmp.auto_set_font_size(False)
         t_cmp.set_fontsize(8.6)
@@ -860,23 +1248,23 @@ def main():
             if c == 0 and r > 0:
                 cell.set_text_props(ha="left", fontweight="bold")
 
-        ax.text(0.05, 0.255, "KEY QUANTITIES", fontsize=10, fontweight="bold", color="#1B365D")
+        ax.text(0.05, cmp_bottom - 0.03, "KEY QUANTITIES", fontsize=10, fontweight="bold", color="#1B365D")
         t_qty = ax.table(
             cellText=[[f"{edge_summary['Ridge']['length_ft']:,.0f} LF", f"{edge_summary['Hip']['length_ft']:,.0f} LF",
                        f"{edge_summary['Valley']['length_ft']:,.0f} LF", f"{edge_summary['Eave']['length_ft']:,.0f} LF",
                        f"{edge_summary['Rake']['length_ft']:,.0f} LF", f"{steep_squares:.2f} sq"]],
             colLabels=["Ridge", "Hip", "Valley", "Eave", "Rake", f"Steep (>={STEEP_PITCH}/12)"],
             cellLoc="center",
-            bbox=[0.05, 0.175, 0.90, 0.07]
+            bbox=[0.05, cmp_bottom - 0.115, 0.90, 0.07]
         )
         t_qty.auto_set_font_size(False)
         t_qty.set_fontsize(8.6)
         style_header_row(t_qty)
 
-        last_page = 3 + len(estimates)
-        ax.text(0.05, 0.135, f"Itemized estimates for each scenario: pages 4-{last_page}.", fontsize=8.5, color="#333333")
+        last_page = 3 + 2 * len(estimates)
+        ax.text(0.05, cmp_bottom - 0.145, f"Per scenario: itemized estimate + installation layout, pages 4-{last_page}.", fontsize=8.5, color="#333333")
         if flagged:
-            ax.text(0.05, 0.110, f"QA: {len(flagged)} facet(s) flagged - see page 3.", fontsize=8.5, color="#B3261E", fontweight="bold")
+            ax.text(0.05, cmp_bottom - 0.170, f"QA: {len(flagged)} facet(s) flagged - see page 3.", fontsize=8.5, color="#B3261E", fontweight="bold")
 
         ax.text(0.05, 0.048, DISCLAIMER, fontsize=7.2, color="#666666", style="italic", wrap=True)
         ax.text(0.05, 0.030, "Prices and allowance lines are placeholders; step flashing is not auto-detected. Edit SCENARIOS / ALLOWANCES in the config block.", fontsize=7.2, color="#666666", style="italic")
@@ -1089,7 +1477,12 @@ def main():
             pdf.savefig(fig, dpi=200)
             plt.close(fig)
 
-    print(f"Done! Saved {3 + len(estimates)}-page PDF report to: {OUT_PDF}")
+            install_layout_page(pdf, SCENARIOS[e["key"]], facet_records, edges, roof_bounds, cutlist)
+
+    if cutlist:
+        pd.DataFrame(cutlist).to_csv(OUT_CUTLIST_CSV, index=False)
+        print(f"Saved metal panel cut list to: {OUT_CUTLIST_CSV}")
+    print(f"Done! Saved {3 + 2 * len(estimates)}-page PDF report to: {OUT_PDF}")
     print(f"Saved scenario estimates CSV to: {OUT_ESTIMATE_CSV}")
     print(f"Saved facet CSV to: {OUT_CSV}")
     print(f"Saved edge CSV to: {OUT_EDGES_CSV}")
