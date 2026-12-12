@@ -57,12 +57,14 @@ h1{font-size:15px;font-weight:500;padding:0 12px;white-space:nowrap}
     <div class="sep"></div>
     <span class="toolbar-label">Basemap:</span>
     <select id="basemapSelect" onchange="switchBasemap(this.value)" style="padding:5px 8px;border:1px solid #ccc;border-radius:6px;font-size:13px;background:#fff;color:#111;cursor:pointer">
-      <option value="satellite" selected>Satellite (Esri)</option>
+      <option value="satellite" selected>Satellite (Esri, most current)</option>
+      <option value="clarity">Satellite Clarity (Esri, often sharper)</option>
       <option value="imagery">Satellite + labels (Esri)</option>
       <option value="streets">Streets (Esri)</option>
       <option value="topo">Topo (USGS)</option>
       <option value="dark">Dark (CARTO)</option>
     </select>
+    <span class="toolbar-label" id="imgInfo" title="Sharpest imagery level available at the map center"></span>
   </div>
   <div class="main">
     <div id="map"></div>
@@ -155,8 +157,12 @@ const map = L.map('map', {maxZoom: 22}).setView([37.742, -88.910], 13);
 // Basemaps that need no API key. maxNativeZoom = deepest zoom the server has;
 // Leaflet enlarges those tiles beyond it so you can zoom in close on a roof.
 const ESRI = 'https://server.arcgisonline.com/ArcGIS/rest/services/';
+const CLARITY = 'https://clarity.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/';
 const basemaps = {
   satellite: L.tileLayer(ESRI + 'World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+    attribution: '© Esri, Maxar, Earthstar Geographics', maxNativeZoom: 19, maxZoom: 22
+  }),
+  clarity: L.tileLayer(CLARITY + 'tile/{z}/{y}/{x}', {
     attribution: '© Esri, Maxar, Earthstar Geographics', maxNativeZoom: 19, maxZoom: 22
   }),
   streets: L.tileLayer(ESRI + 'World_Street_Map/MapServer/tile/{z}/{y}/{x}', {
@@ -185,7 +191,56 @@ function switchBasemap(key) {
   } else {
     currentBasemap = basemaps[key].addTo(map);
   }
+  updateImageryDetail();
 }
+
+// ── Use the sharpest imagery Esri has at this spot ────────────────────────────
+// Esri has 3-6 in/px imagery (zoom 20-21+) in many US areas but only ~1 ft/px
+// (zoom 19) elsewhere; asking for a level that doesn't exist returns a gray
+// "Map data not yet available" tile. So ask Esri's tilemap (a coverage lookup)
+// which levels exist at the map center, and request tiles up to the deepest one.
+// Beyond that level Leaflet enlarges the tiles instead of showing gray.
+const IMAGERY_SERVICES = { satellite: ESRI + 'World_Imagery/MapServer/', clarity: CLARITY };
+const tilemapCache = {};
+async function hasTile(service, z, x, y) {
+  const key = `${service}${z}/${y}/${x}`;
+  if (!(key in tilemapCache)) {
+    tilemapCache[key] = fetch(`${service}tilemap/${z}/${y}/${x}/1/1`)
+      .then(r => r.ok ? r.json() : null)
+      .then(j => !!(j && j.data && j.data[0] === 1))
+      .catch(() => null);           // null = couldn't check
+  }
+  return tilemapCache[key];
+}
+let detailTimer = null;
+function updateImageryDetail() {
+  clearTimeout(detailTimer);
+  detailTimer = setTimeout(async () => {
+    const key = document.getElementById('basemapSelect').value;
+    const svcKey = key === 'imagery' ? 'satellite' : key;
+    const info = document.getElementById('imgInfo');
+    const service = IMAGERY_SERVICES[svcKey];
+    if (!service) { info.textContent = ''; return; }
+    const c = map.getCenter();
+    let best = 19;
+    for (let z = 23; z >= 20; z--) {
+      const t = map.project(c, z).divideBy(256).floor();
+      const ok = await hasTile(service, z, t.x, t.y);
+      if (ok === null) { info.textContent = ''; return; }   // lookup failed: keep zoom 19
+      if (ok) { best = z; break; }
+    }
+    const layer = basemaps[svcKey];
+    if (layer.options.maxNativeZoom !== best) {
+      layer.options.maxNativeZoom = best;
+      // Leaflet only applies a new maxNativeZoom when the layer is added, so re-add it
+      if (map.hasLayer(layer)) { map.removeLayer(layer); layer.addTo(map); layer.bringToBack(); }
+    }
+    const inPerPx = 156543.03 * Math.cos(c.lat * Math.PI / 180) / Math.pow(2, best) / 0.0254;
+    info.textContent = `Imagery here: ~${inPerPx < 12 ? inPerPx.toFixed(0) + ' in' : (inPerPx / 12).toFixed(1) + ' ft'}/px`;
+  }, 400);
+}
+map.on('moveend', updateImageryDetail);
+document.addEventListener('DOMContentLoaded', updateImageryDetail);
 
 let mode='draw', polyPoints=[], polyLine=null, polyFill=null, closeLine=null;
 let gridLayer=null, gridLayer2=null, waypointMarkers=L.layerGroup().addTo(map);

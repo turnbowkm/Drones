@@ -46,8 +46,13 @@ controller, and green is the final output.
 
 Open `waypoint_planner.html` in a web browser (double-click it). It needs an
 internet connection for the map. It opens on Esri satellite imagery; the **Basemap**
-menu also has Esri satellite with labels, Esri streets, USGS topo and CARTO dark.
-None of them need an API key.
+menu also has Esri **Clarity** satellite (often sharper, sometimes older), satellite with
+labels, Esri streets, USGS topo and CARTO dark. None of them need an API key.
+
+The satellite layers automatically use the sharpest imagery Esri has where you're
+looking: about 2-6 in/px in many US areas, about 1 ft/px elsewhere. The toolbar shows
+what you're getting ("Imagery here: ~2 in/px"). If one layer looks blurry or out of
+date at your site, try the other.
 
 1. Draw the survey area with one of the two modes:
    - **▭ Rectangle**: click and drag over the house.
