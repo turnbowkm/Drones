@@ -45,10 +45,17 @@ controller, and green is the final output.
 ## 1. Plan the flight: `waypoint_planner.html`
 
 Open `waypoint_planner.html` in a web browser (double-click it). It needs an
-internet connection for the map tiles.
+internet connection for the map. It opens on Esri satellite imagery; the **Basemap**
+menu also has Esri satellite with labels, Esri streets, USGS topo and CARTO dark.
+None of them need an API key.
 
-1. With **✏ Draw polygon** selected, click around the building to outline the
-   area. Use **↩ Undo** or **✕ Clear** to fix mistakes, and **✋ Pan** to move the map.
+1. Draw the survey area with one of the two modes:
+   - **▭ Rectangle**: click and drag over the house.
+   - **✏ Polygon**: click points around the area, then click the first point
+     again to close it. Good for L-shaped houses or to avoid trees.
+
+   Use **↩ Undo** or **✕ Clear** to fix mistakes, and **✋ Pan** to move the map.
+   Drawing a new shape replaces the old one.
 2. Check the flight settings. The defaults are tuned for the most precise roof
    measurements you can get without RTK or ground control points (GCPs), using 4K video
    from an Air 3S:

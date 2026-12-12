@@ -46,7 +46,8 @@ h1{font-size:15px;font-weight:500;padding:0 12px;white-space:nowrap}
     <h1>DJI Waypoint Planner</h1>
     <div class="sep"></div>
     <span class="toolbar-label">Mode:</span>
-    <button class="btn active" id="btnDraw" onclick="setMode('draw')">✏ Draw polygon</button>
+    <button class="btn active" id="btnDraw" onclick="setMode('draw')" title="Click points around the area; click the first point to close">✏ Polygon</button>
+    <button class="btn" id="btnRect" onclick="setMode('rect')" title="Click and drag on the map to draw a rectangle">▭ Rectangle</button>
     <button class="btn" id="btnPan" onclick="setMode('pan')">✋ Pan</button>
     <div class="sep"></div>
     <button class="btn" onclick="undoPoint()">↩ Undo</button>
@@ -56,11 +57,11 @@ h1{font-size:15px;font-weight:500;padding:0 12px;white-space:nowrap}
     <div class="sep"></div>
     <span class="toolbar-label">Basemap:</span>
     <select id="basemapSelect" onchange="switchBasemap(this.value)" style="padding:5px 8px;border:1px solid #ccc;border-radius:6px;font-size:13px;background:#fff;color:#111;cursor:pointer">
-      <option value="osm">OpenStreetMap</option>
-      <option value="satellite">Satellite (ESRI)</option>
+      <option value="satellite" selected>Satellite (Esri)</option>
+      <option value="imagery">Satellite + labels (Esri)</option>
+      <option value="streets">Streets (Esri)</option>
       <option value="topo">Topo (USGS)</option>
-      <option value="imagery">Imagery+Labels</option>
-      <option value="dark">Dark</option>
+      <option value="dark">Dark (CARTO)</option>
     </select>
   </div>
   <div class="main">
@@ -146,30 +147,33 @@ h1{font-size:15px;font-weight:500;padding:0 12px;white-space:nowrap}
       </div>
     </div>
   </div>
-  <div class="status" id="status">Draw your survey polygon by clicking on the map. Click near the first point to close it.</div>
+  <div class="status" id="status">Draw the survey area: ✏ Polygon (click points, click the first point to close) or ▭ Rectangle (click and drag).</div>
 </div>
 <script>
-const map = L.map('map').setView([37.742, -88.910], 13);
+const map = L.map('map', {maxZoom: 22}).setView([37.742, -88.910], 13);
 
+// Basemaps that need no API key. maxNativeZoom = deepest zoom the server has;
+// Leaflet enlarges those tiles beyond it so you can zoom in close on a roof.
+const ESRI = 'https://server.arcgisonline.com/ArcGIS/rest/services/';
 const basemaps = {
-  osm: L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    attribution: '© OpenStreetMap', maxZoom: 19
+  satellite: L.tileLayer(ESRI + 'World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+    attribution: '© Esri, Maxar, Earthstar Geographics', maxNativeZoom: 19, maxZoom: 22
   }),
-  satellite: L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
-    attribution: '© Esri, Maxar, Earthstar Geographics', maxZoom: 19
+  streets: L.tileLayer(ESRI + 'World_Street_Map/MapServer/tile/{z}/{y}/{x}', {
+    attribution: '© Esri, HERE, Garmin, USGS', maxNativeZoom: 19, maxZoom: 22
   }),
   topo: L.tileLayer('https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}', {
-    attribution: '© USGS National Map', maxZoom: 16
+    attribution: '© USGS National Map', maxNativeZoom: 16, maxZoom: 22
   }),
-  imagery: L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', {
-    attribution: '© Esri', maxZoom: 19, opacity: 0.85
+  imagery: L.tileLayer(ESRI + 'Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', {
+    attribution: '© Esri', maxNativeZoom: 19, maxZoom: 22, opacity: 0.85
   }),
   dark: L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-    attribution: '© OpenStreetMap © CARTO', maxZoom: 19
+    attribution: '© OpenStreetMap contributors © CARTO', maxNativeZoom: 20, maxZoom: 22
   })
 };
 
-let currentBasemap = basemaps.osm.addTo(map);
+let currentBasemap = basemaps.satellite.addTo(map);
 let imageryBase = null;
 
 function switchBasemap(key) {
@@ -187,19 +191,53 @@ let mode='draw', polyPoints=[], polyLine=null, polyFill=null, closeLine=null;
 let gridLayer=null, gridLayer2=null, waypointMarkers=L.layerGroup().addTo(map);
 let waypoints=[], markers=[];
 
+// Modes: 'draw' = click polygon vertices, 'rect' = click-drag a rectangle, 'pan' = move the map
 function setMode(m){
   mode=m;
   document.getElementById('btnDraw').classList.toggle('active',m==='draw');
+  document.getElementById('btnRect').classList.toggle('active',m==='rect');
   document.getElementById('btnPan').classList.toggle('active',m==='pan');
+  // Dragging the map would fight with dragging out a rectangle
+  if(m==='rect') map.dragging.disable(); else map.dragging.enable();
+  map.getContainer().style.cursor = (m==='pan') ? '' : 'crosshair';
+  if(m==='draw' && polyFill){ clearShape(); }  // start a fresh polygon
+  if(m==='rect') setStatus('Rectangle: click and drag on the map to draw the survey area.');
+  else if(m==='draw') setStatus('Polygon: click points around the area. Click near the first point to close it.');
 }
+
+// ── Rectangle drawing (click-drag) ────────────────────────────────────────────
+let rectStart=null, rectPreview=null;
+map.on('mousedown',function(e){
+  if(mode!=='rect') return;
+  e.originalEvent.preventDefault();  // don't select page text while dragging
+  clearShape();
+  rectStart=e.latlng;
+  rectPreview=L.rectangle([rectStart,rectStart],{color:'#185FA5',fillColor:'#B5D4F4',fillOpacity:0.3,weight:2,dashArray:'6 4'}).addTo(map);
+});
+map.on('mousemove',function(e){
+  if(mode==='rect' && rectStart) rectPreview.setBounds([rectStart,e.latlng]);
+});
+map.on('mouseup',function(e){
+  if(mode!=='rect' || !rectStart) return;
+  const b=L.latLngBounds(rectStart,e.latlng);
+  map.removeLayer(rectPreview); rectPreview=null; rectStart=null;
+  // Ignore a plain click (no drag): less than ~3 m across
+  if(map.distance(b.getSouthWest(),b.getNorthEast())<3){ setStatus('Rectangle: click and drag to draw (a single click does nothing).'); return; }
+  polyPoints=[[b.getSouth(),b.getWest()],[b.getNorth(),b.getWest()],[b.getNorth(),b.getEast()],[b.getSouth(),b.getEast()]];
+  polyPoints.forEach(pt=>markers.push(L.circleMarker(pt,{radius:5,color:'#185FA5',fillColor:'#378ADD',fillOpacity:1,weight:2}).addTo(map)));
+  closePolygon();
+  const wFt=map.distance(b.getSouthWest(),b.getSouthEast())*M_TO_FT, hFt=map.distance(b.getSouthWest(),b.getNorthWest())*M_TO_FT;
+  setStatus(`Rectangle ${wFt.toFixed(0)} × ${hFt.toFixed(0)} ft. Adjust parameters and click Generate grid.`);
+});
 
 map.on('click',function(e){
   if(mode!=='draw') return;
   const pt=[e.latlng.lat,e.latlng.lng];
   if(polyPoints.length>2){
-    const first=polyPoints[0];
-    const dist=Math.sqrt(Math.pow(pt[0]-first[0],2)+Math.pow(pt[1]-first[1],2));
-    if(dist<0.0003){closePolygon();return;}
+    // Close when the click lands within 12 screen pixels of the first point
+    // (screen distance works at any zoom; a fixed distance in degrees is roof-sized)
+    const dist=map.latLngToContainerPoint(e.latlng).distanceTo(map.latLngToContainerPoint(polyPoints[0]));
+    if(dist<12){closePolygon();return;}
   }
   polyPoints.push(pt);
   const m2=L.circleMarker(pt,{radius:5,color:'#185FA5',fillColor:'#378ADD',fillOpacity:1,weight:2}).addTo(map);
@@ -222,9 +260,7 @@ function closePolygon(){
   if(polyFill) map.removeLayer(polyFill);
   if(closeLine){map.removeLayer(closeLine);closeLine=null;}
   polyFill=L.polygon(polyPoints,{color:'#185FA5',fillColor:'#B5D4F4',fillOpacity:0.3,weight:2}).addTo(map);
-  mode='pan';
-  document.getElementById('btnDraw').classList.remove('active');
-  document.getElementById('btnPan').classList.add('active');
+  setMode('pan');
   setStatus(`Polygon closed (${polyPoints.length} vertices). Adjust parameters and click Generate grid.`);
 }
 
@@ -235,6 +271,19 @@ function undoPoint(){
   if(m2) map.removeLayer(m2);
   updatePolyLine();
   setStatus(`Removed last point. ${polyPoints.length} vertices remain.`);
+}
+
+// Remove the drawn area and any generated grid (keeps the current mode)
+function clearShape(){
+  polyPoints=[];
+  markers.forEach(m2=>map.removeLayer(m2));markers=[];
+  [polyLine,polyFill,closeLine].forEach(l=>{if(l)map.removeLayer(l)});
+  polyLine=polyFill=closeLine=null;
+  if(gridLayer){map.removeLayer(gridLayer);gridLayer=null;}
+  if(gridLayer2){map.removeLayer(gridLayer2);gridLayer2=null;}
+  waypointMarkers.clearLayers();
+  waypoints=[];
+  resetStats();
 }
 
 function clearAll(){
