@@ -49,18 +49,29 @@ internet connection for the map tiles.
 
 1. With **✏ Draw polygon** selected, click around the building to outline the
    area. Use **↩ Undo** or **✕ Clear** to fix mistakes, and **✋ Pan** to move the map.
-2. Set the flight settings:
-   - **Altitude (ft AGL)**: height above the **takeoff point** (the KMZ uses
-     `relativeToStartPoint`). Take off near ground level beside the house.
-   - **Speed (mph)**: keep it slow, around 5 mph, so video frames stay sharp.
-   - **Side / front overlap %**: 75 / 80 is the default for crosshatch.
-     Line spacing updates automatically from the overlap and camera FOV.
-   - **Grid pattern**: crosshatch flies a second pass at 90°, which gives
-     WebODM better roof geometry.
-   - **Gimbal pitch**: -90 points the camera straight down.
-   - **Waypoint action**: choose **START_RECORD** for this video workflow.
-     The KMZ only adds a camera action for TAKE_PHOTO, so you start recording
-     yourself (see step 3).
+2. Check the flight settings. The defaults are tuned for the most precise roof
+   measurements you can get without RTK or ground control points (GCPs), using 4K video
+   from an Air 3S:
+
+   | Setting | Default | Why |
+   |---|---|---|
+   | Altitude | 100 ft above takeoff | About 75 ft above a typical roof: roughly 0.34 in (0.86 cm) per pixel, while staying clear of trees. Go lower only if nothing tall is nearby. |
+   | Roof peak height | 25 ft | Overlap and GSD are calculated at the roof, not the ground. Set it to your roof. |
+   | Capture | 4K video (3840 px) | Matches the video → `videoimagextraction.py` workflow. |
+   | Camera FOV | 84° diagonal | Air 3S wide camera. |
+   | Frame interval | 1 s | `videoimagextraction.py` keeps 1 frame per second. |
+   | Side overlap | 80 % | Sets the line spacing (about 22 ft). |
+   | Front overlap | 85 % | Sets the speed (about 6 mph), so frames 1 s apart overlap 85 %. |
+   | Grid pattern | Crosshatch | A second pass at 90° gives each roof face more viewing angles. |
+   | Gimbal pitch | -70° | Slightly forward-tilted. With crosshatch, each face is filmed from 4 directions, which gives truer roof pitch and edges than straight down. Use -90° if you mainly want the orthophoto. |
+   | Waypoint action | START_RECORD | Labels a video mission. The KMZ adds no camera action for it, so you start recording yourself (step 3). |
+
+   Spacing and speed update automatically when you change altitude, roof height,
+   overlap or interval. If you change spacing or speed by hand, the overlap updates instead.
+   Draw the polygon about one swath width (shown in the stats) **beyond** the roof
+   edges, so the edges show up in many frames. Without GCPs the model's absolute
+   position can be off by a few feet, but lengths, areas and pitch on the roof
+   stay accurate.
 3. Click **⚡ Generate grid**, then check the mission stats (waypoints,
    distance, estimated minutes, GSD). Make sure the estimated time fits in one battery.
 4. Click **⬇ Download KMZ**. This saves `mission_grid.kmz`.
@@ -124,9 +135,11 @@ Before takeoff, in DJI Fly:
 - **Turn on video captions:** Camera settings → **Video Subtitles/Captions → On**.
   This is what writes the `.SRT` file with GPS for every frame. **Without it,
   step 4 can't geotag the photos.**
-- Point the camera straight down (-90°) and use a high frame rate if you can
-  (1080p/4K at 30 fps or higher).
-- Lock exposure and focus if the lighting is steady.
+- Record in **4K** with the **wide (1×) camera**. The planner's spacing, speed and GSD
+  assume 3840 px frames from the 84° camera. 1080p halves the resolution.
+- Use a fast shutter (**1/500 s or faster** in sun) so frames aren't blurred by motion.
+  Lock exposure and set focus to infinity if the lighting is steady.
+- The mission sets the gimbal angle (-70° by default).
 
 Then:
 1. Take off from near ground level next to the house (heights are measured from the takeoff point).
@@ -265,7 +278,7 @@ Outputs, all written to `DOWNLOADS_DIR`:
 |---|---|
 | No `.SRT` file next to the MP4 | Video captions were off. Turn them on in DJI Fly camera settings and fly again. |
 | `videoimagextraction.py` saves 0 frames | The SRT has no `[latitude: …]` / `[longitude: …]` tags. Open it in a text editor to check its format. |
-| WebODM can't line up the images | Raise the overlap, fly slower, or use crosshatch. Make sure the photos have GPS EXIF. |
+| WebODM can't line up the images | Raise the overlap (the planner slows the drone to match) or use crosshatch. Make sure the photos have GPS EXIF. |
 | DJI Fly still shows the old waypoints | Force-close the app. Check that the KMZ filename exactly matches the original and that you replaced it in the newest folder. |
 | `webodm.py` can't connect | Start WebODM with `./webodm.sh start` and open http://localhost:8000 to check it's running. |
 | `Rooftopreport.py` can't find its input files | `TASK_PREFIX` must match the start of the file names exactly. |
