@@ -253,6 +253,7 @@ Outputs, all written to `DOWNLOADS_DIR`:
 
 | File | What it's for |
 |---|---|
+| `roof_faces_from_laz.ipynb` | Jupyter notebook: finds the house in a WebODM `.laz`, splits the roof into faces (area, pitch, direction), and exports them to GeoTIFF/GeoPackage, an interactive map, and Blender. An automatic alternative to tracing faces in step 6. |
 | `roofdetector.py` | Finds roof faces from a LAZ file using slope and aspect. Run it from the QGIS Script Editor. |
 | `roof_face_detection_marimo.py` | The same roof-face detection as a standalone [marimo](https://marimo.io) notebook (no QGIS): `marimo edit roof_face_detection_marimo.py` |
 | `dji_mission_planner_app.R` | R/Shiny version of the waypoint planner |
