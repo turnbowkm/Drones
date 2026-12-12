@@ -103,7 +103,7 @@ h1{font-size:15px;font-weight:500;padding:0 12px;white-space:nowrap}
           <div class="hint" style="margin-top:2px">-70 with crosshatch sees every roof face from 4 directions (better 3D). Use -90 for a pure orthophoto.</div></div>
         <div class="field"><label>Waypoint action</label>
           <select id="action">
-            <option value="START_RECORD" selected>START_RECORD (record video manually)</option>
+            <option value="START_RECORD" selected>START_RECORD (auto start/stop video)</option>
             <option value="TAKE_PHOTO">TAKE_PHOTO (only at line ends)</option>
             <option value="NONE">NONE</option>
           </select>
@@ -506,6 +506,39 @@ function exportKMZ(){
   const DRONE_ENUM = 68;
   const DRONE_SUB  = 0;
 
+  // ── Camera actions (reachPoint = runs when the drone arrives at that waypoint) ─
+  //   TAKE_PHOTO:   one photo at every waypoint (waypoints are only the line ends).
+  //   START_RECORD: start video at the first waypoint and stop it at the last one,
+  //                 so the climb to altitude and the flight home aren't recorded.
+  const actionGroup = (groupId, wpIndex, func) => `
+      <wpml:actionGroup>
+        <wpml:actionGroupId>${groupId}</wpml:actionGroupId>
+        <wpml:actionGroupStartIndex>${wpIndex}</wpml:actionGroupStartIndex>
+        <wpml:actionGroupEndIndex>${wpIndex}</wpml:actionGroupEndIndex>
+        <wpml:actionGroupMode>sequence</wpml:actionGroupMode>
+        <wpml:actionTrigger>
+          <wpml:actionTriggerType>reachPoint</wpml:actionTriggerType>
+        </wpml:actionTrigger>
+        <wpml:action>
+          <wpml:actionId>0</wpml:actionId>
+          <wpml:actionActuatorFunc>${func}</wpml:actionActuatorFunc>
+          <wpml:actionActuatorFuncParam>
+            <wpml:payloadPositionIndex>0</wpml:payloadPositionIndex>
+          </wpml:actionActuatorFuncParam>
+        </wpml:action>
+      </wpml:actionGroup>`;
+  const lastIdx = waypoints.length - 1;
+  const buildActionGroup = (i) => {
+    if (action === 'TAKE_PHOTO') return actionGroup(i, i, 'takePhoto');
+    if (action === 'START_RECORD') {
+      let g = '';
+      if (i === 0) g += actionGroup(0, 0, 'startRecord');
+      if (i === lastIdx) g += actionGroup(1, lastIdx, 'stopRecord');
+      return g;
+    }
+    return '';
+  };
+
   // ── template.kml ────────────────────────────────────────────────────────────
   // Minimal waypoint template — DJI Fly reads this to populate the mission UI.
   const wpTemplate = waypoints.map((w, i) => `
@@ -522,6 +555,7 @@ function exportKMZ(){
       </wpml:waypointTurnParam>
       <wpml:useStraightLine>1</wpml:useStraightLine>
       <wpml:gimbalPitchAngle>${gimbal.toFixed(1)}</wpml:gimbalPitchAngle>
+      ${buildActionGroup(i)}
     </Placemark>`).join('');
 
   const templateKml =
@@ -560,28 +594,6 @@ function exportKMZ(){
 
   // ── waylines.wpml ────────────────────────────────────────────────────────────
   // Execution file — this is what the firmware actually flies.
-  // Each waypoint gets a takePhoto action group if TAKE_PHOTO was selected.
-  const buildActionGroup = (i) => {
-    if(action !== 'TAKE_PHOTO') return '';
-    return `
-      <wpml:actionGroup>
-        <wpml:actionGroupId>${i}</wpml:actionGroupId>
-        <wpml:actionGroupStartIndex>${i}</wpml:actionGroupStartIndex>
-        <wpml:actionGroupEndIndex>${i}</wpml:actionGroupEndIndex>
-        <wpml:actionGroupMode>sequence</wpml:actionGroupMode>
-        <wpml:actionTrigger>
-          <wpml:actionTriggerType>reachPoint</wpml:actionTriggerType>
-        </wpml:actionTrigger>
-        <wpml:action>
-          <wpml:actionId>0</wpml:actionId>
-          <wpml:actionActuatorFunc>takePhoto</wpml:actionActuatorFunc>
-          <wpml:actionActuatorFuncParam>
-            <wpml:payloadPositionIndex>0</wpml:payloadPositionIndex>
-          </wpml:actionActuatorFuncParam>
-        </wpml:action>
-      </wpml:actionGroup>`;
-  };
-
   const wpLines = waypoints.map((w, i) => `
     <Placemark>
       <Point><coordinates>${w[1].toFixed(8)},${w[0].toFixed(8)},${w[2].toFixed(1)}</coordinates></Point>

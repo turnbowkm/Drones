@@ -64,7 +64,7 @@ internet connection for the map tiles.
    | Front overlap | 85 % | Sets the speed (about 6 mph), so frames 1 s apart overlap 85 %. |
    | Grid pattern | Crosshatch | A second pass at 90° gives each roof face more viewing angles. |
    | Gimbal pitch | -70° | Slightly forward-tilted. With crosshatch, each face is filmed from 4 directions, which gives truer roof pitch and edges than straight down. Use -90° if you mainly want the orthophoto. |
-   | Waypoint action | START_RECORD | Labels a video mission. The KMZ adds no camera action for it, so you start recording yourself (step 3). |
+   | Waypoint action | START_RECORD | The drone starts recording at the first waypoint and stops at the last, so the climb and the flight home aren't in the video. |
 
    Spacing and speed update automatically when you change altitude, roof height,
    overlap or interval. If you change spacing or speed by hand, the overlap updates instead.
@@ -143,9 +143,15 @@ Before takeoff, in DJI Fly:
 
 Then:
 1. Take off from near ground level next to the house (heights are measured from the takeoff point).
-2. Start the waypoint mission and **press record** once the drone reaches the
-   first waypoint (or right at the start).
-3. Stop recording when the drone finishes the last pass and heads home.
+2. Start the waypoint mission. The drone **starts recording by itself** at the first
+   waypoint and **stops** at the last one before flying home.
+3. Watch the record indicator in DJI Fly when the drone reaches the first waypoint. If it
+   isn't recording (some DJI Fly versions may ignore the record actions), press record
+   yourself, and stop recording after the last pass.
+
+> **First flight with this KMZ:** fly a small test polygon and check that recording
+> starts and stops. If DJI Fly won't open the mission, regenerate the KMZ with
+> Waypoint action set to **NONE** and record by hand.
 
 Copy the video and its caption file off the drone's microSD card. They have the
 same name, for example:
