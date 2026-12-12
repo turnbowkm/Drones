@@ -1,0 +1,270 @@
+# Drones: rooftop mapping pipeline
+
+Plan a grid flight, fly it with a DJI drone while recording video, turn the
+video into GPS-tagged photos, process them in WebODM, then measure the roof
+and build an estimate report.
+
+## Workflow
+
+```mermaid
+flowchart TD
+    A["1 · Plan the flight<br/><b>waypoint_planner.html</b><br/>draw polygon → generate grid"]
+    A -->|mission_grid.kmz| B["2 · Load the mission<br/>DJI Fly on the RC 2<br/>(swap the KMZ into a dummy mission)"]
+    B --> C["3 · Fly the mission<br/>recording video,<br/>video captions ON"]
+    C -->|DJI_xxx.MP4 + DJI_xxx.SRT| D["4 · Extract photos<br/><b>videoimagextraction.py</b><br/>1 frame/sec + GPS EXIF"]
+    D -->|frame_*.jpg| E["5 · Process<br/><b>WebODM</b><br/>(web UI upload, or <b>webodm.py</b>)"]
+    E --> F["6 · Trace roof faces<br/>WebODM map → measure tool"]
+    E -->|georeferenced_model.laz| G
+    E -->|orthophoto.tif| G
+    F -->|measurements.geojson| G["7 · Report<br/><b>Rooftopreport.py</b>"]
+    G --> H["roof_estimate_pro_report.pdf<br/>+ takeoff / edges / cut-list CSVs"]
+
+    classDef tool fill:#e8f1ff,stroke:#3b6fd8,color:#111;
+    classDef field fill:#fff4e0,stroke:#d9901a,color:#111;
+    classDef out fill:#e9f8ec,stroke:#2f9e44,color:#111;
+    class A,D,E,F,G tool;
+    class B,C field;
+    class H out;
+```
+
+Blue steps run on your computer, orange steps happen on the drone and its
+controller, and green is the final output.
+
+| Step | Tool | Input | Output |
+|---|---|---|---|
+| 1 | `waypoint_planner.html` | Polygon you draw on the map | `mission_grid.kmz` (or a DJI CSV) |
+| 2 | DJI Fly on the RC 2 | `mission_grid.kmz` | Waypoint mission on the controller |
+| 3 | Drone | Waypoint mission | `DJI_*.MP4` + `DJI_*.SRT` |
+| 4 | `videoimagextraction.py` | MP4 + SRT | `frame_*s.jpg` with GPS EXIF, `gps_metadata.csv` |
+| 5 | WebODM (UI or `webodm.py`) | JPEGs | `orthophoto.tif`, `dsm.tif`, `georeferenced_model.laz` |
+| 6 | WebODM map, measure tool | Processed task | `measurements.geojson` (one polygon per roof face) |
+| 7 | `Rooftopreport.py` | GeoJSON + LAZ + orthophoto | PDF report + CSVs |
+
+---
+
+## 1. Plan the flight: `waypoint_planner.html`
+
+Open `waypoint_planner.html` in a web browser (double-click it). It needs an
+internet connection for the map tiles.
+
+1. With **✏ Draw polygon** selected, click around the building to outline the
+   area. Use **↩ Undo** or **✕ Clear** to fix mistakes, and **✋ Pan** to move the map.
+2. Set the flight settings:
+   - **Altitude (ft AGL)**: height above the **takeoff point** (the KMZ uses
+     `relativeToStartPoint`). Take off near ground level beside the house.
+   - **Speed (mph)**: keep it slow, around 5 mph, so video frames stay sharp.
+   - **Side / front overlap %**: 75 / 80 is the default for crosshatch.
+     Line spacing updates automatically from the overlap and camera FOV.
+   - **Grid pattern**: crosshatch flies a second pass at 90°, which gives
+     WebODM better roof geometry.
+   - **Gimbal pitch**: -90 points the camera straight down.
+   - **Waypoint action**: choose **START_RECORD** for this video workflow.
+     The KMZ only adds a camera action for TAKE_PHOTO, so you start recording
+     yourself (see step 3).
+3. Click **⚡ Generate grid**, then check the mission stats (waypoints,
+   distance, estimated minutes, GSD). Make sure the estimated time fits in one battery.
+4. Click **⬇ Download KMZ**. This saves `mission_grid.kmz`.
+
+> The planner targets the DJI Fly consumer drones (drone enum 68: Air 3 / Air 3S /
+> Mavic 3 Classic). At the end of the mission the drone **returns home**, and it
+> also returns home if the controller signal is lost.
+
+`dji_mission_planner_app.R` is an R/Shiny version of the same planner.
+
+---
+
+## 2. Load the flight plan onto the DJI drone (DJI Fly + RC 2)
+
+DJI Fly has no "import KMZ" button. Instead you create a placeholder mission
+in DJI Fly, then replace its file with the one from the planner.
+
+### a. Create a placeholder mission in DJI Fly
+1. Power on the drone and the RC 2, then open **DJI Fly**.
+2. Go to the camera view, tap the **waypoint** icon, and add **2 or 3 waypoints
+   anywhere**.
+3. **Save** the mission, then fully close DJI Fly.
+
+### b. Find the placeholder file
+1. Connect the **RC 2 to your computer** with a USB-C cable. On Windows it
+   appears in File Explorer as a phone or media device.
+2. Browse to:
+   ```
+   Internal shared storage/Android/data/dji.go.v5/files/waypoint/
+   ```
+3. That folder has one subfolder per saved mission, each named with a long ID
+   like `A1B2C3D4-....`. Open the newest one (sort by date modified). Inside
+   is a `.kmz` file with the **same ID as its folder name**.
+
+### c. Swap in your mission
+1. **Copy the original `.kmz` to your computer as a backup.**
+2. Rename your `mission_grid.kmz` to the **exact filename** of the original,
+   for example `A1B2C3D4-....kmz`.
+3. Copy it into that same folder and **replace** the original.
+4. Unplug the controller.
+
+### d. Check it in DJI Fly
+1. Open DJI Fly, then the waypoint mission list, and open the mission.
+2. It should now show your grid. If it still shows the old waypoints, force-close
+   DJI Fly and open it again. If the mission won't open, make sure the filename
+   matches exactly and that you replaced the file in the right folder.
+
+> **Tips:** Fly a small test grid the first time. Check local airspace rules
+> (in the US: Part 107 or recreational rules, and B4UFLY/LAANC for controlled
+> airspace). Keep the drone in sight.
+
+> **Other DJI apps:** the **⬇ Download DJI CSV** export is for apps that import
+> CSV waypoints. DJI Pilot 2 (enterprise drones) can import a KMZ directly, but
+> the planner's drone enum is set for DJI Fly consumer drones.
+
+---
+
+## 3. Fly the mission
+
+Before takeoff, in DJI Fly:
+- **Turn on video captions:** Camera settings → **Video Subtitles/Captions → On**.
+  This is what writes the `.SRT` file with GPS for every frame. **Without it,
+  step 4 can't geotag the photos.**
+- Point the camera straight down (-90°) and use a high frame rate if you can
+  (1080p/4K at 30 fps or higher).
+- Lock exposure and focus if the lighting is steady.
+
+Then:
+1. Take off from near ground level next to the house (heights are measured from the takeoff point).
+2. Start the waypoint mission and **press record** once the drone reaches the
+   first waypoint (or right at the start).
+3. Stop recording when the drone finishes the last pass and heads home.
+
+Copy the video and its caption file off the drone's microSD card. They have the
+same name, for example:
+```
+DJI_20260628152015_0179_D.MP4
+DJI_20260628152015_0179_D.SRT
+```
+
+---
+
+## 4. Extract GPS-tagged photos: `videoimagextraction.py`
+
+This saves **one frame per second** of video as a JPEG. For each frame it finds
+the closest SRT entry (within 1.5 s), reads latitude, longitude and `abs_alt`,
+and writes them into the JPEG's GPS EXIF. Frames with no GPS match are skipped.
+
+```bash
+pip install opencv-python piexif
+```
+
+Edit the paths at the bottom of the script:
+```python
+VIDEO  = "C:\\Users\\Kevin\\Downloads\\DJI_..._D.MP4"
+SRT    = "C:\\Users\\Kevin\\Downloads\\DJI_..._D.SRT"
+OUTPUT = "C:\\Users\\Kevin\\Downloads\\drone_output1"
+```
+
+```bash
+python videoimagextraction.py
+```
+
+Output: `frame_<sec>s.jpg` files plus `gps_metadata.csv`. To check one photo,
+right-click it → Properties → Details, and look for GPS coordinates.
+
+---
+
+## 5. Process in WebODM
+
+Start WebODM (from the WebODM folder; it runs in Docker):
+```bash
+./webodm.sh start
+```
+
+### Option A: WebODM website
+1. Open http://localhost:8000 and log in.
+2. Create a project (or open an existing one) → **Select Images and GCP** →
+   choose all the `frame_*.jpg` files.
+3. Pick processing options (`dsm: true`, `pc-quality: high`,
+   `feature-quality: high`, `orthophoto-resolution: 2` work well for roofs) →
+   **Start Processing**.
+
+### Option B: from Python, with `webodm.py`
+```bash
+pip install requests
+```
+Set `IMAGE_DIR` to the step 4 output folder, `OUTPUT_DIR` to your download
+folder, and optionally `PROJECT_NAME`. Login defaults to admin/admin; override with
+the `WEBODM_USER` / `WEBODM_PASSWORD` environment variables. Then:
+```bash
+python webodm.py
+```
+The script uploads the images, waits for processing, and downloads
+`<task>-orthophoto.tif`, `<task>-dsm.tif` and `<task>-georeferenced_model.laz`.
+At the end it prints the `DOWNLOADS_DIR` / `TASK_PREFIX` values for
+`Rooftopreport.py`. The task also shows up in the WebODM website, ready for step 6.
+
+`odm.py` is an older version that skips the WebODM website and sends images
+straight to NodeODM (`docker run -p 3000:3000 opendronemap/nodeodm`). Tasks
+it runs don't appear in the WebODM website, so you can't trace roof faces on them there.
+
+---
+
+## 6. Trace the roof faces in WebODM
+
+1. In WebODM, open the finished task's **map view**.
+2. Use the **measure tool** (ruler icon) to draw **one polygon per roof face**.
+   Give each one a name (for example `North`, `South`, `Garage-E`). The name
+   becomes the face label in the report.
+3. Export the measurements as GeoJSON and save the file as
+   `<TASK_PREFIX>-measurements.geojson` in your download folder.
+4. If you used the website in step 5, download the **orthophoto (GeoTIFF)** and
+   the **point cloud (LAZ)** from the task's **Download Assets** menu. They are
+   already named `<TASK_PREFIX>-orthophoto.tif` and
+   `<TASK_PREFIX>-georeferenced_model.laz`.
+
+To skip tracing, set `FACET_SOURCE = "auto"` in `Rooftopreport.py`. It then
+finds roof planes in the point cloud by itself. Check the facet map on page 2
+of the report, because trees and dormers can confuse it.
+
+---
+
+## 7. Build the report: `Rooftopreport.py`
+
+```bash
+pip install numpy pandas "laspy[lazrs]" rasterio contextily shapely pyproj matplotlib scipy
+```
+
+Edit the top of the script:
+```python
+DOWNLOADS_DIR = r"C:\Users\Kevin\Downloads"
+TASK_PREFIX   = "Task-of-2026-07-06T050521206Z"   # webodm.py prints this
+FACET_SOURCE  = "geojson"                          # or "auto"
+```
+Pricing and scenario options are in the same configuration section.
+
+```bash
+python Rooftopreport.py
+```
+
+Outputs, all written to `DOWNLOADS_DIR`:
+- `roof_estimate_pro_report.pdf`
+- `roof_takeoff_detailed.csv`, `roof_estimates.csv`, `roof_metal_cutlist.csv`
+- `roof_edges.csv`, `roof_edges.geojson` (ridges, hips and valleys; opens in QGIS)
+
+---
+
+## Other scripts
+
+| File | What it's for |
+|---|---|
+| `roofdetector.py` | Finds roof faces from a LAZ file using slope and aspect. Run it from the QGIS Script Editor. |
+| `roof_face_detection_marimo.py` | The same roof-face detection as a standalone [marimo](https://marimo.io) notebook (no QGIS): `marimo edit roof_face_detection_marimo.py` |
+| `dji_mission_planner_app.R` | R/Shiny version of the waypoint planner |
+| `deer_tpi_analysis.R` | Topographic Position Index (TPI) terrain analysis for deer hunting (separate from the roof pipeline) |
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| No `.SRT` file next to the MP4 | Video captions were off. Turn them on in DJI Fly camera settings and fly again. |
+| `videoimagextraction.py` saves 0 frames | The SRT has no `[latitude: …]` / `[longitude: …]` tags. Open it in a text editor to check its format. |
+| WebODM can't line up the images | Raise the overlap, fly slower, or use crosshatch. Make sure the photos have GPS EXIF. |
+| DJI Fly still shows the old waypoints | Force-close the app. Check that the KMZ filename exactly matches the original and that you replaced it in the newest folder. |
+| `webodm.py` can't connect | Start WebODM with `./webodm.sh start` and open http://localhost:8000 to check it's running. |
+| `Rooftopreport.py` can't find its input files | `TASK_PREFIX` must match the start of the file names exactly. |
