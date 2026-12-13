@@ -1392,7 +1392,8 @@ def monthly_page(pdf, monthly):
 # ==========================================
 # MAIN
 # ==========================================
-def main():
+def analyze():
+    """Run the whole solar analysis (no files written). Returns a dict with every result."""
     check_inputs()
     crs = read_crs()
     if crs is None:
@@ -1453,7 +1454,7 @@ def main():
         print(f"Roof: {len(panels)} panels fit, {len(chosen)} used.")
 
     # ---- ground ----
-    GS, T = None, None
+    GS, T, target = None, None, None
     if GROUND_SOLAR:
         T = build_terrain(G)
         main_bldg = main_building(facets)
@@ -1487,6 +1488,17 @@ def main():
     if not options:
         print("ERROR: no roof or ground option found - nothing to report.", file=sys.stderr)
         sys.exit(1)
+    return dict(crs=crs, facets=facets, lat=lat, lon=lon, weather_src=weather_src, sun=sun, G=G,
+                best_tilt=best_tilt, best_yield=best_yield, ground_tilt=ground_tilt, array_az=array_az,
+                panels=panels, chosen=chosen, options=options, monthly=monthly, roof_note=roof_note,
+                GS=GS, T=T, target=target)
+
+
+def main():
+    res = analyze()
+    crs, facets, panels, options, GS = res["crs"], res["facets"], res["panels"], res["options"], res["GS"]
+    ground_tilt, best_yield, best_tilt = res["ground_tilt"], res["best_yield"], res["best_tilt"]
+    kwp = PANEL_WATTS / 1000
 
     # ---- CSVs ----
     if panels:
@@ -1516,13 +1528,13 @@ def main():
 
     # ---- PDF ----
     with PdfPages(OUT_PDF) as pdf:
-        summary_page(pdf, options, weather_src, best_yield, best_tilt, roof_note)
+        summary_page(pdf, options, res["weather_src"], best_yield, best_tilt, res["roof_note"])
         if ROOF_SOLAR and panels:
-            roof_page(pdf, facets, panels, chosen, best_yield)
+            roof_page(pdf, facets, panels, res["chosen"], best_yield)
         if GS is not None:
-            ground_page(pdf, T, GS, facets, target, best_yield, ground_tilt, array_az)
-        if monthly:
-            monthly_page(pdf, monthly)
+            ground_page(pdf, res["T"], GS, facets, res["target"], best_yield, ground_tilt, res["array_az"])
+        if res["monthly"]:
+            monthly_page(pdf, res["monthly"])
     print(f"Done! Saved solar report to: {OUT_PDF}")
 
 

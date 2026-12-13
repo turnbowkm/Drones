@@ -452,6 +452,44 @@ distant hills. The terrain model assumes buildings and trees are narrower than 2
 Nothing checks roof structure, electrical service capacity, utility interconnection, zoning
 or buried utilities (call 811 before trenching).
 
+### Compare with satellite data: `solar_compare.py`
+
+Checks the drone solar analysis against public satellite / aerial solar data for the same
+house and puts the numbers side by side in `solar_comparison_report.pdf` (plus
+`solar_comparison.csv`):
+
+| Source | What it gives | Key |
+|---|---|---|
+| **Google Solar API** (Building Insights) | Roof segments (pitch, direction, area), how many panels fit, sunlight per segment, yearly energy, imagery date and quality | Google Cloud API key with the Solar API enabled (free monthly allowance; check current pricing) |
+| **NREL PVWatts v8** | Yearly and monthly production for each roof face's tilt and direction, from NSRDB satellite weather, no shade | Free key from developer.nrel.gov (`DEMO_KEY` works for a few runs a day) |
+| **PVGIS** | The same production check from its satellite weather, no shade | None |
+
+```bash
+set GOOGLE_SOLAR_API_KEY=your-google-key
+set NREL_API_KEY=your-nrel-key
+python solar_compare.py
+```
+(Windows `cmd`; in PowerShell use `$env:GOOGLE_SOLAR_API_KEY="..."`.) It uses the files set in
+`solar_estimate.py` and runs that analysis first. Any source without a key is skipped and the
+report says so.
+
+The PDF has three pages:
+1. **Headline numbers:** imagery date, roof area, roof faces, most panels that fit,
+   system size, yearly production, production per kW and best-spot sunlight. Drone, Google,
+   PVWatts and PVGIS are side by side with the differences, plus plain-language reasons for
+   them (older imagery, merged or missing segments, pitch differences, panel size).
+2. **Roof:** the orthophoto with the drone faces and panels, Google's roof segments and a
+   Google panel layout of about the same size. A table compares pitch, direction, sloped area
+   and sunlight after shade for each face.
+3. **Production:** for each orientation, the drone model without shade against PVWatts and
+   PVGIS. That isolates the weather-data difference from the drone's shade measurement.
+   There is also a monthly chart for the roof system.
+
+Google's energy is DC, so it's converted to AC with the same losses before comparing.
+Responses are saved in `<TASK_PREFIX>-solar_compare_cache.json`, so re-running doesn't repeat
+(or pay for) the same requests. Google looks up the building nearest the roof's center; if
+its building is more than 10 m away, the script warns that it may be a neighbor's.
+
 ## Other scripts
 
 | File | What it's for |
