@@ -292,6 +292,16 @@ Settings at the top of `Rooftopreport.py`:
 | `MESH_PATH` | `<TASK_PREFIX>-textured_model.zip` | Where to find the mesh |
 | `MODEL_PAD_M` | `6.0` | How much yard to show around the roof, in meters |
 | `MODEL_ELEV_DEG` | `35` | Camera angle above the horizon |
+| `REMOVE_TREES` | `True` | Hide trees (see below); `False` shows them |
+| `TREE_GREEN_INDEX` | `0.05` | How green something must be to count as a tree; lower removes more |
+
+**Tree removal:** the model needs color for this. A surface counts as a tree when it's
+leaf-green **and** raised: over the roof, more than 0.3 m above the roof plane or tucked
+under the eaves; elsewhere, more than 1 m above the ground. Branches over the roof are
+replaced by that facet's roof color on its plane, and yard trees by lawn color at ground
+level, so the house reads cleanly. Chimneys, walls, cars and lawn stay. Only the 3D
+picture changes; the measurements and estimates don't. Bare or autumn-colored trees
+aren't green, so they stay.
 
 ### Optional: county aerial imagery on the site map
 

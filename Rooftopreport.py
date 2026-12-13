@@ -124,6 +124,13 @@ MODEL_ELEV_DEG = 35        # Camera height angle for the views (0 = level, 90 = 
 USE_TEXTURED_MESH = True
 MESH_PATH = os.path.join(DOWNLOADS_DIR, f"{TASK_PREFIX}-textured_model.zip")
 MESH_SAMPLE_M = 0.012      # Texture sampling spacing on the mesh, meters (smaller = sharper, slower)
+# Tree removal for the 3D model page (mesh or point cloud; needs color). Leaf-green surfaces
+# that stand above the ground, or above the roof, are replaced: over the roof by that facet's
+# roof color on its plane, elsewhere by lawn color at ground level. Measurements are unchanged.
+REMOVE_TREES = True
+TREE_MIN_HEIGHT_M = 1.0        # Outside the roof: green surfaces higher than this above ground
+TREE_ROOF_CLEARANCE_M = 0.3    # Over the roof: green surfaces higher than this above the roof plane
+TREE_GREEN_INDEX = 0.05        # Excess-green threshold (2g - r - b on normalized color); lower = more aggressive
 POINT_PAD_M = 15.0         # Point cloud padding around roof (ground estimate + edge sections)
 
 STEEP_PITCH = 8            # Pitch (x/12) at or above which steep charge applies
@@ -778,8 +785,8 @@ def load_textured_mesh(zip_path, bounds, pad, ref_xyz=None):
         # --- keep triangles near the roof ---
         minx, miny, maxx, maxy = bounds
         tri = V[F[:, :3]]                                          # (n, 3 vertices, xyz)
-        cen = tri.mean(axis=1)
-        keep = (cen[:, 0] > minx - pad) & (cen[:, 0] < maxx + pad) & (cen[:, 1] > miny - pad) & (cen[:, 1] < maxy + pad)
+        tmin, tmax = tri.min(axis=1), tri.max(axis=1)              # keep any triangle that overlaps the area
+        keep = (tmax[:, 0] > minx - pad) & (tmin[:, 0] < maxx + pad) & (tmax[:, 1] > miny - pad) & (tmin[:, 1] < maxy + pad)
         tri, uv, mats = tri[keep], VT[F[keep][:, 3:]], face_mat[keep]
         if not len(tri):
             raise ValueError("the mesh has no triangles near the roof")
@@ -828,6 +835,62 @@ def load_textured_mesh(zip_path, bounds, pad, ref_xyz=None):
     except Exception as e:
         print(f"WARNING: could not use the textured mesh ({e}) - using the point cloud instead.", file=sys.stderr)
         return None, None
+
+
+def remove_trees(xyz, rgb, facet_records, ground_xyz):
+    """Hide trees in the 3D model: leaf-green samples above the roof planes (inside the roof
+    outline) or above TREE_MIN_HEIGHT_M (outside it) are flattened onto the roof plane /
+    ground and recolored with the facet's roof color / the lawn color.
+    `ground_xyz` (the LAZ points) gives the ground height. Returns (xyz, rgb, n_removed)."""
+    from scipy.ndimage import minimum_filter
+    xyz, rgb = xyz.copy(), rgb.copy()
+    s = rgb.sum(axis=1) + 1e-6
+    exg = (2 * rgb[:, 1] - rgb[:, 0] - rgb[:, 2]) / s          # excess green, normalized
+    green = exg > TREE_GREEN_INDEX
+
+    # Ground height: lowest LAZ point per 1 m cell, then the lowest within 5 m (gets under trees)
+    gx0, gy0 = ground_xyz[:, 0].min(), ground_xyz[:, 1].min()
+    nx = int(np.ceil(np.ptp(ground_xyz[:, 0]))) + 1
+    ny = int(np.ceil(np.ptp(ground_xyz[:, 1]))) + 1
+    gi = np.clip((ground_xyz[:, 0] - gx0).astype(np.int64), 0, nx - 1)
+    gj = np.clip((ground_xyz[:, 1] - gy0).astype(np.int64), 0, ny - 1)
+    grid = np.full(nx * ny, np.inf)
+    np.minimum.at(grid, gj * nx + gi, ground_xyz[:, 2])
+    grid = grid.reshape(ny, nx)
+    grid[~np.isfinite(grid)] = np.percentile(ground_xyz[:, 2], 5)
+    grid = minimum_filter(grid, size=5)
+    si = np.clip((xyz[:, 0] - gx0).astype(np.int64), 0, nx - 1)
+    sj = np.clip((xyz[:, 1] - gy0).astype(np.int64), 0, ny - 1)
+    ground = grid[sj, si]
+
+    on_roof = np.zeros(len(xyz), dtype=bool)
+    removed = np.zeros(len(xyz), dtype=bool)
+    for f in facet_records:
+        inside = shapely.contains_xy(f["poly"], xyz[:, 0], xyz[:, 1])
+        if not inside.any():
+            continue
+        on_roof |= inside
+        pz = plane_z(xyz[inside, 0], xyz[inside, 1], f["normal"], f["centroid"])
+        # leaves above the roof plane, or tucked under the eaves (anything green this high
+        # inside the roof outline is a branch: walls and roofing aren't leaf-green)
+        above = green[inside] & ((xyz[inside, 2] > pz + TREE_ROOF_CLEARANCE_M) |
+                                 (xyz[inside, 2] - ground[inside] > TREE_MIN_HEIGHT_M))
+        idx = np.flatnonzero(inside)
+        near_plane = np.abs(xyz[inside, 2] - pz) <= TREE_ROOF_CLEARANCE_M
+        roof_col = np.median(rgb[idx[near_plane & ~green[inside]]], axis=0) if (near_plane & ~green[inside]).any() \
+            else np.array([0.45, 0.45, 0.45])
+        hit = idx[above]
+        xyz[hit, 2] = pz[above]
+        rgb[hit] = roof_col
+        removed[hit] = True
+
+    tall = green & ~on_roof & (xyz[:, 2] - ground > TREE_MIN_HEIGHT_M)
+    low_green = green & ~on_roof & (xyz[:, 2] - ground < 0.3)
+    lawn_col = np.median(rgb[low_green], axis=0) if low_green.any() else np.array([0.35, 0.5, 0.3])
+    xyz[tall, 2] = ground[tall]
+    rgb[tall] = lawn_col
+    removed |= tall
+    return xyz, rgb, int(removed.sum())
 
 
 def view_axes(azim_deg, elev_deg):
@@ -2155,6 +2218,7 @@ def main():
         if MODEL_PAGE:
             print("Rendering 3D model page...")
             m_xyz, m_rgb = read_colored_points(roof_bounds, MODEL_PAD_M)
+            cloud_xyz = m_xyz                              # ground reference for tree removal
             model_src = f"True-color point cloud ({len(m_xyz):,} points)"
             mesh_xyz, mesh_rgb = (load_textured_mesh(MESH_PATH, roof_bounds, MODEL_PAD_M, ref_xyz=m_xyz)
                                   if USE_TEXTURED_MESH else (None, None))
@@ -2167,6 +2231,14 @@ def main():
                 keep = np.random.default_rng(0).choice(len(m_xyz), MODEL_MAX_PTS, replace=False)
                 m_xyz = m_xyz[keep]
                 m_rgb = m_rgb[keep] if m_rgb is not None else None
+            if REMOVE_TREES and len(m_xyz):
+                if m_rgb is None:
+                    print("NOTE: the point cloud has no color, so trees can't be found - not removed.")
+                else:
+                    m_xyz, m_rgb, n_trees = remove_trees(m_xyz, m_rgb, facet_records, cloud_xyz)
+                    print(f"Tree removal: {n_trees:,} of {len(m_xyz):,} samples flattened/recolored.")
+                    if n_trees:
+                        model_src += ", trees removed"
             if len(m_xyz) and m_rgb is None:   # no color in the cloud: shade by height instead
                 zz = m_xyz[:, 2]
                 m_rgb = plt.get_cmap("terrain")(np.clip((zz - zz.min()) / max(np.ptp(zz), 0.1), 0, 1) * 0.85)[:, :3]
