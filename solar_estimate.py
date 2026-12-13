@@ -1,8 +1,8 @@
 """
 solar_estimate.py - Solar estimate from the drone survey.
 
-Uses the same WebODM files as Rooftopreport.py (it reads DOWNLOADS_DIR / TASK_PREFIX and the
-facet source from there) and makes a PDF with:
+Runs on its own (it doesn't need Rooftopreport.py) from the WebODM task files: the point
+cloud, the orthophoto and, optionally, the traced roof faces. Makes a PDF with:
 
   1. ROOF SOLAR: a panel layout on every roof face (edge setbacks, avoiding vents and other
      things sticking up), with each panel's yearly production including shade from trees,
@@ -17,13 +17,15 @@ Weather: a typical meteorological year from PVGIS (free, no key; needs internet 
 time, then it's cached next to the other files). Offline it falls back to a clear-sky model
 reduced by CLEAR_SKY_FACTOR, which is only a rough guide.
 
-    pip install pvlib scipy   (plus the Rooftopreport.py requirements)
+    pip install numpy pandas "laspy[lazrs]" rasterio shapely pyproj matplotlib scipy pvlib
     python solar_estimate.py
 """
 import os
 import sys
 import math
+import json
 import textwrap
+from collections import deque
 from datetime import date
 
 import numpy as np
@@ -37,16 +39,14 @@ from rasterio.enums import Resampling
 from scipy import ndimage as ndi
 import shapely
 import shapely.affinity
-from shapely.geometry import box, Point
-from shapely.ops import nearest_points, transform as shp_transform
+from shapely.geometry import box, Point, shape
+from shapely.ops import nearest_points, transform as shp_transform, transform
 from pyproj import Transformer
 import matplotlib.pyplot as plt
 from matplotlib.colors import LinearSegmentedColormap, Normalize
 from matplotlib.patches import Polygon as MplPolygon, Rectangle, FancyBboxPatch, Patch
 from matplotlib.lines import Line2D
 from matplotlib.backends.backend_pdf import PdfPages
-
-import Rooftopreport as R   # shared inputs + facet / plane helpers
 
 plt.rcParams["text.parse_math"] = False   # "$" in prices is text, not math
 
@@ -60,17 +60,31 @@ except ImportError:
 # ==========================================
 # CONFIGURATION (EDIT AS NEEDED)
 # ==========================================
-# ---- INPUT FILES: the same ones Rooftopreport.py uses (set DOWNLOADS_DIR / TASK_PREFIX there) ----
-LAZ_PATH = R.LAZ_PATH            # the WHOLE point cloud is read for the ground-mount search
-ORTHO_PATH = R.ORTHO_PATH
-GEOJSON_PATH = R.GEOJSON_PATH    # traced roof faces (FACET_SOURCE = "geojson")
-FACET_SOURCE = R.FACET_SOURCE    # "geojson" or "auto", as in Rooftopreport.py
-OUT_DIR = R.DOWNLOADS_DIR
+# ---- INPUT FILES (from the WebODM task: Download Assets) ----
+def find_input(directory, prefix, names):
+    """First existing {prefix}-{name} in directory; else the first candidate (so errors show a path)."""
+    paths = [os.path.join(directory, f"{prefix}-{n}") for n in names]
+    return next((p for p in paths if os.path.isfile(p)), paths[0])
+
+
+DOWNLOADS_DIR = r"C:\Users\Kevin\Downloads"
+TASK_PREFIX = "Task-of-2026-07-06T050521206Z"
+# Point cloud (REQUIRED): the WHOLE cloud is read for shade and the ground-mount search.
+LAZ_NAMES = ["georeferenced_model.copc.laz", "georeferenced_model.laz", "georeferenced_model.las"]
+LAZ_PATH = find_input(DOWNLOADS_DIR, TASK_PREFIX, LAZ_NAMES)
+ORTHO_PATH = os.path.join(DOWNLOADS_DIR, f"{TASK_PREFIX}-orthophoto.tif")   # optional, for the maps
+# Roof faces:
+#   "geojson": faces you traced in WebODM (the measurements export, one polygon per face)
+#   "auto":    find the roof planes in the point cloud (no tracing; check the roof page)
+FACET_SOURCE = "geojson"
+GEOJSON_PATH = os.path.join(DOWNLOADS_DIR, f"{TASK_PREFIX}-measurements.geojson")
+ROOF_ROI_GEOJSON = None   # auto mode: optional rough polygon around the house (faster, skips neighbors)
+OUT_DIR = DOWNLOADS_DIR
 
 OUT_PDF = os.path.join(OUT_DIR, "solar_estimate_report.pdf")
 OUT_PANELS_CSV = os.path.join(OUT_DIR, "solar_roof_panels.csv")
 OUT_SITES_CSV = os.path.join(OUT_DIR, "solar_ground_sites.csv")
-WEATHER_CACHE = os.path.join(OUT_DIR, f"{R.TASK_PREFIX}-pvgis_tmy.csv")
+WEATHER_CACHE = os.path.join(OUT_DIR, f"{TASK_PREFIX}-pvgis_tmy.csv")
 PROJECT_NAME = "Solar Assessment"
 
 ROOF_SOLAR = True        # panel layout + production on the roof
@@ -143,6 +157,27 @@ HORIZON_DIST_M = 120.0    # How far to look for shade-casting objects
 N_AZ = 36                 # Horizon directions (every 10 deg)
 GROUND_OPEN_WINDOW_M = 25.0   # Terrain model: removes objects narrower than this (buildings, trees)
 CHUNK_POINTS = 5_000_000
+POINT_PAD_M = 15.0        # Point cloud read around the roof for plane fitting
+
+# Roof plane fitting
+RANSAC_ITERS = 300
+RANSAC_THRESH_M = 0.05
+RANSAC_MIN_NZ = 0.20
+RANSAC_MAX_PTS = 5000
+
+# Auto roof-face detection (FACET_SOURCE = "auto"), Rooftopreport.py's method with local ground height
+AUTO_MIN_HEIGHT_M = 2.0
+AUTO_VOXEL_M = 0.20
+AUTO_K = 12
+AUTO_MAX_CURV = 0.03
+AUTO_MIN_NZ = 0.30
+AUTO_ANGLE_DEG = 8.0
+AUTO_PLANE_DIST_M = 0.06
+AUTO_MIN_PTS = 25
+AUTO_MIN_AREA_M2 = 1.5
+AUTO_RASTER_M = 0.10
+AUTO_GAP_M = 0.6
+AUTO_SIMPLIFY_M = 0.30
 
 # Chart colors (validated categorical pair + one sequential hue each)
 ROOF_COLOR, GROUND_COLOR = "#257de0", "#f47230"
@@ -156,12 +191,14 @@ M_TO_FT = 3.2808399
 # INPUTS
 # ==========================================
 def check_inputs():
-    R.LAZ_PATH, R.ORTHO_PATH, R.GEOJSON_PATH, R.FACET_SOURCE = LAZ_PATH, ORTHO_PATH, GEOJSON_PATH, FACET_SOURCE
     errors = 0
+    if FACET_SOURCE not in ("geojson", "auto"):
+        print(f"ERROR: FACET_SOURCE must be 'geojson' or 'auto', got {FACET_SOURCE!r}", file=sys.stderr)
+        sys.exit(1)
     need = {"LAZ_PATH": LAZ_PATH}
     if FACET_SOURCE == "geojson":
         need["GEOJSON_PATH"] = GEOJSON_PATH
-    for k in ("PROPERTY_GEOJSON", "EXCLUDE_GEOJSON"):
+    for k in ("PROPERTY_GEOJSON", "EXCLUDE_GEOJSON", "ROOF_ROI_GEOJSON"):
         if globals()[k]:
             need[k] = globals()[k]
     for k, p in need.items():
@@ -182,7 +219,6 @@ def check_inputs():
 
 def load_polygons(path, crs):
     """All polygons in a GeoJSON, in the point cloud CRS (lon/lat is reprojected)."""
-    import json
     with open(path, "r", encoding="utf-8") as f:
         gj = json.load(f)
     feats = gj.get("features", [gj] if gj.get("type") == "Feature" else [])
@@ -217,6 +253,392 @@ def load_ortho(bounds, max_px=2400):
             img = np.clip(img / max(img.max(), 1) * 255, 0, 255).astype(np.uint8)
         wb = rasterio.windows.bounds(win, src.transform)
         return img, [wb[0], wb[2], wb[1], wb[3]]
+
+
+# ==========================================
+# POINT CLOUD, ROOF PLANES & ROOF-FACE DETECTION
+# (the same methods as Rooftopreport.py, kept here so this script runs on its own)
+# ==========================================
+def fit_plane_svd(pts):
+    """Fit 3D plane to (N, 3) points. Returns unit normal (c >= 0) and centroid."""
+    centroid = pts.mean(axis=0)
+    _, _, vh = np.linalg.svd(pts - centroid)
+    normal = vh[-1]
+    if normal[2] < 0:
+        normal = -normal
+    return normal / np.linalg.norm(normal), centroid
+
+
+def ransac_plane(pts, seed=0):
+    """Robust plane fit. Returns (normal, centroid) or None."""
+    if len(pts) < 3:
+        return None
+    rng = np.random.default_rng(seed)
+    if len(pts) > RANSAC_MAX_PTS:
+        pts = pts[rng.choice(len(pts), RANSAC_MAX_PTS, replace=False)]
+
+    best_inl, best_cnt = None, 0
+    for _ in range(RANSAC_ITERS):
+        s = pts[rng.choice(len(pts), 3, replace=False)]
+        n = np.cross(s[1] - s[0], s[2] - s[0])
+        norm = np.linalg.norm(n)
+        if norm < 1e-9:
+            continue
+        n /= norm
+        if abs(n[2]) < RANSAC_MIN_NZ:
+            continue
+        inl = np.abs((pts - s[0]) @ n) < RANSAC_THRESH_M
+        cnt = int(inl.sum())
+        if cnt > best_cnt:
+            best_cnt, best_inl = cnt, inl
+    if best_inl is None or best_cnt < 3:
+        return None
+    return fit_plane_svd(pts[best_inl])
+
+
+def plane_z(x, y, normal, centroid):
+    """Evaluate Z on a plane defined by (normal, centroid) at (x, y)."""
+    a, b, c = normal
+    if abs(c) < 1e-6:
+        return centroid[2]
+    return centroid[2] - (a * (x - centroid[0]) + b * (y - centroid[1])) / c
+
+
+def clean_polygon(geom):
+    """Largest valid Polygon from a geometry, or None."""
+    if geom.geom_type == "MultiPolygon":
+        geom = max(geom.geoms, key=lambda g: g.area)
+    if not geom.is_valid:
+        geom = geom.buffer(0)  # note: drops Z
+        if geom.geom_type == "MultiPolygon":
+            geom = max(geom.geoms, key=lambda g: g.area)
+    if geom.is_empty or geom.geom_type != "Polygon":
+        return None
+    return geom
+
+
+def points_in_polygon(poly, pts):
+    """Points whose XY fall inside the polygon (bbox prefilter, then exact test)."""
+    minx, miny, maxx, maxy = poly.bounds
+    box = (pts[:, 0] >= minx) & (pts[:, 0] <= maxx) & (pts[:, 1] >= miny) & (pts[:, 1] <= maxy)
+    sub = pts[box]
+    if len(sub) == 0:
+        return sub
+    return sub[shapely.contains_xy(poly, sub[:, 0], sub[:, 1])]
+
+
+def is_copc(path):
+    """True if the file carries the COPC VLR (supports spatial queries)."""
+    try:
+        with laspy.open(path) as r:
+            return any(getattr(v, "user_id", "") == "copc" for v in r.header.vlrs)
+    except Exception:
+        return False
+
+
+def read_points(bounds, pad):
+    """Read only the points near the roof. COPC: spatial query. Otherwise: chunked stream + crop."""
+    minx, miny, maxx, maxy = bounds
+    lo = (minx - pad, miny - pad)
+    hi = (maxx + pad, maxy + pad)
+
+    if is_copc(LAZ_PATH):
+        try:
+            with laspy.CopcReader.open(LAZ_PATH) as reader:
+                las = reader.query(laspy.Bounds(mins=np.array(lo), maxs=np.array(hi)))
+            return np.vstack((las.x, las.y, las.z)).T
+        except Exception as e:
+            print(f"WARNING: COPC query failed ({e}); streaming the file instead.", file=sys.stderr)
+    else:
+        print("Non-COPC point cloud detected: streaming in chunks (slower than COPC).")
+
+    parts = []
+    with laspy.open(LAZ_PATH) as reader:
+        for chunk in reader.chunk_iterator(CHUNK_POINTS):
+            x, y = np.asarray(chunk.x), np.asarray(chunk.y)
+            m = (x >= lo[0]) & (x <= hi[0]) & (y >= lo[1]) & (y <= hi[1])
+            if m.any():
+                parts.append(np.vstack((x[m], y[m], np.asarray(chunk.z)[m])).T)
+    return np.vstack(parts) if parts else np.empty((0, 3))
+
+
+def crop_xy(pts, bounds, pad):
+    m = ((pts[:, 0] >= bounds[0] - pad) & (pts[:, 0] <= bounds[2] + pad) &
+         (pts[:, 1] >= bounds[1] - pad) & (pts[:, 1] <= bounds[3] + pad))
+    return pts[m]
+
+
+def read_crs():
+    """CRS from the LAZ header, falling back to the orthophoto CRS."""
+    with laspy.open(LAZ_PATH) as r:
+        crs = r.header.parse_crs()
+    if crs is None and os.path.isfile(ORTHO_PATH):
+        with rasterio.open(ORTHO_PATH) as src:
+            crs = src.crs
+    return crs
+
+
+def load_geojson_facets(laz_crs):
+    """Facet polygons from the WebODM measurements GeoJSON."""
+    with open(GEOJSON_PATH, "r", encoding="utf-8") as f:
+        gj = json.load(f)
+    features = gj.get("features", [])
+    if not features:
+        print("ERROR: no features found in GeoJSON.", file=sys.stderr)
+        sys.exit(1)
+
+    first_bounds = shape(features[0]["geometry"]).bounds
+    needs_reproj = abs(first_bounds[0]) <= 180 and abs(first_bounds[1]) <= 90
+    transformer = None
+    if needs_reproj:
+        if laz_crs is None:
+            print("ERROR: GeoJSON looks like lon/lat but the point cloud has no CRS to reproject to.", file=sys.stderr)
+            sys.exit(1)
+        transformer = Transformer.from_crs("EPSG:4326", laz_crs, always_xy=True)
+
+    raw_facets = []
+    for feat in features:
+        geom = shape(feat["geometry"])
+        if geom.geom_type not in ("Polygon", "MultiPolygon"):
+            continue
+        if transformer:
+            geom = transform(transformer.transform, geom)
+        had_z = geom.has_z
+        poly = clean_polygon(geom)
+        if poly is None:
+            print(f"WARNING: skipping invalid/empty polygon '{feat.get('properties', {}).get('name')}'.", file=sys.stderr)
+            continue
+        raw_facets.append({
+            "poly": poly,
+            "has_z": had_z and poly.has_z,
+            "name": (feat.get("properties") or {}).get("name"),
+            # optional grouping: give faces of one building the same "structure" value
+            "structure": (feat.get("properties") or {}).get("structure")
+                         or (feat.get("properties") or {}).get("building"),
+        })
+    if not raw_facets:
+        print("ERROR: no usable polygon features in GeoJSON.", file=sys.stderr)
+        sys.exit(1)
+    return raw_facets
+
+
+def load_roi(laz_crs):
+    """First polygon of ROOF_ROI_GEOJSON, in the point cloud CRS."""
+    with open(ROOF_ROI_GEOJSON, "r", encoding="utf-8") as f:
+        gj = json.load(f)
+    geoms = [shape(ft["geometry"]) for ft in gj.get("features", [])
+             if ft["geometry"]["type"] in ("Polygon", "MultiPolygon")]
+    if not geoms:
+        print("ERROR: no polygon found in ROOF_ROI_GEOJSON.", file=sys.stderr)
+        sys.exit(1)
+    geom = geoms[0]
+    b = geom.bounds
+    if abs(b[0]) <= 180 and abs(b[1]) <= 90:
+        if laz_crs is None:
+            print("ERROR: ROI looks like lon/lat but the point cloud has no CRS to reproject to.", file=sys.stderr)
+            sys.exit(1)
+        geom = transform(Transformer.from_crs("EPSG:4326", laz_crs, always_xy=True).transform, geom)
+    return clean_polygon(geom)
+
+
+def auto_facets(laz_crs):
+    """
+    Detect roof planes from the point cloud: thin points above ground, estimate normals,
+    keep planar/non-vertical points, grow regions of similar normal, then turn the regions
+    into a gap-free polygon partition via a raster (nearest-plane fill across seams).
+    Returns (raw_facets, points read).
+    """
+    try:
+        from scipy import ndimage as ndi
+        from scipy.spatial import cKDTree
+    except ImportError:
+        print("ERROR: FACET_SOURCE='auto' needs scipy (pip install scipy).", file=sys.stderr)
+        sys.exit(1)
+
+    roi = load_roi(laz_crs) if ROOF_ROI_GEOJSON else None
+    if roi is not None:
+        bounds = roi.bounds
+    else:
+        with laspy.open(LAZ_PATH) as r:
+            h = r.header
+            bounds = (float(h.mins[0]), float(h.mins[1]), float(h.maxs[0]), float(h.maxs[1]))
+        area = (bounds[2] - bounds[0]) * (bounds[3] - bounds[1])
+        print(f"WARNING: no ROOF_ROI_GEOJSON - detecting over the whole cloud ({area:,.0f} m2). "
+              "Neighbors and outbuildings will be included; a rough ROI polygon is faster and cleaner.", file=sys.stderr)
+
+    print("Auto mode: reading point cloud...")
+    pts = read_points(bounds, POINT_PAD_M)
+    if len(pts) == 0:
+        print("ERROR: no points found in the detection area.", file=sys.stderr)
+        sys.exit(1)
+    # height above the LOCAL ground (lowest points, opened over 25 m so slopes and banks stay
+    # ground while buildings are removed), so sloped lots don't count as "above ground"
+    gx0, gy0 = pts[:, 0].min(), pts[:, 1].min()
+    gi = ((pts[:, 0] - gx0) / 1.0).astype(np.int64)
+    gj = ((pts[:, 1] - gy0) / 1.0).astype(np.int64)
+    gnx, gny = gi.max() + 1, gj.max() + 1
+    grid = np.full(gnx * gny, np.inf)
+    np.minimum.at(grid, gj * gnx + gi, pts[:, 2])
+    grid = grid.reshape(gny, gnx)
+    grid = fill_nearest(np.where(np.isfinite(grid), grid, 0), np.isfinite(grid))
+    w = max(3, int(GROUND_OPEN_WINDOW_M) | 1)
+    grid = ndi.maximum_filter(ndi.minimum_filter(grid, size=w), size=w)
+    ground = grid[gj, gi]
+
+    cand = pts[pts[:, 2] - ground >= AUTO_MIN_HEIGHT_M]
+    cand = points_in_polygon(roi, cand) if roi is not None else crop_xy(cand, bounds, 0.0)
+    if len(cand) < 200:
+        print(f"ERROR: only {len(cand)} points are >= {AUTO_MIN_HEIGHT_M} m above ground; "
+              "lower AUTO_MIN_HEIGHT_M or check the ROI.", file=sys.stderr)
+        sys.exit(1)
+
+    # thin to one averaged point per xy cell
+    vox = AUTO_VOXEL_M
+    ij = np.floor((cand[:, :2] - np.array([bounds[0], bounds[1]])) / vox).astype(np.int64)
+    key = ij[:, 0] * (ij[:, 1].max() + 1) + ij[:, 1]
+    P = pd.DataFrame(cand, columns=["x", "y", "z"]).groupby(key).mean().to_numpy()
+    print(f"Auto mode: {len(cand):,} points above ground -> {len(P):,} after thinning")
+
+    # normals + curvature from local covariance
+    tree = cKDTree(P)
+    k = min(AUTO_K, len(P))
+    _, nbr = tree.query(P, k=k)
+    normals = np.empty_like(P)
+    curv = np.empty(len(P))
+    for a in range(0, len(P), 200_000):
+        Q = P[nbr[a:a + 200_000]]
+        Qc = Q - Q.mean(axis=1, keepdims=True)
+        cov = np.einsum("nki,nkj->nij", Qc, Qc) / k
+        w, v = np.linalg.eigh(cov)
+        normals[a:a + 200_000] = v[:, :, 0]
+        curv[a:a + 200_000] = w[:, 0] / np.maximum(w.sum(axis=1), 1e-12)
+    normals[normals[:, 2] < 0] *= -1
+    keep = (curv <= AUTO_MAX_CURV) & (normals[:, 2] >= AUTO_MIN_NZ)
+
+    # region growing
+    cos_tol = math.cos(math.radians(AUTO_ANGLE_DEG))
+    labels = np.full(len(P), -1, dtype=np.int32)
+    seeds = np.where(keep)[0]
+    seeds = seeds[np.argsort(curv[seeds])]
+    regions = []
+    for sd in seeds:
+        if labels[sd] != -1:
+            continue
+        rid = len(regions)
+        n0, c0 = normals[sd], P[sd]
+        members = [int(sd)]
+        labels[sd] = rid
+        queue = deque(members)
+        next_refit = 32
+        while queue:
+            i = queue.popleft()
+            js = nbr[i]
+            js = js[labels[js] == -1]
+            if len(js):
+                on_plane = np.abs((P[js] - c0) @ n0) <= AUTO_PLANE_DIST_M
+                # planar points must also share the normal; seam/edge points only need to lie on the plane
+                ok = on_plane & (~keep[js] | ((normals[js] @ n0) >= cos_tol))
+                js = js[ok]
+                if len(js):
+                    labels[js] = rid
+                    members.extend(js.tolist())
+                    queue.extend(js.tolist())
+            if len(members) >= next_refit:
+                n0, c0 = fit_plane_svd(P[members])
+                next_refit *= 2
+        if len(members) >= AUTO_MIN_PTS:
+            regions.append(np.array(members))
+        else:
+            labels[members] = -2
+    if not regions:
+        print("ERROR: auto mode found no roof planes. Try raising AUTO_MAX_CURV / AUTO_ANGLE_DEG "
+              "or lowering AUTO_MIN_HEIGHT_M.", file=sys.stderr)
+        sys.exit(1)
+
+    # raster of plane labels
+    r = AUTO_RASTER_M
+    allm = np.concatenate(regions)
+    x0, y0 = P[allm, 0].min() - 1.0, P[allm, 1].min() - 1.0
+    x1, y1 = P[allm, 0].max() + 1.0, P[allm, 1].max() + 1.0
+    Wd, Ht = int(math.ceil((x1 - x0) / r)), int(math.ceil((y1 - y0) / r))
+    L = np.zeros((Ht, Wd), dtype=np.int32)
+    for rid, mem in enumerate(regions, start=1):
+        col = np.clip(((P[mem, 0] - x0) / r).astype(int), 0, Wd - 1)
+        row = np.clip(((y1 - P[mem, 1]) / r).astype(int), 0, Ht - 1)
+        L[row, col] = rid
+    # thinned points are ~AUTO_VOXEL_M apart: grow each labeled cell by one so planes are solid
+    L = ndi.grey_dilation(L, size=(3, 3))
+
+    # footprint: close seams between planes and fill holes
+    n_it = max(1, int(math.ceil(AUTO_GAP_M / r / 2)))
+    pad = n_it + 3
+    occ = np.pad(L > 0, pad)
+    closed = ndi.binary_closing(occ, structure=np.ones((3, 3), bool), iterations=n_it)
+    closed = ndi.binary_fill_holes(closed)
+    closed = closed[pad:-pad, pad:-pad]
+
+    # Gap cells (seams, small holes) go to the plane on their side of the planes' intersection line,
+    # so ridge/hip/valley seams come out straight. Cells far from every plane take the nearest one.
+    out = np.where(closed, L, 0).astype(np.int32)
+    gr, gc = np.nonzero(closed & (L == 0))
+    if len(gr):
+        gxy = np.column_stack((x0 + (gc + 0.5) * r, y1 - (gr + 0.5) * r))
+        K = len(regions)
+        planes = [fit_plane_svd(P[m]) for m in regions]
+        Z = np.vstack([plane_z(gxy[:, 0], gxy[:, 1], n, c) for n, c in planes])
+        D = np.empty((K, len(gxy)))
+        for k in range(K):
+            rr, cc = np.nonzero(L == k + 1)
+            D[k] = cKDTree(np.column_stack((x0 + (cc + 0.5) * r, y1 - (rr + 0.5) * r))).query(gxy)[0]
+        sgn = np.zeros((K, K))
+        for k in range(K):
+            pk = P[regions[k]]
+            zk = plane_z(pk[:, 0], pk[:, 1], *planes[k])
+            for l in range(K):
+                if l != k:
+                    sgn[k, l] = np.sign(np.mean(zk - plane_z(pk[:, 0], pk[:, 1], *planes[l])))
+        cand = D <= AUTO_GAP_M
+        cand[np.argmin(D, axis=0), np.arange(len(gxy))] = True
+        ok = np.zeros_like(cand)
+        for k in range(K):
+            m = cand[k].copy()
+            for l in range(K):
+                if l != k:
+                    m &= ~cand[l] | ((Z[k] - Z[l]) * sgn[k, l] >= 0)
+            ok[k] = m
+        pick = np.argmin(np.where(ok, D, np.inf), axis=0)
+        none = ~ok.any(axis=0)
+        pick[none] = np.argmin(D, axis=0)[none]
+        out[gr, gc] = pick + 1
+
+    polys = []
+    for geom, val in rio_features.shapes(out, mask=out > 0, transform=from_origin(x0, y1, r, r)):
+        if val > 0:
+            polys.append(shape(geom))
+    try:
+        polys = list(shapely.coverage_simplify(np.array(polys, dtype=object), AUTO_SIMPLIFY_M))
+    except Exception:
+        polys = [g.simplify(AUTO_SIMPLIFY_M, preserve_topology=True) for g in polys]
+
+    cleaned = []
+    for g in polys:
+        g = clean_polygon(g)
+        if g is not None and g.area >= AUTO_MIN_AREA_M2:
+            cleaned.append(g)
+    cleaned.sort(key=lambda g: g.area, reverse=True)
+    if not cleaned:
+        print("ERROR: auto mode produced no facets above AUTO_MIN_AREA_M2.", file=sys.stderr)
+        sys.exit(1)
+    print(f"Auto mode: detected {len(cleaned)} facet(s) - review the facet map before relying on the numbers.")
+    raw_facets = [{"poly": g, "has_z": False, "name": f"F{i + 1}"} for i, g in enumerate(cleaned)]
+    return raw_facets, pts
+
+
+def main_building(facets):
+    """The biggest group of touching roof faces (faces within 1 m join one building)."""
+    blobs = shapely.union_all([f["poly"].buffer(0.5) for f in facets])
+    parts = list(blobs.geoms) if hasattr(blobs, "geoms") else [blobs]
+    return max(parts, key=lambda g: g.area).buffer(-0.5)
 
 
 # ==========================================
@@ -436,16 +858,37 @@ def rasterize_geom(geom, T, shape):
 # ==========================================
 # ROOF
 # ==========================================
+def drop_leafy(raw_facets, G):
+    """Auto mode: tree crowns can look like roof planes; drop faces whose points are leaf-green."""
+    if "rgb_sum" not in G:
+        return raw_facets
+    rgb = G["rgb_sum"] / np.maximum(G["cnt"], 1)
+    exg = (2 * rgb[1] - rgb[0] - rgb[2]) / np.maximum(rgb.sum(axis=0), 1e-6)
+    tr = from_origin(G["x0"], G["y1"], G["cell"], G["cell"])
+    keep = []
+    for rf in raw_facets:
+        m = rio_features.rasterize([(rf["poly"], 1)], out_shape=exg.shape, transform=tr).astype(bool) & (G["cnt"] > 0)
+        if m.any() and np.median(exg[m]) > 0.05:
+            print(f"Auto mode: skipping face {rf['name']} - leaf-green, probably a tree.")
+            continue
+        keep.append(rf)
+    if not keep:
+        print("ERROR: every detected roof face looks like a tree. Trace the faces (FACET_SOURCE = 'geojson') "
+              "or set ROOF_ROI_GEOJSON.", file=sys.stderr)
+        sys.exit(1)
+    return keep
+
+
 def fit_facets(raw_facets):
     """Plane, tilt, azimuth and obstructions for each traced/detected roof face."""
     b = (min(f["poly"].bounds[0] for f in raw_facets), min(f["poly"].bounds[1] for f in raw_facets),
          max(f["poly"].bounds[2] for f in raw_facets), max(f["poly"].bounds[3] for f in raw_facets))
-    pts = R.read_points(b, 2.0)
+    pts = read_points(b, 2.0)
     out = []
     for i, rf in enumerate(raw_facets):
         poly = rf["poly"]
-        inside = R.points_in_polygon(poly, pts)
-        fit = R.ransac_plane(inside, seed=i) if len(inside) >= 10 else None
+        inside = points_in_polygon(poly, pts)
+        fit = ransac_plane(inside, seed=i) if len(inside) >= 10 else None
         if fit is None:
             print(f"WARNING: no roof plane for facet {rf['name'] or i + 1} - skipped for solar.", file=sys.stderr)
             continue
@@ -510,7 +953,7 @@ def roof_solar(facets, G, sun, best_yield):
             continue
         cx = np.array([p.centroid.x for p in polys])
         cy = np.array([p.centroid.y for p in polys])
-        cz = R.plane_z(cx, cy, f["normal"], f["centroid"]) + 0.15
+        cz = plane_z(cx, cy, f["normal"], f["centroid"]) + 0.15
         hz = horizon_angles(G, cx, cy, cz)
         comps = surface_irradiance(sun, f["tilt"], f["azimuth"])
         y = annual_yield(sun, comps, hz, sky_view(hz))
@@ -951,11 +1394,14 @@ def monthly_page(pdf, monthly):
 # ==========================================
 def main():
     check_inputs()
-    crs = R.read_crs()
+    crs = read_crs()
     if crs is None:
         print("ERROR: the point cloud has no coordinate system.", file=sys.stderr)
         sys.exit(1)
-    raw = R.auto_facets(crs)[0] if FACET_SOURCE == "auto" else R.load_geojson_facets(crs)
+    raw = auto_facets(crs)[0] if FACET_SOURCE == "auto" else load_geojson_facets(crs)
+    G = rasterize_cloud()
+    if FACET_SOURCE == "auto":
+        raw = drop_leafy(raw, G)
     facets = fit_facets(raw)
     if not facets:
         print("ERROR: no usable roof faces.", file=sys.stderr)
@@ -974,7 +1420,6 @@ def main():
     ground_tilt = float(GROUND_TILT_DEG) if GROUND_TILT_DEG else best_tilt
     print(f"Best tilt {best_tilt:.0f} deg: {best_yield:,.0f} kWh/kW/yr unshaded ({weather_src})")
 
-    G = rasterize_cloud()
     options, monthly, roof_note = [], {}, []
     panels, chosen = [], []
     kwp = PANEL_WATTS / 1000
@@ -1011,8 +1456,7 @@ def main():
     GS, T = None, None
     if GROUND_SOLAR:
         T = build_terrain(G)
-        groups = R.group_structures([{"poly": f["poly"], "name": f["name"], "structure": None} for f in facets])
-        main_bldg = shapely.union_all([rf["poly"] for rf in groups[0][1]])
+        main_bldg = main_building(facets)
         if SERVICE_POINT:
             target = Point(Transformer.from_crs("EPSG:4326", crs, always_xy=True).transform(*SERVICE_POINT))
         else:

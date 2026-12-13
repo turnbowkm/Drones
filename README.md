@@ -18,7 +18,8 @@ flowchart TD
     E -->|orthophoto.tif| G
     F -->|measurements.geojson| G["7 · Report<br/><b>Rooftopreport.py</b>"]
     G --> H["roof_estimate_pro_report.pdf<br/>+ takeoff / edges / cut-list CSVs"]
-    F -->|same inputs| S["8 · Solar (optional)<br/><b>solar_estimate.py</b>"]
+    E -->|LAZ + orthophoto| S["8 · Solar (optional, standalone)<br/><b>solar_estimate.py</b>"]
+    F -.->|measurements.geojson<br/>or auto faces| S
     S --> SO["solar_estimate_report.pdf<br/>roof layout + best ground site"]
 
     classDef tool fill:#e8f1ff,stroke:#3b6fd8,color:#111;
@@ -41,7 +42,7 @@ controller, and green is the final output.
 | 5 | WebODM (UI or `webodm.py`) | JPEGs | `orthophoto.tif`, `dsm.tif`, `georeferenced_model.laz` |
 | 6 | WebODM map, measure tool | Processed task | `measurements.geojson` (one polygon per roof face) |
 | 7 | `Rooftopreport.py` | GeoJSON + LAZ + orthophoto | PDF report + CSVs |
-| 8 | `solar_estimate.py` (optional) | Same files as step 7 | Solar PDF + panel / ground-site CSVs |
+| 8 | `solar_estimate.py` (optional, runs on its own) | LAZ (+ GeoJSON, orthophoto) | Solar PDF + panel / ground-site CSVs |
 
 ---
 
@@ -390,13 +391,25 @@ Outputs, all written to `DOWNLOADS_DIR`:
 ## 8. Solar estimate (optional): `solar_estimate.py`
 
 ```bash
-pip install pvlib
+pip install numpy pandas "laspy[lazrs]" rasterio shapely pyproj matplotlib scipy pvlib
+```
+```bash
 python solar_estimate.py
 ```
 
-It uses the same files as `Rooftopreport.py` and reads `DOWNLOADS_DIR`, `TASK_PREFIX` and
-`FACET_SOURCE` from it, so there's nothing new to point at. The PDF
-(`solar_estimate_report.pdf`) has:
+It runs on its own: it doesn't need `Rooftopreport.py` or its report. Set these at the top
+of `solar_estimate.py`:
+```python
+DOWNLOADS_DIR = r"C:\Users\Kevin\Downloads"
+TASK_PREFIX   = "Task-of-2026-07-06T050521206Z"
+FACET_SOURCE  = "geojson"   # traced roof faces, or "auto" to find them in the point cloud
+```
+It needs the point cloud (`<TASK_PREFIX>-georeferenced_model.laz`), plus the traced roof faces
+(`<TASK_PREFIX>-measurements.geojson`) unless `FACET_SOURCE = "auto"`. The orthophoto is
+optional; it's the background of the maps. In auto mode, leaf-green faces (tree crowns) are
+skipped. On a busy lot, a rough `ROOF_ROI_GEOJSON` polygon around the house keeps neighbors out.
+
+The PDF (`solar_estimate_report.pdf`) has:
 
 1. **Options compared:** roof vs. the best ground sites: size, panels, kWh per year, share
    of the household's use, net cost, payback, 25-year savings and cost per kWh.
