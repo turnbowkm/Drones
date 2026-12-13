@@ -13,9 +13,10 @@ cloud, the orthophoto and, optionally, the traced roof faces. Makes a PDF with:
      production and trenching distance back to the house.
   3. Cost, payback and 25-year savings for each option, and monthly production.
 
-Weather: a typical meteorological year from PVGIS (free, no key; needs internet the first
-time, then it's cached next to the other files). Offline it falls back to a clear-sky model
-reduced by CLEAR_SKY_FACTOR, which is only a rough guide.
+Weather: a typical-year of satellite-derived sunlight is downloaded automatically from PVGIS
+(free, no key or sign-up) on the first run and saved next to the outputs, so later runs work
+offline. If the download fails it falls back to a clear-sky model reduced by CLEAR_SKY_FACTOR
+(rough guide only). A weather file you already have can be used instead (WEATHER = "file").
 
     pip install numpy pandas "laspy[lazrs]" rasterio shapely pyproj matplotlib scipy pvlib
     python solar_estimate.py
@@ -126,7 +127,12 @@ NOCT_C = 45.0             # Nominal operating cell temperature
 ALBEDO = 0.20             # Ground reflectance (0.2 grass, 0.6+ snow)
 
 # ---- WEATHER ----
-WEATHER = "pvgis"         # "pvgis" (typical year, needs internet once) or "clearsky" (offline guess)
+# "pvgis": a typical year of satellite-derived sunlight and temperature, downloaded automatically
+#          from PVGIS (free, no key) on the first run and saved as WEATHER_CACHE for later runs.
+# "file":  a TMY file you already have (PVGIS / NSRDB .csv, PVGIS .json or any .epw) at WEATHER_FILE.
+# "clearsky": no weather data, a rough guess only.
+WEATHER = "pvgis"
+WEATHER_FILE = os.path.join(DOWNLOADS_DIR, "tmy.csv")   # only used with WEATHER = "file"
 CLEAR_SKY_FACTOR = 0.72   # Clear-sky fallback: share of clear-sky sunlight that arrives on average
 
 # ---- ROOF ----
@@ -644,8 +650,91 @@ def main_building(facets):
 # ==========================================
 # WEATHER & SUN
 # ==========================================
+def read_weather_file(path):
+    """Typical-year weather from a downloaded file: PVGIS (csv/json/epw), NSRDB csv or any EPW.
+    Returns (DataFrame with UTC index and ghi/dni/dhi/temp_air, label, (lat, lon) or None)."""
+    ext = os.path.splitext(path)[1].lower()
+    name = os.path.basename(path)
+    meta_ll = None
+    if ext == ".epw":
+        df, meta = pvlib.iotools.read_epw(path)
+        label = f"EPW weather file ({meta.get('city', '')} {name})".replace("( ", "(")
+        meta_ll = (float(meta["latitude"]), float(meta["longitude"]))
+    elif ext == ".json":
+        df, meta = pvlib.iotools.read_pvgis_tmy(path, pvgis_format="json", map_variables=True)[:2]
+        label = f"PVGIS typical year ({name})"
+        meta_ll = pvgis_ll(meta)
+    else:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            head = f.readline()
+        if head.lower().startswith("latitude"):                      # PVGIS csv
+            df, meta = pvlib.iotools.read_pvgis_tmy(path, pvgis_format="csv", map_variables=True)[:2]
+            label = f"PVGIS typical year ({name})"
+            meta_ll = pvgis_ll(meta)
+        else:                                                         # NSRDB csv (PSM3 / PSM4 / TMY)
+            df, meta_ll = read_nsrdb_csv(path)
+            label = f"NSRDB typical year ({name})"
+    if df.index.tz is None:
+        df.index = df.index.tz_localize("UTC")
+    df = df.copy()
+    df.index = df.index.tz_convert("UTC")
+    missing = [c for c in ("ghi", "dni", "dhi", "temp_air") if c not in df.columns]
+    if missing:
+        raise ValueError(f"{name} has no {', '.join(missing)} column(s) - not a supported weather file")
+    df = df[["ghi", "dni", "dhi", "temp_air"]].astype(float)
+    step = pd.Series(df.index).diff().median()
+    if step < pd.Timedelta(minutes=55):            # half-hourly / 15-min data -> hourly averages
+        df = df.resample("1h").mean().dropna()
+    return df, label, meta_ll
+
+
+def pvgis_ll(meta):
+    try:
+        loc = meta.get("inputs", meta)
+        loc = loc.get("location", loc)
+        return float(loc["latitude"]), float(loc["longitude"])
+    except Exception:
+        return None
+
+
+def read_nsrdb_csv(path):
+    """NSRDB data-viewer CSV: 2 metadata lines, then Year,Month,Day,Hour,Minute,GHI,DNI,DHI,Temperature..."""
+    try:
+        df, meta = pvlib.iotools.read_nsrdb_psm4(path, map_variables=True)
+        return df, (float(meta["Latitude"]), float(meta["Longitude"]))
+    except Exception:
+        pass
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        first = [f.readline() for _ in range(5)]
+    hdr = next(i for i, ln in enumerate(first) if "Year" in ln.split(",") or ",Year," in ln)
+    meta = pd.read_csv(path, nrows=1) if hdr >= 2 else pd.DataFrame()
+    data = pd.read_csv(path, skiprows=hdr)
+    tz = float(meta["Time Zone"].iloc[0]) if "Time Zone" in meta else 0.0
+    t = pd.to_datetime(data[["Year", "Month", "Day", "Hour", "Minute"]].rename(columns=str.lower))
+    idx = pd.DatetimeIndex(t) - pd.Timedelta(hours=tz)              # local standard time -> UTC
+    df = pd.DataFrame({"ghi": data["GHI"].to_numpy(), "dni": data["DNI"].to_numpy(), "dhi": data["DHI"].to_numpy(),
+                       "temp_air": data["Temperature"].to_numpy()}, index=idx.tz_localize("UTC"))
+    ll = None
+    if "Latitude" in meta and "Longitude" in meta:
+        ll = (float(meta["Latitude"].iloc[0]), float(meta["Longitude"].iloc[0]))
+    return df, ll
+
+
 def load_weather(lat, lon):
     """Hourly ghi/dni/dhi/temp_air for a typical year. Returns (DataFrame, source text)."""
+    if WEATHER == "file":
+        if WEATHER_FILE and os.path.isfile(WEATHER_FILE):
+            df, label, ll = read_weather_file(WEATHER_FILE)
+            if ll and math.hypot(ll[0] - lat, (ll[1] - lon) * math.cos(math.radians(lat))) * 111 > 50:
+                print(f"WARNING: the weather file is for {ll[0]:.3f}, {ll[1]:.3f}, more than 50 km from the site.",
+                      file=sys.stderr)
+            return df, label
+        if os.path.isfile(WEATHER_CACHE):      # saved by an earlier WEATHER = "pvgis" run
+            df = pd.read_csv(WEATHER_CACHE, index_col=0)
+            df.index = pd.to_datetime(df.index, utc=True)
+            return df, "PVGIS typical meteorological year (saved earlier)"
+        print(f"WARNING: no weather file at {WEATHER_FILE}. Using a clear-sky estimate x {CLEAR_SKY_FACTOR} - "
+              "production numbers are rough. Download a TMY file (see WEATHER_FILE in the settings).", file=sys.stderr)
     if WEATHER == "pvgis":
         if os.path.isfile(WEATHER_CACHE):
             df = pd.read_csv(WEATHER_CACHE, index_col=0)
@@ -672,7 +761,7 @@ def load_weather(lat, lon):
         cs = pd.DataFrame({"ghi": ghi, "dni": e["dni"], "dhi": e["dhi"]})
     df = cs[["ghi", "dni", "dhi"]] * CLEAR_SKY_FACTOR
     df["temp_air"] = 15.0
-    return df, f"clear-sky model x {CLEAR_SKY_FACTOR} (offline estimate - rerun online for PVGIS weather)"
+    return df, f"clear-sky model x {CLEAR_SKY_FACTOR} (rough - no weather data)"
 
 
 def prepare_sun(df, lat, lon):

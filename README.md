@@ -443,8 +443,10 @@ Settings at the top of `solar_estimate.py` (all prices and rates are placeholder
 
 **Weather:** the first run downloads a typical weather year for the location from
 [PVGIS](https://re.jrc.ec.europa.eu/pvg_tools/en/) (free, no account) and saves it as
-`<TASK_PREFIX>-pvgis_tmy.csv`, so later runs work offline. Without internet it uses a
-clear-sky model reduced by `CLEAR_SKY_FACTOR` and says so on page 1. Treat those numbers as rough.
+`<TASK_PREFIX>-pvgis_tmy.csv`, so later runs work offline. If the download fails it uses a
+clear-sky model reduced by `CLEAR_SKY_FACTOR` and says so on page 1. Treat those numbers as
+rough. To use a weather file you already have (PVGIS / NSRDB `.csv`, PVGIS `.json` or `.epw`),
+set `WEATHER = "file"` and `WEATHER_FILE`.
 
 **Limits:** trees count as solid all year, so winter shade from leafless trees is overstated.
 Shade comes only from objects inside the drone-mapped area (up to 120 m away); PVGIS adds
@@ -452,43 +454,47 @@ distant hills. The terrain model assumes buildings and trees are narrower than 2
 Nothing checks roof structure, electrical service capacity, utility interconnection, zoning
 or buried utilities (call 811 before trenching).
 
-### Compare with satellite data: `solar_compare.py`
+### Compare with public data: `solar_compare.py`
 
-Checks the drone solar analysis against public satellite / aerial solar data for the same
-house and puts the numbers side by side in `solar_comparison_report.pdf` (plus
-`solar_comparison.csv`):
+Checks the drone solar analysis against public aerial and satellite data for the same house
+and puts the numbers side by side in `solar_comparison_report.pdf` (plus
+`solar_comparison.csv`). **Nothing to download by hand, no API keys, no sign-ups:** the
+script fetches free public data itself and saves it in `<TASK_PREFIX>-compare_cache/`, so
+later runs of the same site work offline (`OFFLINE = True` forces that).
 
-| Source | What it gives | Key |
-|---|---|---|
-| **Google Solar API** (Building Insights) | Roof segments (pitch, direction, area), how many panels fit, sunlight per segment, yearly energy, imagery date and quality | Google Cloud API key with the Solar API enabled (free monthly allowance; check current pricing) |
-| **NREL PVWatts v8** | Yearly and monthly production for each roof face's tilt and direction, from NSRDB satellite weather, no shade | Free key from developer.nrel.gov (`DEMO_KEY` works for a few runs a day) |
-| **PVGIS** | The same production check from its satellite weather, no shade | None |
+| Source | What it gives |
+|---|---|
+| **USGS 3DEP lidar** (airborne laser scan, free on AWS; most of the US) | The newest scan covering the house: pitch, direction and area of each roof face, peak height, shade, and a change map of everything taller or lower today |
+| **Microsoft building footprints** (traced from satellite / aerial imagery) | Footprint area, how well it matches the drone roof outline, implied eave overhang |
+| **PVGIS** (NSRDB satellite in the Americas, SARAH elsewhere, plus ERA5) and **NASA POWER** | Production from each source's weather, averaged over `WEATHER_YEARS` (2016-2020) |
 
 ```bash
-set GOOGLE_SOLAR_API_KEY=your-google-key
-set NREL_API_KEY=your-nrel-key
 python solar_compare.py
 ```
-(Windows `cmd`; in PowerShell use `$env:GOOGLE_SOLAR_API_KEY="..."`.) It uses the files set in
-`solar_estimate.py` and runs that analysis first. Any source without a key is skipped and the
-report says so.
+It uses the files set in `solar_estimate.py` and runs that analysis first. The first run
+needs internet and can take a minute or two (the USGS index is about 9 MB, plus the lidar
+tiles around the site). Any source that can't be fetched is skipped, and the report says so.
 
-The PDF has three pages:
-1. **Headline numbers:** imagery date, roof area, roof faces, most panels that fit,
-   system size, yearly production, production per kW and best-spot sunlight. Drone, Google,
-   PVWatts and PVGIS are side by side with the differences, plus plain-language reasons for
-   them (older imagery, merged or missing segments, pitch differences, panel size).
-2. **Roof:** the orthophoto with the drone faces and panels, Google's roof segments and a
-   Google panel layout of about the same size. A table compares pitch, direction, sloped area
-   and sunlight after shade for each face.
-3. **Production:** for each orientation, the drone model without shade against PVWatts and
-   PVGIS. That isolates the weather-data difference from the drone's shade measurement.
-   There is also a monthly chart for the roof system.
+The PDF has up to four pages:
+1. **Headline numbers:** data dates, points per m² on the roof, sloped roof area, average
+   pitch, peak height, building outline, and yearly roof production under today's shade vs
+   the lidar's shade and under each weather source. Drone and public data are side by side
+   with the differences, plus plain-language reasons for them (age of the lidar, leaf-off
+   trees, lidar density, overhang).
+2. **Roof:** the orthophoto with the drone faces, the lidar points on the roof and the
+   footprint outline. A per-face table compares pitch, direction, sloped area and the lidar
+   point count and fit.
+3. **What changed, and shade:** height today minus height in the lidar (red = taller now,
+   blue = lower now), and shade at the drone's panel spots with each surface.
+4. **Weather:** production per orientation and for the roof system with each weather
+   source, and a monthly chart. Only the weather changes; the panels and shade stay the same.
 
-Google's energy is DC, so it's converted to AC with the same losses before comparing.
-Responses are saved in `<TASK_PREFIX>-solar_compare_cache.json`, so re-running doesn't repeat
-(or pay for) the same requests. Google looks up the building nearest the roof's center; if
-its building is more than 10 m away, the script warns that it may be a neighbor's.
+The lidar and the drone survey use different height datums, so the lidar is first lined up
+on the ground around the house, then fine-tuned on the roof. If the lidar roof doesn't match
+the drone roof (built, rebuilt or added to since the scan), the roof comparison is skipped
+and the report says so. The change map and the ground-site shade still apply. USGS lidar is
+usually flown leaf-off, so it can understate summer tree shade. Set `LIDAR_PROJECT` to use
+a specific USGS project instead of the newest one.
 
 ## Other scripts
 
