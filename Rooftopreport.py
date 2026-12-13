@@ -3,6 +3,7 @@ import sys
 import json
 import math
 import textwrap
+import re
 from collections import deque
 from datetime import date
 import numpy as np
@@ -75,6 +76,20 @@ OUT_EDGES_CSV = os.path.join(DOWNLOADS_DIR, "roof_edges.csv")
 OUT_EDGES_GEOJSON = os.path.join(DOWNLOADS_DIR, "roof_edges.geojson")  # WGS84, open in QGIS
 OUT_ESTIMATE_CSV = os.path.join(DOWNLOADS_DIR, "roof_estimates.csv")
 OUT_CUTLIST_CSV = os.path.join(DOWNLOADS_DIR, "roof_metal_cutlist.csv")
+
+# ---- INSPECTION PHOTOS (optional) ----
+# Drone photos or video frames added at the end of the report, with numbered captions.
+# Use either or both:
+#   PHOTO_DIR: a folder of photos to include (all .jpg/.jpeg/.png, sorted by file name).
+#              The caption is the file name, so name them like "North slope hail hits.jpg".
+#   PHOTOS:    a list of paths, or (path, caption) pairs, e.g.
+#              [(r"C:\Users\Kevin\Downloads\drone_output1\frame_42s.jpg", "Ridge cap damage")]
+# Photos with GPS in their EXIF (photos from the drone, or frames from
+# videoimagextraction.py) are also pinned on a photo location map.
+PHOTO_DIR = None           # e.g. os.path.join(DOWNLOADS_DIR, "report_photos")
+PHOTOS = []
+PHOTOS_PER_PAGE = "auto"   # "auto" (6 for wide video frames, 4 for upright photos), or 2 (large), 4, 6
+PHOTO_MAP = True           # photo location map page (only if some photos have GPS)
 
 # ---- SCENARIO TOGGLES ----
 # True = include in the report. Each enabled scenario adds 2 pages (estimate + install layout)
@@ -620,6 +635,151 @@ def read_crs():
         with rasterio.open(ORTHO_PATH) as src:
             crs = src.crs
     return crs
+
+
+def load_report_photos(crs):
+    """Collect PHOTO_DIR + PHOTOS into a list of dicts: num, path, caption, img (RGB array,
+    rotated per EXIF and downsized to keep the PDF small), meta text, xy (photo position in
+    the LAZ CRS, or None without GPS)."""
+    from PIL import Image, ImageOps
+    items = []
+    if PHOTO_DIR:
+        if os.path.isdir(PHOTO_DIR):
+            for n in sorted(os.listdir(PHOTO_DIR)):
+                if n.lower().endswith((".jpg", ".jpeg", ".png")):
+                    items.append((os.path.join(PHOTO_DIR, n), None))
+        else:
+            print(f"WARNING: PHOTO_DIR not found: {PHOTO_DIR}", file=sys.stderr)
+    for entry in PHOTOS:
+        items.append((entry, None) if isinstance(entry, str) else (entry[0], entry[1]))
+
+    to_crs = Transformer.from_crs("EPSG:4326", crs, always_xy=True) if crs is not None else None
+    photos = []
+    for path, caption in items:
+        try:
+            im = Image.open(path)
+            exif = im.getexif()
+            gps = exif.get_ifd(0x8825)
+            taken = exif.get_ifd(0x8769).get(36867) or exif.get(306)
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            im.thumbnail((1600, 1600))
+        except Exception as e:
+            print(f"WARNING: skipping photo {path}: {e}", file=sys.stderr)
+            continue
+        lat = lon = None
+        try:
+            if 2 in gps and 4 in gps:
+                dms = lambda v: float(v[0]) + float(v[1]) / 60 + float(v[2]) / 3600
+                lat = dms(gps[2]) * (-1 if gps.get(1) in ("S", b"S") else 1)
+                lon = dms(gps[4]) * (-1 if gps.get(3) in ("W", b"W") else 1)
+        except Exception:
+            lat = lon = None
+        if caption is None:
+            stem = os.path.splitext(os.path.basename(path))[0]
+            # "03 North slope.jpg" -> "North slope" (leading numbers only set the order)
+            caption = re.sub(r"^\d+[\s._-]*", "", stem).replace("_", " ").strip() or stem
+        meta = []
+        if taken:
+            meta.append(str(taken).replace(":", "-", 2))
+        if lat is not None:
+            meta.append(f"GPS {lat:.6f}, {lon:.6f}")
+        photos.append({
+            "num": len(photos) + 1, "path": path, "caption": caption, "img": np.asarray(im),
+            "meta": "  ·  ".join(meta),
+            "xy": to_crs.transform(lon, lat) if (lat is not None and to_crs) else None,
+        })
+    if items:
+        print(f"Inspection photos: {len(photos)} of {len(items)} loaded, "
+              f"{sum(p['xy'] is not None for p in photos)} with GPS.")
+    return photos
+
+
+def photos_per_page(photos):
+    """2, 4 or 6. 'auto': mostly wide photos (video frames) -> 6, otherwise 4."""
+    if PHOTOS_PER_PAGE in (2, 4, 6):
+        return PHOTOS_PER_PAGE
+    wide = sum(p["img"].shape[1] > p["img"].shape[0] * 1.2 for p in photos)
+    return 6 if wide * 2 >= len(photos) else 4
+
+
+def photo_page_count(photos):
+    """(map pages, photo pages) the photos will add."""
+    if not photos:
+        return 0, 0
+    has_gps = PHOTO_MAP and any(p["xy"] is not None for p in photos)
+    return (1 if has_gps else 0), int(math.ceil(len(photos) / photos_per_page(photos)))
+
+
+def photo_pages(pdf, photos, facet_records, roof_bounds):
+    """Photo location map (if GPS) + photo pages, 2/4/6 per page with numbered captions."""
+    n_map, n_pages = photo_page_count(photos)
+    if n_map:
+        located = [p for p in photos if p["xy"] is not None]
+        xs = [p["xy"][0] for p in located] + [roof_bounds[0], roof_bounds[2]]
+        ys = [p["xy"][1] for p in located] + [roof_bounds[1], roof_bounds[3]]
+        b = (min(xs), min(ys), max(xs), max(ys))
+        fig = plt.figure(figsize=(8.5, 11))
+        fig.suptitle("Inspection Photo Locations", fontsize=14, fontweight="bold", color="#1B365D", y=0.965)
+        fig.text(0.5, 0.935, "Numbered pins show where each photo was taken (from its GPS; accurate to a few meters).",
+                 ha="center", fontsize=8.5, color="#555555")
+        ax = fig.add_axes([0.05, 0.08, 0.90, 0.83])
+        img, ext = load_cropped_ortho(ORTHO_PATH, b, buffer_m=6.0)
+        if img is not None:
+            ax.imshow(img, extent=ext, origin="upper", zorder=0)
+        for f in facet_records:
+            x, y = f["poly"].exterior.xy
+            ax.add_patch(MplPolygon(np.column_stack((x, y)), closed=True, facecolor=f["color"],
+                                    edgecolor="white", alpha=0.25, lw=0.8, zorder=1))
+        for p in located:
+            ax.scatter(*p["xy"], s=230, color="#B3261E", edgecolor="white", linewidth=1.5, zorder=3)
+            ax.text(*p["xy"], str(p["num"]), color="white", fontsize=7.5, fontweight="bold",
+                    ha="center", va="center", zorder=4)
+        pad = 6.0
+        ax.set_xlim(b[0] - pad, b[2] + pad)
+        ax.set_ylim(b[1] - pad, b[3] + pad)
+        ax.set_aspect("equal")
+        ax.set_xticks([])
+        ax.set_yticks([])
+        missing = [str(p["num"]) for p in photos if p["xy"] is None]
+        if missing:
+            fig.text(0.05, 0.05, f"No GPS (not shown): photo {', '.join(missing)}.", fontsize=8, color="#666666")
+        pdf.savefig(fig, dpi=200)
+        plt.close(fig)
+
+    per = photos_per_page(photos)
+    cols, rows = (1, 2) if per == 2 else (2, per // 2)
+    for page in range(n_pages):
+        fig = plt.figure(figsize=(8.5, 11))
+        title = "Inspection Photos" + (f" ({page + 1} of {n_pages})" if n_pages > 1 else "")
+        fig.suptitle(title, fontsize=14, fontweight="bold", color="#1B365D", y=0.965)
+        cell_w, cell_h = 0.90 / cols, 0.87 / rows
+        fig_w, fig_h = fig.get_size_inches()
+        chunk = photos[page * per:(page + 1) * per]
+        top = 0.92
+        for r0 in range(0, len(chunk), cols):
+            row = chunk[r0:r0 + cols]
+            sizes = []
+            for p in row:            # fit each photo in its cell at its own aspect ratio
+                ih, iw = p["img"].shape[:2]
+                max_w, max_h = cell_w - 0.02, cell_h - 0.065   # figure fractions
+                w = min(max_w, max_h * fig_h * iw / (ih * fig_w))
+                sizes.append((w, w * fig_w * ih / (iw * fig_h), max_w))
+            row_h = max(h for _, h, _ in sizes)
+            for k, (p, (w, h, max_w)) in enumerate(zip(row, sizes)):
+                x0 = 0.05 + k * cell_w + 0.01 + (max_w - w) / 2
+                ax = fig.add_axes([x0, top - h, w, h])
+                ax.imshow(p["img"])
+                ax.set_xticks([])
+                ax.set_yticks([])
+                for sp in ax.spines.values():
+                    sp.set_edgecolor("#D0D7DE")
+                fig.text(x0, top - h - 0.018, textwrap.shorten(f"{p['num']}. {p['caption']}", 100 // cols),
+                         fontsize=9, fontweight="bold", color="#1B365D")
+                if p["meta"]:
+                    fig.text(x0, top - h - 0.035, p["meta"], fontsize=7, color="#666666")
+            top -= row_h + 0.06          # next row starts under this row's captions
+        pdf.savefig(fig, dpi=200)
+        plt.close(fig)
 
 
 def is_copc(path):
@@ -1906,6 +2066,9 @@ def main():
 
     # ---- 6. PDF ----
     cutlist = []
+    photos = load_report_photos(laz_crs)
+    n_photo_map, n_photo_pages = photo_page_count(photos)
+
     with PdfPages(OUT_PDF) as pdf:
         # PAGE 1: header, KPIs, site map, costs
         fig = plt.figure(figsize=(8.5, 11))
@@ -2031,6 +2194,9 @@ def main():
         first_est_page = 5 if MODEL_PAGE else 4
         last_page = first_est_page - 1 + 2 * len(estimates)
         model_note = " 3D model: page 4." if MODEL_PAGE else ""
+        if n_photo_map + n_photo_pages:
+            p0, p1 = last_page + 1, last_page + n_photo_map + n_photo_pages
+            model_note += f" Photos: page{'s' if p1 > p0 else ''} {p0}{f'-{p1}' if p1 > p0 else ''}."
         ax.text(0.05, cmp_bottom - 0.145, f"Per scenario: itemized estimate + installation layout, pages {first_est_page}-{last_page}.{model_note}", fontsize=8.5, color="#333333")
         if flagged:
             ax.text(0.05, cmp_bottom - 0.170, f"QA: {len(flagged)} facet(s) flagged - see page 3.", fontsize=8.5, color="#B3261E", fontweight="bold")
@@ -2300,10 +2466,14 @@ def main():
 
             install_layout_page(pdf, SCENARIOS[e["key"]], facet_records, edges, roof_bounds, cutlist)
 
+        # LAST PAGES (optional): photo location map + inspection photos
+        photo_pages(pdf, photos, facet_records, roof_bounds)
+
     if cutlist:
         pd.DataFrame(cutlist).to_csv(OUT_CUTLIST_CSV, index=False)
         print(f"Saved metal panel cut list to: {OUT_CUTLIST_CSV}")
-    print(f"Done! Saved {3 + (1 if MODEL_PAGE else 0) + 2 * len(estimates)}-page PDF report to: {OUT_PDF}")
+    n_pages = 3 + (1 if MODEL_PAGE else 0) + 2 * len(estimates) + n_photo_map + n_photo_pages
+    print(f"Done! Saved {n_pages}-page PDF report to: {OUT_PDF}")
     print(f"Saved scenario estimates CSV to: {OUT_ESTIMATE_CSV}")
     print(f"Saved facet CSV to: {OUT_CSV}")
     print(f"Saved edge CSV to: {OUT_EDGES_CSV}")

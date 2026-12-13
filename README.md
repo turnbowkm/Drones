@@ -303,6 +303,28 @@ level, so the house reads cleanly. Chimneys, walls, cars and lawn stay. Only the
 picture changes; the measurements and estimates don't. Bare or autumn-colored trees
 aren't green, so they stay.
 
+### Optional: inspection photos
+
+Add drone photos or video frames at the end of the report, with numbered captions.
+Set either or both in the configuration section of `Rooftopreport.py`:
+
+```python
+PHOTO_DIR = os.path.join(DOWNLOADS_DIR, "report_photos")   # every .jpg/.png in this folder
+PHOTOS = [(r"C:\Users\Kevin\Downloads\drone_output1\frame_42s.jpg", "Ridge cap damage")]
+```
+
+The easiest way: copy the frames you want from your `videoimagextraction.py` output folder
+into a `report_photos` folder and rename them to their captions. Leading numbers set the
+order and are left out of the caption, so `02 South slope hail hits.jpg` becomes
+"2. South slope hail hits".
+
+- **Layout:** `PHOTOS_PER_PAGE = "auto"` puts 6 per page for wide video frames and 4 for
+  upright photos; or set `2` (large), `4` or `6`.
+- **Photo location map:** photos with GPS in their EXIF (drone photos, and frames from
+  `videoimagextraction.py`) are pinned by number on the orthophoto. `PHOTO_MAP = False` turns it off.
+- Phone photos are rotated the right way up, and their date is shown when the photo has one.
+- Page 1 lists the photo pages; a missing or unreadable file is skipped with a warning.
+
 ### Optional: county aerial imagery on the site map
 
 Page 1's site map normally shows a USGS street map around your drone orthophoto.
