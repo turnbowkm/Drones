@@ -303,6 +303,30 @@ level, so the house reads cleanly. Chimneys, walls, cars and lawn stay. Only the
 picture changes; the measurements and estimates don't. Bare or autumn-colored trees
 aren't green, so they stay.
 
+### Several buildings on one site
+
+If you traced faces on more than one building (house, detached garage, shed, ...), the PDF
+starts with a **site summary page**: a map with each structure numbered, and a table of each
+structure's area, pitch, page range and the total for every scenario, plus an all-structures
+row. After it comes a **full report for each structure**: its own summary page, imagery and
+edges, facet schedule, 3D model, and estimate plus installation layout per scenario. The
+inspection photos come once, at the end. With one building the report is the same as before.
+
+How faces are grouped:
+
+- **By distance (automatic):** faces within `STRUCTURE_GAP_M` (1 m) of each other are one
+  structure, so an attached garage or porch stays with the house. Structures are numbered
+  largest first; name them with `STRUCTURE_NAMES = ["House", "Garage", "Shed"]`.
+- **By name (geojson mode):** add a `structure` property to each face in the measurements
+  GeoJSON (in QGIS or a text editor), for example `"properties": {"name": "G-East",
+  "structure": "Garage"}`. Faces with the same value are grouped under that name.
+  Faces without one are grouped by distance.
+- `SPLIT_STRUCTURES = False` puts every face into one report, as before.
+
+The CSV files get a `Structure` column. Each structure's estimate includes the allowance
+lines (dumpster, permit, ...), so the all-structures total counts them once per building:
+remove the duplicates if you quote the site as one job.
+
 ### Optional: inspection photos
 
 Add drone photos or video frames at the end of the report, with numbered captions.
