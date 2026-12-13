@@ -226,7 +226,8 @@ the `WEBODM_USER` / `WEBODM_PASSWORD` environment variables. Then:
 python webodm.py
 ```
 The script uploads the images, waits for processing, and downloads
-`<task>-orthophoto.tif`, `<task>-dsm.tif` and `<task>-georeferenced_model.laz`.
+`<task>-orthophoto.tif`, `<task>-dsm.tif`, `<task>-georeferenced_model.laz` and
+`<task>-textured_model.zip` (the 3D mesh, for the report's 3D model page).
 At the end it prints the `DOWNLOADS_DIR` / `TASK_PREFIX` values for
 `Rooftopreport.py`. The task also shows up in the WebODM website, ready for step 6.
 
@@ -268,6 +269,29 @@ TASK_PREFIX   = "Task-of-2026-07-06T050521206Z"   # webodm.py prints this
 FACET_SOURCE  = "geojson"                          # or "auto"
 ```
 Pricing and scenario options are in the same configuration section.
+
+### 3D model page
+
+Page 4 shows the house in 3D from five angles: a large view from the southwest, then
+from the north, east, south and west. Each roof facet is outlined and labeled with its
+name and pitch. There are two ways to draw the house:
+
+- **WebODM textured mesh (optional, best looking):** in WebODM, **Download Assets →
+  Textured Model** and save it as `<TASK_PREFIX>-textured_model.zip` next to the other
+  files (`webodm.py` downloads it for you). The report reads the zip directly and lines
+  the mesh up with the point cloud automatically.
+- **Point cloud (default when there's no mesh):** the true-color LAZ, so nothing extra
+  is needed.
+
+Settings at the top of `Rooftopreport.py`:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MODEL_PAGE` | `True` | `False` leaves the 3D page out entirely |
+| `USE_TEXTURED_MESH` | `True` | `False` always uses the point cloud, even if a mesh zip exists |
+| `MESH_PATH` | `<TASK_PREFIX>-textured_model.zip` | Where to find the mesh |
+| `MODEL_PAD_M` | `6.0` | How much yard to show around the roof, in meters |
+| `MODEL_ELEV_DEG` | `35` | Camera angle above the horizon |
 
 ### Optional: county aerial imagery on the site map
 

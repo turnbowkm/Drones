@@ -60,6 +60,7 @@ ROOF_ROI_GEOJSON = None   # e.g. os.path.join(DOWNLOADS_DIR, "roi.geojson")
 #                 GeoJSON's coordinate system (or the GeoJSON must be lon/lat).
 # OPTIONAL - a warning is printed and the report is built without it:
 #   ORTHO_PATH    Orthophoto GeoTIFF. Only used for the imagery on pages 1-2.
+#   MESH_PATH     WebODM textured model .zip, for the 3D model page (point cloud used without it).
 # Also optional: an internet connection for the page-1 street basemap (skipped on failure),
 # or county aerial imagery for that map instead (AERIAL_SOURCE below).
 GEOJSON_PATH = os.path.join(DOWNLOADS_DIR, f"{TASK_PREFIX}-measurements.geojson")
@@ -108,6 +109,21 @@ AERIAL_LABEL = "County aerial imagery"   # Shown in the map title, e.g. "William
 AERIAL_CREDIT = ""                       # Credit line printed on the map, e.g. "Imagery: Williamson County GIS"
 AERIAL_RES_M = 0.075                     # Requested pixel size for ArcGIS services (0.075 m = 3 in)
 CHUNK_POINTS = 5_000_000   # Chunk size when streaming a non-COPC LAZ/LAS
+
+# ---- 3D MODEL PAGE ----
+# Adds a page (after page 3) with the drone point cloud rendered in true color from five
+# angles, with each roof facet outlined and labeled with its name and pitch.
+MODEL_PAGE = True
+MODEL_PAD_M = 6.0          # Ground/yard shown around the roof, meters
+MODEL_MAX_PTS = 2_000_000  # Points used for rendering (randomly thinned above this)
+MODEL_ELEV_DEG = 35        # Camera height angle for the views (0 = level, 90 = straight down)
+# OPTIONAL: WebODM textured mesh (Download Assets -> Textured Model, a .zip with the .obj,
+# .mtl and texture images) for a photo-realistic 3D model page.
+#   USE_TEXTURED_MESH = True  -> use the mesh if MESH_PATH exists, else the point cloud
+#   USE_TEXTURED_MESH = False -> always use the point cloud (no mesh needed)
+USE_TEXTURED_MESH = True
+MESH_PATH = os.path.join(DOWNLOADS_DIR, f"{TASK_PREFIX}-textured_model.zip")
+MESH_SAMPLE_M = 0.012      # Texture sampling spacing on the mesh, meters (smaller = sharper, slower)
 POINT_PAD_M = 15.0         # Point cloud padding around roof (ground estimate + edge sections)
 
 STEEP_PITCH = 8            # Pitch (x/12) at or above which steep charge applies
@@ -632,6 +648,277 @@ def read_points(bounds, pad):
             if m.any():
                 parts.append(np.vstack((x[m], y[m], np.asarray(chunk.z)[m])).T)
     return np.vstack(parts) if parts else np.empty((0, 3))
+
+
+
+def read_colored_points(bounds, pad):
+    """Points near the roof with RGB colors in 0-1 (None if the cloud has no color)."""
+    minx, miny, maxx, maxy = bounds
+    lo, hi = (minx - pad, miny - pad), (maxx + pad, maxy + pad)
+
+    def take(las_like, mask=None):
+        dims = set(las_like.point_format.dimension_names)
+        sel = slice(None) if mask is None else mask
+        xyz = np.vstack((np.asarray(las_like.x)[sel], np.asarray(las_like.y)[sel], np.asarray(las_like.z)[sel])).T
+        rgb = None
+        if {"red", "green", "blue"} <= dims:
+            rgb = np.vstack((np.asarray(las_like.red)[sel], np.asarray(las_like.green)[sel],
+                             np.asarray(las_like.blue)[sel])).T.astype(np.float32)
+        return xyz, rgb
+
+    if is_copc(LAZ_PATH):
+        try:
+            with laspy.CopcReader.open(LAZ_PATH) as reader:
+                xyz, rgb = take(reader.query(laspy.Bounds(mins=np.array(lo), maxs=np.array(hi))))
+        except Exception as e:
+            print(f"WARNING: COPC query failed ({e}); streaming the file instead.", file=sys.stderr)
+            xyz = None
+    else:
+        xyz = None
+    if xyz is None:
+        parts, cparts = [], []
+        with laspy.open(LAZ_PATH) as reader:
+            for chunk in reader.chunk_iterator(CHUNK_POINTS):
+                x, y = np.asarray(chunk.x), np.asarray(chunk.y)
+                m = (x >= lo[0]) & (x <= hi[0]) & (y >= lo[1]) & (y <= hi[1])
+                if m.any():
+                    a, c = take(chunk, m)
+                    parts.append(a)
+                    if c is not None:
+                        cparts.append(c)
+        xyz = np.vstack(parts) if parts else np.empty((0, 3))
+        rgb = np.vstack(cparts) if cparts and len(cparts) == len(parts) else None
+    if rgb is not None and len(rgb):
+        # LAS stores 16-bit color, but many tools (WebODM included) write 8-bit values
+        rgb = rgb / (65535.0 if rgb.max() > 255 else 255.0)
+    return xyz, rgb
+
+
+def load_textured_mesh(zip_path, bounds, pad, ref_xyz=None):
+    """Load WebODM's textured mesh (odm_textured_model_geo.obj inside the zip), keep the
+    triangles near the roof, and return them as densely sampled colored points
+    (xyz, rgb 0-1) so render_cloud can draw them with correct occlusion.
+
+    ODM writes the mesh with an x/y offset subtracted (to keep float precision). The offset
+    is read from a coords.txt if the zip has one; otherwise the mesh is moved onto the LAZ.
+    Either way the final position is refined against the point cloud `ref_xyz`.
+    Returns (None, None) if the file is missing or can't be read.
+    """
+    import zipfile
+    import io
+    from PIL import Image
+    if not zip_path or not os.path.isfile(zip_path):
+        print(f"No textured mesh at {zip_path} - using the point cloud for the 3D model page.")
+        return None, None
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            names = z.namelist()
+            objs = [n for n in names if n.lower().endswith(".obj")]
+            if not objs:
+                raise ValueError("no .obj file in the zip")
+            obj_name = next((n for n in objs if "_geo" in n), objs[0])
+            folder = obj_name.rsplit("/", 1)[0] + "/" if "/" in obj_name else ""
+
+            # --- parse OBJ: vertices, texture coords, faces per material ---
+            V, VT, faces, face_mat = [], [], [], []
+            mtllib, mat = None, None
+            for line in io.TextIOWrapper(z.open(obj_name), encoding="utf-8", errors="ignore"):
+                if line.startswith("v "):
+                    V.append(line.split()[1:4])
+                elif line.startswith("vt "):
+                    VT.append(line.split()[1:3])
+                elif line.startswith("f "):
+                    idx = [w.split("/") for w in line.split()[1:]]
+                    for k in range(1, len(idx) - 1):            # fan-triangulate polygons
+                        tri = (idx[0], idx[k], idx[k + 1])
+                        faces.append([int(t[0]) for t in tri] + [int(t[1]) if len(t) > 1 and t[1] else 0 for t in tri])
+                        face_mat.append(mat)
+                elif line.startswith("usemtl"):
+                    mat = line.split(maxsplit=1)[1].strip()
+                elif line.startswith("mtllib"):
+                    mtllib = line.split(maxsplit=1)[1].strip()
+            V = np.asarray(V, dtype=np.float64)
+            VT = np.asarray(VT, dtype=np.float64) if VT else np.zeros((1, 2))
+            F = np.asarray(faces, dtype=np.int64)
+            F[:, :3] -= 1                                          # OBJ indices are 1-based
+            F[:, 3:] = np.where(F[:, 3:] > 0, F[:, 3:] - 1, 0)
+            face_mat = np.asarray(face_mat, dtype=object)
+
+            # --- textures from the .mtl ---
+            textures = {}
+            mtl_name = folder + mtllib if mtllib and (folder + mtllib) in names else next((n for n in names if n.lower().endswith(".mtl")), None)
+            if mtl_name:
+                cur = None
+                for line in io.TextIOWrapper(z.open(mtl_name), encoding="utf-8", errors="ignore"):
+                    if line.startswith("newmtl"):
+                        cur = line.split(maxsplit=1)[1].strip()
+                    elif line.strip().startswith("map_Kd") and cur:
+                        tex = line.split(maxsplit=1)[1].strip()
+                        tex_path = folder + tex if (folder + tex) in names else tex
+                        if tex_path in names:
+                            textures[cur] = np.asarray(Image.open(io.BytesIO(z.read(tex_path))).convert("RGB"), dtype=np.float32) / 255.0
+
+            # --- ODM coordinate offset ---
+            coords = next((n for n in names if n.lower().endswith("coords.txt")), None)
+            offset = np.zeros(3)
+            if coords:
+                lines = z.read(coords).decode("utf-8", "ignore").split("\n")
+                xy = [float(t) for t in lines[1].split()[:2]]
+                offset[:2] = xy
+        if not coords:
+            with laspy.open(LAZ_PATH) as r:
+                laz_c = (np.asarray(r.header.mins) + np.asarray(r.header.maxs)) / 2
+            mesh_c = (V.min(axis=0) + V.max(axis=0)) / 2
+            if np.hypot(*(laz_c[:2] - mesh_c[:2])) > 1000:       # mesh is in local (offset) coordinates
+                offset[:2] = laz_c[:2] - mesh_c[:2]
+            if abs(laz_c[2] - mesh_c[2]) > 200:
+                offset[2] = laz_c[2] - mesh_c[2]
+        V = V + offset
+
+        # --- keep triangles near the roof ---
+        minx, miny, maxx, maxy = bounds
+        tri = V[F[:, :3]]                                          # (n, 3 vertices, xyz)
+        cen = tri.mean(axis=1)
+        keep = (cen[:, 0] > minx - pad) & (cen[:, 0] < maxx + pad) & (cen[:, 1] > miny - pad) & (cen[:, 1] < maxy + pad)
+        tri, uv, mats = tri[keep], VT[F[keep][:, 3:]], face_mat[keep]
+        if not len(tri):
+            raise ValueError("the mesh has no triangles near the roof")
+
+        # --- sample each triangle densely; color from its texture ---
+        area = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+        spacing = max(MESH_SAMPLE_M, np.sqrt(area.sum() * 2.5 / (MODEL_MAX_PTS * 2)))
+        n_per = np.maximum(1, np.ceil(area * 2.5 / spacing ** 2)).astype(np.int64)
+        rep = np.repeat(np.arange(len(tri)), n_per)
+        rng = np.random.default_rng(0)
+        a, b = rng.random(len(rep)), rng.random(len(rep))
+        flip = a + b > 1                                           # uniform points inside a triangle
+        a[flip], b[flip] = 1 - a[flip], 1 - b[flip]
+        w = np.column_stack((1 - a - b, a, b))
+        xyz = np.einsum("nk,nkd->nd", w, tri[rep])
+        uvs = np.einsum("nk,nkd->nd", w, uv[rep])
+        rgb = np.full((len(rep), 3), 0.6, dtype=np.float32)        # grey where there is no texture
+        for name, tex in textures.items():
+            m = mats[rep] == name
+            if m.any():
+                th, tw = tex.shape[:2]
+                px = np.clip((uvs[m, 0] % 1.0) * (tw - 1), 0, tw - 1).astype(np.int64)
+                py = np.clip((1 - uvs[m, 1] % 1.0) * (th - 1), 0, th - 1).astype(np.int64)
+                rgb[m] = tex[py, px]
+        # crop the samples too (big triangles, e.g. flat lawn, can reach far past the roof)
+        inside = (xyz[:, 0] > minx - pad) & (xyz[:, 0] < maxx + pad) & (xyz[:, 1] > miny - pad) & (xyz[:, 1] < maxy + pad)
+        xyz, rgb = xyz[inside], rgb[inside]
+
+        # --- refine the position against the point cloud (median nearest-neighbor shift) ---
+        if ref_xyz is not None and len(ref_xyz) > 100 and len(xyz) > 100:
+            from scipy.spatial import cKDTree
+            tree = cKDTree(ref_xyz)
+            sample = xyz[rng.choice(len(xyz), min(len(xyz), 50000), replace=False)]
+            total = np.zeros(3)
+            for max_d in (5.0, 2.0, 1.0, 0.5, 0.3, 0.3):
+                d, i = tree.query(sample + total, distance_upper_bound=max_d)
+                ok = np.isfinite(d)
+                if ok.sum() < 50:
+                    break
+                total += np.median(ref_xyz[i[ok]] - (sample[ok] + total), axis=0)
+            xyz = xyz + total
+            print(f"Textured mesh aligned to the point cloud (fine shift {np.round(total, 2).tolist()} m).")
+
+        print(f"Textured mesh: {len(tri):,} triangles near the roof, {len(textures)} texture(s), {len(xyz):,} samples.")
+        return xyz, rgb
+    except Exception as e:
+        print(f"WARNING: could not use the textured mesh ({e}) - using the point cloud instead.", file=sys.stderr)
+        return None, None
+
+
+def view_axes(azim_deg, elev_deg):
+    """Unit vectors for a camera at compass bearing `azim_deg` (0 = N, 90 = E) from the
+    house and `elev_deg` above the horizon: (to_camera, screen_right, screen_up)."""
+    a, e = np.radians(azim_deg), np.radians(elev_deg)
+    c = np.array([np.sin(a) * np.cos(e), np.cos(a) * np.cos(e), np.sin(e)])
+    r = np.array([-np.cos(a), np.sin(a), 0.0])
+    u = np.cross(c, r)
+    return c, r, u
+
+
+def render_cloud(xyz, rgb, azim_deg, elev_deg, frame, px_size):
+    """Render points to an RGB image with a z-buffer: each pixel shows the point closest
+    to the camera, so walls and roofs hide what is behind them (unlike a 3D scatter plot).
+    `frame` = (sx_min, sx_max, sy_min, sy_max) in screen meters; `px_size` = meters/pixel."""
+    c, r, u = view_axes(azim_deg, elev_deg)
+    sx, sy, depth = xyz @ r, xyz @ u, xyz @ c
+    x0, x1, y0, y1 = frame
+    w = int(np.ceil((x1 - x0) / px_size)) + 2
+    h = int(np.ceil((y1 - y0) / px_size)) + 2
+    ix = np.floor((sx - x0) / px_size).astype(np.int64)
+    iy = np.floor((y1 - sy) / px_size).astype(np.int64)
+    # 2x2 splat per point fills the small gaps between points
+    ix = np.concatenate([ix, ix + 1, ix, ix + 1])
+    iy = np.concatenate([iy, iy, iy + 1, iy + 1])
+    d = np.tile(depth, 4)
+    col = np.tile(rgb, (4, 1))
+    ok = (ix >= 0) & (ix < w) & (iy >= 0) & (iy < h)
+    flat, d, col = iy[ok] * w + ix[ok], d[ok], col[ok]
+    order = np.lexsort((d, flat))                 # by pixel, then nearest to camera last
+    flat, col = flat[order], col[order]
+    last = np.r_[flat[1:] != flat[:-1], True]     # last entry per pixel = nearest point
+    img = np.ones((h * w, 3), dtype=np.float32)   # white background
+    img[flat[last]] = col[last]
+    img = img.reshape(h, w, 3)
+    # Fill pinholes: an empty pixel with at least 5 of 8 filled neighbors takes their average
+    # (open background has few filled neighbors, so it stays white)
+    # (two passes, so small clusters of 2-3 empty pixels are filled too)
+    filled = np.zeros(h * w, dtype=bool)
+    filled[flat[last]] = True
+    filled = filled.reshape(h, w)
+    for _ in range(2):
+        cnt = np.zeros((h, w), dtype=np.float32)
+        acc = np.zeros((h, w, 3), dtype=np.float32)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dx or dy:
+                    f = np.roll(np.roll(filled, dy, 0), dx, 1)
+                    cnt += f
+                    acc += np.roll(np.roll(img, dy, 0), dx, 1) * f[..., None]
+        hole = ~filled & (cnt >= 5)
+        img[hole] = acc[hole] / cnt[hole][:, None]
+        filled |= hole
+    return img, (x0, x0 + w * px_size, y1 - h * px_size, y1)
+
+
+def draw_model_view(ax, xyz, rgb, facet_records, azim_deg, elev_deg, title, labels=True):
+    """One rendered view of the point cloud with the measured facets outlined on top."""
+    c, r, u = view_axes(azim_deg, elev_deg)
+    sx, sy = xyz @ r, xyz @ u
+    lo_x, hi_x = np.percentile(sx, [0.2, 99.8])
+    lo_y, hi_y = np.percentile(sy, [0.2, 99.8])
+    span = max(hi_x - lo_x, hi_y - lo_y)
+    # pixel size ~ point spacing so the splats touch; capped to keep the PDF small
+    spacing = np.sqrt(max((hi_x - lo_x) * (hi_y - lo_y), 1.0) / max(len(xyz), 1))
+    px = max(spacing * 1.25, span / 1600)
+    img, ext = render_cloud(xyz, rgb, azim_deg, elev_deg, (lo_x, hi_x, lo_y, hi_y), px)
+    ax.imshow(img, extent=ext, origin="upper", interpolation="bilinear")
+    for f in facet_records:
+        v = np.asarray(f["verts_3d"], dtype=float)
+        n = np.asarray(f["normal"], dtype=float)
+        if n[2] < 0:
+            n = -n
+        facing = float(n @ c) > 0.05          # only outline faces the camera can see
+        p2 = np.column_stack((v @ r, v @ u))
+        ax.plot(p2[:, 0], p2[:, 1], color=f["color"] if facing else (0.4, 0.4, 0.4),
+                lw=1.6 if facing else 0.6, ls="-" if facing else ":", zorder=3)
+        if labels and facing:
+            cen = np.asarray(f["centroid"], dtype=float)
+            ax.text(cen @ r, cen @ u, f"{f['name']}\n{f['pitch_label']}", ha="center", va="center",
+                    fontsize=7, fontweight="bold", color=text_color_for_bg(f["color"]), zorder=5,
+                    bbox=dict(boxstyle="round,pad=0.2", facecolor=f["color"], edgecolor="white", alpha=0.9, lw=0.6))
+    ax.set_xlim(ext[0], ext[1])
+    ax.set_ylim(ext[2], ext[3])
+    ax.set_aspect("equal")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for sp in ax.spines.values():
+        sp.set_edgecolor("#D0D7DE")
+    ax.set_title(title, fontsize=9, fontweight="bold", color="#1B365D", pad=3)
 
 
 # ==========================================
@@ -1678,8 +1965,10 @@ def main():
         t_qty.set_fontsize(8.6)
         style_header_row(t_qty)
 
-        last_page = 3 + 2 * len(estimates)
-        ax.text(0.05, cmp_bottom - 0.145, f"Per scenario: itemized estimate + installation layout, pages 4-{last_page}.", fontsize=8.5, color="#333333")
+        first_est_page = 5 if MODEL_PAGE else 4
+        last_page = first_est_page - 1 + 2 * len(estimates)
+        model_note = " 3D model: page 4." if MODEL_PAGE else ""
+        ax.text(0.05, cmp_bottom - 0.145, f"Per scenario: itemized estimate + installation layout, pages {first_est_page}-{last_page}.{model_note}", fontsize=8.5, color="#333333")
         if flagged:
             ax.text(0.05, cmp_bottom - 0.170, f"QA: {len(flagged)} facet(s) flagged - see page 3.", fontsize=8.5, color="#B3261E", fontweight="bold")
 
@@ -1862,7 +2151,42 @@ def main():
         pdf.savefig(fig, dpi=200)
         plt.close(fig)
 
-        # PAGES 4+: itemized estimate per scenario
+        # PAGE 4 (optional): true-color 3D model from the drone point cloud
+        if MODEL_PAGE:
+            print("Rendering 3D model page...")
+            m_xyz, m_rgb = read_colored_points(roof_bounds, MODEL_PAD_M)
+            model_src = f"True-color point cloud ({len(m_xyz):,} points)"
+            mesh_xyz, mesh_rgb = (load_textured_mesh(MESH_PATH, roof_bounds, MODEL_PAD_M, ref_xyz=m_xyz)
+                                  if USE_TEXTURED_MESH else (None, None))
+            if mesh_xyz is not None:
+                m_xyz, m_rgb = mesh_xyz, mesh_rgb
+                model_src = "WebODM textured 3D model"
+            if len(m_xyz) == 0:
+                print("WARNING: no points for the 3D model page - skipping its images.", file=sys.stderr)
+            if len(m_xyz) > MODEL_MAX_PTS:
+                keep = np.random.default_rng(0).choice(len(m_xyz), MODEL_MAX_PTS, replace=False)
+                m_xyz = m_xyz[keep]
+                m_rgb = m_rgb[keep] if m_rgb is not None else None
+            if len(m_xyz) and m_rgb is None:   # no color in the cloud: shade by height instead
+                zz = m_xyz[:, 2]
+                m_rgb = plt.get_cmap("terrain")(np.clip((zz - zz.min()) / max(np.ptp(zz), 0.1), 0, 1) * 0.85)[:, :3]
+
+            fig = plt.figure(figsize=(8.5, 11))
+            fig.suptitle("3D Model — Drone Survey", fontsize=14, fontweight="bold", color="#1B365D", y=0.965)
+            fig.text(0.5, 0.935, f"{model_src}. Outlines are the measured roof "
+                     f"facets, labeled with name and pitch; dotted = facing away from the camera.",
+                     ha="center", fontsize=8, color="#555555")
+            if len(m_xyz):
+                draw_model_view(fig.add_axes([0.05, 0.50, 0.90, 0.42]), m_xyz, m_rgb, facet_records,
+                                225, MODEL_ELEV_DEG, "VIEW FROM SOUTHWEST")
+                small = [(0, "FROM NORTH"), (90, "FROM EAST"), (180, "FROM SOUTH"), (270, "FROM WEST")]
+                for k, (az, name) in enumerate(small):
+                    ax_v = fig.add_axes([0.05 + (k % 2) * 0.46, 0.255 - (k // 2) * 0.235, 0.44, 0.215])
+                    draw_model_view(ax_v, m_xyz, m_rgb, facet_records, az, MODEL_ELEV_DEG, name, labels=False)
+            pdf.savefig(fig, dpi=200)
+            plt.close(fig)
+
+        # PAGES 4+ (5+ with the 3D model page): itemized estimate per scenario
         for e in estimates:
             fig = plt.figure(figsize=(8.5, 11))
             ax = fig.add_axes([0, 0, 1, 1])
@@ -1907,7 +2231,7 @@ def main():
     if cutlist:
         pd.DataFrame(cutlist).to_csv(OUT_CUTLIST_CSV, index=False)
         print(f"Saved metal panel cut list to: {OUT_CUTLIST_CSV}")
-    print(f"Done! Saved {3 + 2 * len(estimates)}-page PDF report to: {OUT_PDF}")
+    print(f"Done! Saved {3 + (1 if MODEL_PAGE else 0) + 2 * len(estimates)}-page PDF report to: {OUT_PDF}")
     print(f"Saved scenario estimates CSV to: {OUT_ESTIMATE_CSV}")
     print(f"Saved facet CSV to: {OUT_CSV}")
     print(f"Saved edge CSV to: {OUT_EDGES_CSV}")

@@ -55,6 +55,7 @@ ASSETS = [
     "orthophoto.tif",
     "dsm.tif",
     "georeferenced_model.laz",
+    "textured_model.zip",      # 3D mesh for the report's 3D model page
 ]
 
 UPLOAD_BATCH = 20        # images per upload request
