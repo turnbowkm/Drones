@@ -18,13 +18,15 @@ flowchart TD
     E -->|orthophoto.tif| G
     F -->|measurements.geojson| G["7 · Report<br/><b>Rooftopreport.py</b>"]
     G --> H["roof_estimate_pro_report.pdf<br/>+ takeoff / edges / cut-list CSVs"]
+    F -->|same inputs| S["8 · Solar (optional)<br/><b>solar_estimate.py</b>"]
+    S --> SO["solar_estimate_report.pdf<br/>roof layout + best ground site"]
 
     classDef tool fill:#e8f1ff,stroke:#3b6fd8,color:#111;
     classDef field fill:#fff4e0,stroke:#d9901a,color:#111;
     classDef out fill:#e9f8ec,stroke:#2f9e44,color:#111;
-    class A,D,E,F,G tool;
+    class A,D,E,F,G,S tool;
     class B,C field;
-    class H out;
+    class H,SO out;
 ```
 
 Blue steps run on your computer, orange steps happen on the drone and its
@@ -39,6 +41,7 @@ controller, and green is the final output.
 | 5 | WebODM (UI or `webodm.py`) | JPEGs | `orthophoto.tif`, `dsm.tif`, `georeferenced_model.laz` |
 | 6 | WebODM map, measure tool | Processed task | `measurements.geojson` (one polygon per roof face) |
 | 7 | `Rooftopreport.py` | GeoJSON + LAZ + orthophoto | PDF report + CSVs |
+| 8 | `solar_estimate.py` (optional) | Same files as step 7 | Solar PDF + panel / ground-site CSVs |
 
 ---
 
@@ -383,6 +386,58 @@ Outputs, all written to `DOWNLOADS_DIR`:
 - `roof_edges.csv`, `roof_edges.geojson` (ridges, hips and valleys; opens in QGIS)
 
 ---
+
+## 8. Solar estimate (optional): `solar_estimate.py`
+
+```bash
+pip install pvlib
+python solar_estimate.py
+```
+
+It uses the same files as `Rooftopreport.py` and reads `DOWNLOADS_DIR`, `TASK_PREFIX` and
+`FACET_SOURCE` from it, so there's nothing new to point at. The PDF
+(`solar_estimate_report.pdf`) has:
+
+1. **Options compared:** roof vs. the best ground sites: size, panels, kWh per year, share
+   of the household's use, net cost, payback, 25-year savings and cost per kWh.
+2. **Roof layout:** panels packed on every face (portrait or landscape, whichever fits more)
+   with a border along every edge, skipping vents, chimneys and overhanging branches. Each
+   panel is colored by its yearly production **including shade** from trees, the house itself
+   and neighbors, simulated from the point cloud. Faces that produce too little (north
+   faces, heavy shade) are left off.
+3. **Ground-mount site search:** the **whole** point cloud becomes a terrain model. Land is
+   ruled out if it has trees, buildings, shrubs, cars or fences, is steeper than 15%, is
+   grey pavement or gravel, is near the edge of the drone data, or is inside a keep-out area.
+   Sun and shade are simulated across the rest. The best spots for a south-facing array
+   (rows spaced so they don't shade each other in winter) are ranked by 25-year value minus
+   the trench back to the house. Sites A, B and C are shown with their racks and trench line.
+4. **Monthly production** chart and table.
+
+CSV files: `solar_roof_panels.csv` (every panel with its production and shade loss) and
+`solar_ground_sites.csv` (each site with its size, cost, payback and center coordinates).
+
+Settings at the top of `solar_estimate.py` (all prices and rates are placeholders):
+
+| Setting | What it does |
+|---|---|
+| `ANNUAL_USAGE_KWH` | The customer's yearly use, from 12 months of bills. Systems are sized to cover it (`TARGET_OFFSET`). `None` fills the good roof area, and the ground array matches the roof size (or `GROUND_ARRAY_KW`). |
+| `PROPERTY_GEOJSON` | Parcel outline (lon/lat GeoJSON, for example from the county GIS). Without it, the search uses the whole mapped area: check property lines yourself. |
+| `EXCLUDE_GEOJSON` | Areas to avoid: septic field, well, garden, planned buildings, a driveway the color check missed. |
+| `SERVICE_POINT` | `(lon, lat)` of the electric meter. The trench is measured to it instead of the nearest wall of the house. |
+| `ELECTRIC_RATE`, `ROOF_COST_PER_W`, `GROUND_COST_PER_W`, `TRENCH_COST_PER_M`, `INCENTIVE_PCT` | Money. The US residential tax credit (25D) ended for systems installed after 2025, so `INCENTIVE_PCT` starts at 0: enter current state or utility incentives. |
+| `PANEL_WATTS`, `PANEL_W_M`, `PANEL_L_M` | The module you install |
+| `ROOF_SETBACK_M`, `GROUND_MAX_SLOPE_PCT`, `GROUND_SETBACK_M`, `PROPERTY_SETBACK_M` | Code and site limits |
+
+**Weather:** the first run downloads a typical weather year for the location from
+[PVGIS](https://re.jrc.ec.europa.eu/pvg_tools/en/) (free, no account) and saves it as
+`<TASK_PREFIX>-pvgis_tmy.csv`, so later runs work offline. Without internet it uses a
+clear-sky model reduced by `CLEAR_SKY_FACTOR` and says so on page 1. Treat those numbers as rough.
+
+**Limits:** trees count as solid all year, so winter shade from leafless trees is overstated.
+Shade comes only from objects inside the drone-mapped area (up to 120 m away); PVGIS adds
+distant hills. The terrain model assumes buildings and trees are narrower than 25 m.
+Nothing checks roof structure, electrical service capacity, utility interconnection, zoning
+or buried utilities (call 811 before trenching).
 
 ## Other scripts
 
