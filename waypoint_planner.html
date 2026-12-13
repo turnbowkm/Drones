@@ -46,7 +46,8 @@ h1{font-size:15px;font-weight:500;padding:0 12px;white-space:nowrap}
     <h1>DJI Waypoint Planner</h1>
     <div class="sep"></div>
     <span class="toolbar-label">Mode:</span>
-    <button class="btn active" id="btnDraw" onclick="setMode('draw')">✏ Draw polygon</button>
+    <button class="btn active" id="btnDraw" onclick="setMode('draw')" title="Click points around the area; click the first point to close">✏ Polygon</button>
+    <button class="btn" id="btnRect" onclick="setMode('rect')" title="Click and drag on the map to draw a rectangle">▭ Rectangle</button>
     <button class="btn" id="btnPan" onclick="setMode('pan')">✋ Pan</button>
     <div class="sep"></div>
     <button class="btn" onclick="undoPoint()">↩ Undo</button>
@@ -56,44 +57,57 @@ h1{font-size:15px;font-weight:500;padding:0 12px;white-space:nowrap}
     <div class="sep"></div>
     <span class="toolbar-label">Basemap:</span>
     <select id="basemapSelect" onchange="switchBasemap(this.value)" style="padding:5px 8px;border:1px solid #ccc;border-radius:6px;font-size:13px;background:#fff;color:#111;cursor:pointer">
-      <option value="osm">OpenStreetMap</option>
-      <option value="satellite">Satellite (ESRI)</option>
+      <option value="satellite" selected>Satellite (Esri, most current)</option>
+      <option value="clarity">Satellite Clarity (Esri, often sharper)</option>
+      <option value="imagery">Satellite + labels (Esri)</option>
+      <option value="streets">Streets (Esri)</option>
       <option value="topo">Topo (USGS)</option>
-      <option value="imagery">Imagery+Labels</option>
-      <option value="dark">Dark</option>
+      <option value="dark">Dark (CARTO)</option>
     </select>
+    <span class="toolbar-label" id="imgInfo" title="Sharpest imagery level available at the map center"></span>
   </div>
   <div class="main">
     <div id="map"></div>
     <div class="sidebar">
       <div class="panel">
         <div class="panel-title">Flight parameters</div>
-        <div class="field"><label>Altitude (ft AGL)</label><input type="number" id="altitude" value="100" min="33" max="1640"/></div>
-        <div class="field"><label>Speed (mph)</label><input type="number" id="speed" value="5" min="1" max="45" step="0.5"/></div>
-        <div class="field"><label>Line spacing (ft)</label><input type="number" id="spacing" value="197" min="16" max="1640" oninput="spacingToOverlap()"/></div>
-        <div class="field"><label>Camera FOV (°)</label><input type="number" id="fov" value="84" min="20" max="150" step="1" oninput="overlapToSpacing()"/></div>
+        <div class="field"><label>Altitude (ft above takeoff point)</label><input type="number" id="altitude" value="100" min="33" max="400" oninput="recalc()"/></div>
+        <div class="field"><label>Roof peak height (ft above takeoff)</label><input type="number" id="roofHeight" value="25" min="0" max="300" oninput="recalc()"/>
+          <div class="hint" style="margin-top:2px">Overlap and GSD are calculated at the roof, where the camera is closest.</div></div>
+        <div class="field"><label>Capture</label>
+          <select id="capture" onchange="recalc()">
+            <option value="video4k" selected>4K video, 16:9 (3840 px)</option>
+            <option value="photo">50 MP photo, 4:3 (8192 px)</option>
+          </select></div>
+        <div class="field"><label>Camera FOV (° diagonal)</label><input type="number" id="fov" value="84" min="20" max="150" step="1" oninput="recalc()"/></div>
+        <div class="field"><label>Frame interval (s)</label><input type="number" id="interval" value="1" min="0.2" max="10" step="0.1" oninput="recalc()"/>
+          <div class="hint" style="margin-top:2px">videoimagextraction.py keeps 1 frame per second.</div></div>
+        <div class="field"><label>Line spacing (ft)</label><input type="number" id="spacing" value="22" min="3" max="1640" step="0.1" oninput="spacingToOverlap()"/></div>
+        <div class="field"><label>Speed (mph)</label><input type="number" id="speed" value="6" min="1" max="30" step="0.1" oninput="speedToOverlap()"/>
+          <div class="hint" style="margin-top:2px">Set from front overlap and frame interval.</div></div>
         <div class="field">
           <label>Side overlap %</label>
           <div style="display:flex;align-items:center;gap:6px">
-            <input type="range" id="sideOverlapRange" min="0" max="95" value="75" step="1" style="flex:1" oninput="syncOverlapSlider('side',this.value)"/>
-            <input type="number" id="sideOverlap" value="75" min="0" max="95" step="1" style="width:52px;padding:5px 6px;border:1px solid #ccc;border-radius:6px;font-size:13px" oninput="syncOverlapNumber('side',this.value)"/>
+            <input type="range" id="sideOverlapRange" min="0" max="95" value="80" step="1" style="flex:1" oninput="syncOverlapSlider('side',this.value)"/>
+            <input type="number" id="sideOverlap" value="80" min="0" max="95" step="1" style="width:52px;padding:5px 6px;border:1px solid #ccc;border-radius:6px;font-size:13px" oninput="syncOverlapNumber('side',this.value)"/>
             <span style="font-size:12px;color:#666">%</span>
           </div>
         </div>
         <div class="field">
           <label>Front overlap %</label>
           <div style="display:flex;align-items:center;gap:6px">
-            <input type="range" id="frontOverlapRange" min="0" max="95" value="80" step="1" style="flex:1" oninput="syncOverlapSlider('front',this.value)"/>
-            <input type="number" id="frontOverlap" value="80" min="0" max="95" step="1" style="width:52px;padding:5px 6px;border:1px solid #ccc;border-radius:6px;font-size:13px" oninput="syncOverlapNumber('front',this.value)"/>
+            <input type="range" id="frontOverlapRange" min="0" max="95" value="85" step="1" style="flex:1" oninput="syncOverlapSlider('front',this.value)"/>
+            <input type="number" id="frontOverlap" value="85" min="0" max="95" step="1" style="width:52px;padding:5px 6px;border:1px solid #ccc;border-radius:6px;font-size:13px" oninput="syncOverlapNumber('front',this.value)"/>
             <span style="font-size:12px;color:#666">%</span>
           </div>
         </div>
         <div class="field"><label>Heading (°) — sweep direction</label><input type="number" id="heading" value="0" min="0" max="179"/></div>
-        <div class="field"><label>Gimbal pitch</label><input type="number" id="gimbal" value="-90" min="-90" max="0"/></div>
+        <div class="field"><label>Gimbal pitch</label><input type="number" id="gimbal" value="-70" min="-90" max="0"/>
+          <div class="hint" style="margin-top:2px">-70 with crosshatch sees every roof face from 4 directions (better 3D). Use -90 for a pure orthophoto.</div></div>
         <div class="field"><label>Waypoint action</label>
           <select id="action">
-            <option value="TAKE_PHOTO">TAKE_PHOTO</option>
-            <option value="START_RECORD">START_RECORD</option>
+            <option value="START_RECORD" selected>START_RECORD (auto start/stop video)</option>
+            <option value="TAKE_PHOTO">TAKE_PHOTO (only at line ends)</option>
             <option value="NONE">NONE</option>
           </select>
         </div>
@@ -101,10 +115,10 @@ h1{font-size:15px;font-weight:500;padding:0 12px;white-space:nowrap}
           <label>Grid pattern</label>
           <div style="display:flex;gap:12px;margin-top:2px">
             <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:#111;margin-bottom:0;cursor:pointer">
-              <input type="radio" name="gridPattern" id="patternSingle" value="single" checked style="width:auto;margin:0"/> Single
+              <input type="radio" name="gridPattern" id="patternSingle" value="single" style="width:auto;margin:0"/> Single
             </label>
             <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:#111;margin-bottom:0;cursor:pointer">
-              <input type="radio" name="gridPattern" id="patternCrosshatch" value="crosshatch" style="width:auto;margin:0"/> Crosshatch (0°+90°)
+              <input type="radio" name="gridPattern" id="patternCrosshatch" value="crosshatch" checked style="width:auto;margin:0"/> Crosshatch (0°+90°)
             </label>
           </div>
         </div>
@@ -131,33 +145,41 @@ h1{font-size:15px;font-weight:500;padding:0 12px;white-space:nowrap}
           <button class="btn" onclick="exportKMZ()">⬇ Download KMZ</button>
         </div>
         <div class="hint">DJI Fly (Air 3S / RC 2): Create a dummy waypoint mission in DJI Fly first, then replace its KMZ at /Android/data/dji.go.v5/files/waypoint/[folder]/ with this file, keeping the original filename.</div>
+        <div class="hint">Draw the polygon about one swath width (see stats) beyond the roof edges, so the edges are seen from several frames.</div>
       </div>
     </div>
   </div>
-  <div class="status" id="status">Draw your survey polygon by clicking on the map. Click near the first point to close it.</div>
+  <div class="status" id="status">Draw the survey area: ✏ Polygon (click points, click the first point to close) or ▭ Rectangle (click and drag).</div>
 </div>
 <script>
-const map = L.map('map').setView([37.742, -88.910], 13);
+const map = L.map('map', {maxZoom: 22}).setView([37.742, -88.910], 13);
 
+// Basemaps that need no API key. maxNativeZoom = deepest zoom the server has;
+// Leaflet enlarges those tiles beyond it so you can zoom in close on a roof.
+const ESRI = 'https://server.arcgisonline.com/ArcGIS/rest/services/';
+const CLARITY = 'https://clarity.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/';
 const basemaps = {
-  osm: L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    attribution: '© OpenStreetMap', maxZoom: 19
+  satellite: L.tileLayer(ESRI + 'World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+    attribution: '© Esri, Maxar, Earthstar Geographics', maxNativeZoom: 19, maxZoom: 22
   }),
-  satellite: L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
-    attribution: '© Esri, Maxar, Earthstar Geographics', maxZoom: 19
+  clarity: L.tileLayer(CLARITY + 'tile/{z}/{y}/{x}', {
+    attribution: '© Esri, Maxar, Earthstar Geographics', maxNativeZoom: 19, maxZoom: 22
+  }),
+  streets: L.tileLayer(ESRI + 'World_Street_Map/MapServer/tile/{z}/{y}/{x}', {
+    attribution: '© Esri, HERE, Garmin, USGS', maxNativeZoom: 19, maxZoom: 22
   }),
   topo: L.tileLayer('https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}', {
-    attribution: '© USGS National Map', maxZoom: 16
+    attribution: '© USGS National Map', maxNativeZoom: 16, maxZoom: 22
   }),
-  imagery: L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', {
-    attribution: '© Esri', maxZoom: 19, opacity: 0.85
+  imagery: L.tileLayer(ESRI + 'Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', {
+    attribution: '© Esri', maxNativeZoom: 19, maxZoom: 22, opacity: 0.85
   }),
   dark: L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-    attribution: '© OpenStreetMap © CARTO', maxZoom: 19
+    attribution: '© OpenStreetMap contributors © CARTO', maxNativeZoom: 20, maxZoom: 22
   })
 };
 
-let currentBasemap = basemaps.osm.addTo(map);
+let currentBasemap = basemaps.satellite.addTo(map);
 let imageryBase = null;
 
 function switchBasemap(key) {
@@ -169,25 +191,108 @@ function switchBasemap(key) {
   } else {
     currentBasemap = basemaps[key].addTo(map);
   }
+  updateImageryDetail();
 }
+
+// ── Use the sharpest imagery Esri has at this spot ────────────────────────────
+// Esri has 3-6 in/px imagery (zoom 20-21+) in many US areas but only ~1 ft/px
+// (zoom 19) elsewhere; asking for a level that doesn't exist returns a gray
+// "Map data not yet available" tile. So ask Esri's tilemap (a coverage lookup)
+// which levels exist at the map center, and request tiles up to the deepest one.
+// Beyond that level Leaflet enlarges the tiles instead of showing gray.
+const IMAGERY_SERVICES = { satellite: ESRI + 'World_Imagery/MapServer/', clarity: CLARITY };
+const tilemapCache = {};
+async function hasTile(service, z, x, y) {
+  const key = `${service}${z}/${y}/${x}`;
+  if (!(key in tilemapCache)) {
+    tilemapCache[key] = fetch(`${service}tilemap/${z}/${y}/${x}/1/1`)
+      .then(r => r.ok ? r.json() : null)
+      .then(j => !!(j && j.data && j.data[0] === 1))
+      .catch(() => null);           // null = couldn't check
+  }
+  return tilemapCache[key];
+}
+let detailTimer = null;
+function updateImageryDetail() {
+  clearTimeout(detailTimer);
+  detailTimer = setTimeout(async () => {
+    const key = document.getElementById('basemapSelect').value;
+    const svcKey = key === 'imagery' ? 'satellite' : key;
+    const info = document.getElementById('imgInfo');
+    const service = IMAGERY_SERVICES[svcKey];
+    if (!service) { info.textContent = ''; return; }
+    const c = map.getCenter();
+    let best = 19;
+    for (let z = 23; z >= 20; z--) {
+      const t = map.project(c, z).divideBy(256).floor();
+      const ok = await hasTile(service, z, t.x, t.y);
+      if (ok === null) { info.textContent = ''; return; }   // lookup failed: keep zoom 19
+      if (ok) { best = z; break; }
+    }
+    const layer = basemaps[svcKey];
+    if (layer.options.maxNativeZoom !== best) {
+      layer.options.maxNativeZoom = best;
+      // Leaflet only applies a new maxNativeZoom when the layer is added, so re-add it
+      if (map.hasLayer(layer)) { map.removeLayer(layer); layer.addTo(map); layer.bringToBack(); }
+    }
+    const inPerPx = 156543.03 * Math.cos(c.lat * Math.PI / 180) / Math.pow(2, best) / 0.0254;
+    info.textContent = `Imagery here: ~${inPerPx < 12 ? inPerPx.toFixed(0) + ' in' : (inPerPx / 12).toFixed(1) + ' ft'}/px`;
+  }, 400);
+}
+map.on('moveend', updateImageryDetail);
+document.addEventListener('DOMContentLoaded', updateImageryDetail);
 
 let mode='draw', polyPoints=[], polyLine=null, polyFill=null, closeLine=null;
 let gridLayer=null, gridLayer2=null, waypointMarkers=L.layerGroup().addTo(map);
 let waypoints=[], markers=[];
 
+// Modes: 'draw' = click polygon vertices, 'rect' = click-drag a rectangle, 'pan' = move the map
 function setMode(m){
   mode=m;
   document.getElementById('btnDraw').classList.toggle('active',m==='draw');
+  document.getElementById('btnRect').classList.toggle('active',m==='rect');
   document.getElementById('btnPan').classList.toggle('active',m==='pan');
+  // Dragging the map would fight with dragging out a rectangle
+  if(m==='rect') map.dragging.disable(); else map.dragging.enable();
+  map.getContainer().style.cursor = (m==='pan') ? '' : 'crosshair';
+  if(m==='draw' && polyFill){ clearShape(); }  // start a fresh polygon
+  if(m==='rect') setStatus('Rectangle: click and drag on the map to draw the survey area.');
+  else if(m==='draw') setStatus('Polygon: click points around the area. Click near the first point to close it.');
 }
+
+// ── Rectangle drawing (click-drag) ────────────────────────────────────────────
+let rectStart=null, rectPreview=null;
+map.on('mousedown',function(e){
+  if(mode!=='rect') return;
+  e.originalEvent.preventDefault();  // don't select page text while dragging
+  clearShape();
+  rectStart=e.latlng;
+  rectPreview=L.rectangle([rectStart,rectStart],{color:'#185FA5',fillColor:'#B5D4F4',fillOpacity:0.3,weight:2,dashArray:'6 4'}).addTo(map);
+});
+map.on('mousemove',function(e){
+  if(mode==='rect' && rectStart) rectPreview.setBounds([rectStart,e.latlng]);
+});
+map.on('mouseup',function(e){
+  if(mode!=='rect' || !rectStart) return;
+  const b=L.latLngBounds(rectStart,e.latlng);
+  map.removeLayer(rectPreview); rectPreview=null; rectStart=null;
+  // Ignore a plain click (no drag): less than ~3 m across
+  if(map.distance(b.getSouthWest(),b.getNorthEast())<3){ setStatus('Rectangle: click and drag to draw (a single click does nothing).'); return; }
+  polyPoints=[[b.getSouth(),b.getWest()],[b.getNorth(),b.getWest()],[b.getNorth(),b.getEast()],[b.getSouth(),b.getEast()]];
+  polyPoints.forEach(pt=>markers.push(L.circleMarker(pt,{radius:5,color:'#185FA5',fillColor:'#378ADD',fillOpacity:1,weight:2}).addTo(map)));
+  closePolygon();
+  const wFt=map.distance(b.getSouthWest(),b.getSouthEast())*M_TO_FT, hFt=map.distance(b.getSouthWest(),b.getNorthWest())*M_TO_FT;
+  setStatus(`Rectangle ${wFt.toFixed(0)} × ${hFt.toFixed(0)} ft. Adjust parameters and click Generate grid.`);
+});
 
 map.on('click',function(e){
   if(mode!=='draw') return;
   const pt=[e.latlng.lat,e.latlng.lng];
   if(polyPoints.length>2){
-    const first=polyPoints[0];
-    const dist=Math.sqrt(Math.pow(pt[0]-first[0],2)+Math.pow(pt[1]-first[1],2));
-    if(dist<0.0003){closePolygon();return;}
+    // Close when the click lands within 12 screen pixels of the first point
+    // (screen distance works at any zoom; a fixed distance in degrees is roof-sized)
+    const dist=map.latLngToContainerPoint(e.latlng).distanceTo(map.latLngToContainerPoint(polyPoints[0]));
+    if(dist<12){closePolygon();return;}
   }
   polyPoints.push(pt);
   const m2=L.circleMarker(pt,{radius:5,color:'#185FA5',fillColor:'#378ADD',fillOpacity:1,weight:2}).addTo(map);
@@ -210,9 +315,7 @@ function closePolygon(){
   if(polyFill) map.removeLayer(polyFill);
   if(closeLine){map.removeLayer(closeLine);closeLine=null;}
   polyFill=L.polygon(polyPoints,{color:'#185FA5',fillColor:'#B5D4F4',fillOpacity:0.3,weight:2}).addTo(map);
-  mode='pan';
-  document.getElementById('btnDraw').classList.remove('active');
-  document.getElementById('btnPan').classList.add('active');
+  setMode('pan');
   setStatus(`Polygon closed (${polyPoints.length} vertices). Adjust parameters and click Generate grid.`);
 }
 
@@ -223,6 +326,19 @@ function undoPoint(){
   if(m2) map.removeLayer(m2);
   updatePolyLine();
   setStatus(`Removed last point. ${polyPoints.length} vertices remain.`);
+}
+
+// Remove the drawn area and any generated grid (keeps the current mode)
+function clearShape(){
+  polyPoints=[];
+  markers.forEach(m2=>map.removeLayer(m2));markers=[];
+  [polyLine,polyFill,closeLine].forEach(l=>{if(l)map.removeLayer(l)});
+  polyLine=polyFill=closeLine=null;
+  if(gridLayer){map.removeLayer(gridLayer);gridLayer=null;}
+  if(gridLayer2){map.removeLayer(gridLayer2);gridLayer2=null;}
+  waypointMarkers.clearLayers();
+  waypoints=[];
+  resetStats();
 }
 
 function clearAll(){
@@ -251,20 +367,33 @@ const M_TO_FT = 3.28084;
 const M_TO_MI = 0.000621371;
 const SQM_TO_ACRES = 0.000247105;
 
-// ── Overlap ↔ spacing helpers ─────────────────────────────────────────────────
-// swath width (m) = 2 * altitude_m * tan(FOV/2)
-function getSwath() {
-  const altFt = parseFloat(document.getElementById('altitude').value) || 100;
-  const altM = altFt * FT_TO_M;
-  const fov = parseFloat(document.getElementById('fov').value) || 84;
-  return 2 * altM * Math.tan((fov / 2) * Math.PI / 180);
+// ── Camera footprint, overlap ↔ spacing / speed ──────────────────────────────
+// All footprint math is done at the ROOF (altitude - roof height), in meters.
+// The camera faces along the flight line (heading follows the wayline), so the
+// image WIDTH runs across the lines (side overlap) and the image HEIGHT runs
+// along them (front overlap). FOV is the camera's diagonal FOV for its 4:3 sensor;
+// 16:9 video uses the full sensor width and crops the height.
+function getFootprint() {
+  const altFt  = parseFloat(document.getElementById('altitude').value) || 100;
+  const roofFt = parseFloat(document.getElementById('roofHeight').value) || 0;
+  const distM  = Math.max(1, (altFt - roofFt) * FT_TO_M);
+  const fov    = parseFloat(document.getElementById('fov').value) || 84;
+  const video  = document.getElementById('capture').value === 'video4k';
+  const tDiag  = Math.tan((fov / 2) * Math.PI / 180);
+  const tW = tDiag * 0.8;                     // 4:3 sensor: width = 0.8 x diagonal
+  const tH = video ? tW * 9 / 16 : tDiag * 0.6;
+  return {
+    distM,
+    widthM:  2 * distM * tW,                  // across-track
+    heightM: 2 * distM * tH,                  // along-track
+    px:      video ? 3840 : 8192,
+  };
 }
+function getSwath() { return getFootprint().widthM; }
 
 function overlapToSpacing() {
-  const swathM = getSwath();
-  const swathFt = swathM * M_TO_FT;
   const side = parseFloat(document.getElementById('sideOverlap').value) / 100;
-  const spFt = Math.max(1, swathFt * (1 - side));
+  const spFt = Math.max(1, getSwath() * (1 - side) * M_TO_FT);
   document.getElementById('spacing').value = spFt.toFixed(1);
 }
 
@@ -277,41 +406,38 @@ function spacingToOverlap() {
   document.getElementById('sideOverlapRange').value = side.toFixed(1);
 }
 
+// Speed that gives the chosen front overlap between frames taken every `interval` s
+function overlapToSpeed() {
+  const front = parseFloat(document.getElementById('frontOverlap').value) / 100;
+  const interval = parseFloat(document.getElementById('interval').value) || 1;
+  const ms = getFootprint().heightM * (1 - front) / interval;
+  document.getElementById('speed').value = Math.max(1, ms / MPH_TO_MS).toFixed(1);
+}
+
+function speedToOverlap() {
+  const mph = parseFloat(document.getElementById('speed').value);
+  if (!mph || mph <= 0) return;
+  const interval = parseFloat(document.getElementById('interval').value) || 1;
+  const front = Math.max(0, Math.min(95, (1 - mph * MPH_TO_MS * interval / getFootprint().heightM) * 100));
+  document.getElementById('frontOverlap').value = front.toFixed(1);
+  document.getElementById('frontOverlapRange').value = front.toFixed(1);
+}
+
+function recalc() { overlapToSpacing(); overlapToSpeed(); }
+
 function syncOverlapSlider(type, val) {
   document.getElementById(type + 'Overlap').value = val;
-  if (type === 'side') overlapToSpacing();
+  if (type === 'side') overlapToSpacing(); else overlapToSpeed();
 }
 
 function syncOverlapNumber(type, val) {
   const clamped = Math.max(0, Math.min(95, parseFloat(val) || 0));
   document.getElementById(type + 'OverlapRange').value = clamped;
-  if (type === 'side') overlapToSpacing();
+  if (type === 'side') overlapToSpacing(); else overlapToSpeed();
 }
 
-// Set crosshatch-optimized overlap defaults when pattern radio changes
-function onPatternChange() {
-  const crosshatch = document.getElementById('patternCrosshatch').checked;
-  if (crosshatch) {
-    document.getElementById('sideOverlap').value = 75;
-    document.getElementById('sideOverlapRange').value = 75;
-    document.getElementById('frontOverlap').value = 80;
-    document.getElementById('frontOverlapRange').value = 80;
-  } else {
-    document.getElementById('sideOverlap').value = 65;
-    document.getElementById('sideOverlapRange').value = 65;
-    document.getElementById('frontOverlap').value = 75;
-    document.getElementById('frontOverlapRange').value = 75;
-  }
-  overlapToSpacing();
-}
-
-// When altitude changes, recalculate spacing from current overlap
-document.addEventListener('DOMContentLoaded', function() {
-  document.getElementById('altitude').addEventListener('input', overlapToSpacing);
-  document.getElementById('patternSingle').addEventListener('change', onPatternChange);
-  document.getElementById('patternCrosshatch').addEventListener('change', onPatternChange);
-  overlapToSpacing(); // init
-});
+// Set spacing and speed from the default overlaps on load
+document.addEventListener('DOMContentLoaded', recalc);
 // ─────────────────────────────────────────────────────────────────────────────
 
 function setStatus(msg){document.getElementById('status').textContent=msg;}
@@ -360,8 +486,9 @@ function sweepLines(headingRad, spacing, altitude, refLat, refLon, diag) {
 function generateGrid(){
   if(polyPoints.length<3){alert('Draw a polygon with at least 3 points first.');return;}
   if(!polyFill) closePolygon();
-  const spacing=parseFloat(document.getElementById('spacing').value);
-  const altitude=parseFloat(document.getElementById('altitude').value);
+  // UI is in feet; the grid, waypoints and exports are in meters
+  const spacing=parseFloat(document.getElementById('spacing').value)*FT_TO_M;
+  const altitude=parseFloat(document.getElementById('altitude').value)*FT_TO_M;
   const headingDeg=parseFloat(document.getElementById('heading').value);
   const crosshatch=document.getElementById('patternCrosshatch').checked;
   const lats=polyPoints.map(p=>p[0]),lons=polyPoints.map(p=>p[1]);
@@ -392,7 +519,7 @@ function generateGrid(){
   gridLayer=L.polyline(pass1.map(w=>[w[0],w[1]]),{color:'#1D9E75',weight:2}).addTo(map);
   pass1.forEach((w,i)=>{
     const dot=L.circleMarker([w[0],w[1]],{radius:4,color:'#0F6E56',fillColor:'#1D9E75',fillOpacity:1,weight:1.5});
-    dot.bindPopup(`WP${i+1} (0°)<br>Lat: ${w[0].toFixed(6)}<br>Lon: ${w[1].toFixed(6)}<br>Alt: ${w[2]} m`);
+    dot.bindPopup(`WP${i+1} (0°)<br>Lat: ${w[0].toFixed(6)}<br>Lon: ${w[1].toFixed(6)}<br>Alt: ${(w[2]*M_TO_FT).toFixed(0)} ft (${w[2].toFixed(1)} m)`);
     waypointMarkers.addLayer(dot);
   });
 
@@ -401,7 +528,7 @@ function generateGrid(){
     gridLayer2=L.polyline(pass2.map(w=>[w[0],w[1]]),{color:'#E07B00',weight:2}).addTo(map);
     pass2.forEach((w,i)=>{
       const dot=L.circleMarker([w[0],w[1]],{radius:4,color:'#9E5500',fillColor:'#E07B00',fillOpacity:1,weight:1.5});
-      dot.bindPopup(`WP${pass1.length+i+1} (90°)<br>Lat: ${w[0].toFixed(6)}<br>Lon: ${w[1].toFixed(6)}<br>Alt: ${w[2]} m`);
+      dot.bindPopup(`WP${pass1.length+i+1} (90°)<br>Lat: ${w[0].toFixed(6)}<br>Lon: ${w[1].toFixed(6)}<br>Alt: ${(w[2]*M_TO_FT).toFixed(0)} ft (${w[2].toFixed(1)} m)`);
       waypointMarkers.addLayer(dot);
     });
   }
@@ -412,18 +539,17 @@ function generateGrid(){
     const dlon=lonToMeters(waypoints[i][1]-waypoints[i-1][1],waypoints[i][0]);
     totalDist+=Math.sqrt(dlat*dlat+dlon*dlon);
   }
-  const speed=parseFloat(document.getElementById('speed').value);
-  const timeMin=totalDist/speed/60;
+  const speedMs=parseFloat(document.getElementById('speed').value)*MPH_TO_MS;
+  const timeMin=totalDist/speedMs/60;
   const area=polyArea(polyPoints);
   document.getElementById('s-wpts').textContent=waypoints.length;
-  document.getElementById('s-dist').textContent=(totalDist/1000).toFixed(2);
+  document.getElementById('s-dist').textContent=(totalDist*M_TO_MI).toFixed(2);
   document.getElementById('s-time').textContent=timeMin.toFixed(1);
-  document.getElementById('s-area').textContent=area.toFixed(1);
-  const swath=getSwath();
-  const sensorPx=4000;
-  const gsd=(swath/sensorPx)*100;
-  document.getElementById('s-gsd').textContent=gsd.toFixed(1);
-  document.getElementById('s-swath').textContent=swath.toFixed(0);
+  document.getElementById('s-area').textContent=(area*10000*SQM_TO_ACRES).toFixed(2);  // polyArea returns hectares
+  const fp=getFootprint();
+  const gsdIn=fp.widthM/fp.px*100/2.54;  // at the roof
+  document.getElementById('s-gsd').textContent=gsdIn.toFixed(2);
+  document.getElementById('s-swath').textContent=(fp.widthM*M_TO_FT).toFixed(0);
   const wpList=document.getElementById('wpList');
   wpList.innerHTML='';
   waypoints.forEach((w,i)=>{
@@ -434,7 +560,9 @@ function generateGrid(){
     wpList.appendChild(row);
   });
   const patLabel=crosshatch?'crosshatch (0°+90°)':`${headingDeg}°`;
-  setStatus(`Grid generated: ${waypoints.length} waypoints (${patLabel}), ~${(totalDist/1000).toFixed(1)} km, ~${timeMin.toFixed(0)} min`);
+  const clearFt=(altitude*M_TO_FT)-(parseFloat(document.getElementById('roofHeight').value)||0);
+  const warn=clearFt<30?` ⚠ only ${clearFt.toFixed(0)} ft above the roof: check trees, wires and chimneys.`:'';
+  setStatus(`Grid generated: ${waypoints.length} waypoints (${patLabel}), ~${(totalDist*M_TO_MI).toFixed(2)} mi, ~${timeMin.toFixed(0)} min.${warn}`);
 }
 
 function linePolyIntersect(p1,p2,polygon){
@@ -460,19 +588,19 @@ function segIntersect(p1,p2,p3,p4){
 
 function exportCSV(){
   if(!waypoints.length){alert('Generate the grid first.');return;}
-  const speed=document.getElementById('speed').value;
+  const speed=parseFloat(document.getElementById('speed').value)*MPH_TO_MS;  // CSV wants m/s
   const gimbal=document.getElementById('gimbal').value;
   const action=document.getElementById('action').value;
   let csv='latitude,longitude,altitude(m),speed(m/s),gimbalPitch,heading,actionType,actionParam,turnMode,altitudeMode\n';
   waypoints.forEach(w=>{
-    csv+=`${w[0].toFixed(8)},${w[1].toFixed(8)},${w[2].toFixed(1)},${parseFloat(speed).toFixed(1)},${gimbal},0,${action},0,AUTO,AGL\n`;
+    csv+=`${w[0].toFixed(8)},${w[1].toFixed(8)},${w[2].toFixed(1)},${speed.toFixed(1)},${gimbal},0,${action},0,AUTO,AGL\n`;
   });
   download('mission_grid.csv',csv,'text/csv');
 }
 
 function exportKMZ(){
   if(!waypoints.length){alert('Generate the grid first.');return;}
-  const speed   = parseFloat(document.getElementById('speed').value);
+  const speed   = parseFloat(document.getElementById('speed').value) * MPH_TO_MS;  // WPML wants m/s
   const gimbal  = parseFloat(document.getElementById('gimbal').value);
   const action  = document.getElementById('action').value;
   const now     = Date.now();
@@ -481,6 +609,39 @@ function exportKMZ(){
   // droneSubEnumValue 0 = default sub-type
   const DRONE_ENUM = 68;
   const DRONE_SUB  = 0;
+
+  // ── Camera actions (reachPoint = runs when the drone arrives at that waypoint) ─
+  //   TAKE_PHOTO:   one photo at every waypoint (waypoints are only the line ends).
+  //   START_RECORD: start video at the first waypoint and stop it at the last one,
+  //                 so the climb to altitude and the flight home aren't recorded.
+  const actionGroup = (groupId, wpIndex, func) => `
+      <wpml:actionGroup>
+        <wpml:actionGroupId>${groupId}</wpml:actionGroupId>
+        <wpml:actionGroupStartIndex>${wpIndex}</wpml:actionGroupStartIndex>
+        <wpml:actionGroupEndIndex>${wpIndex}</wpml:actionGroupEndIndex>
+        <wpml:actionGroupMode>sequence</wpml:actionGroupMode>
+        <wpml:actionTrigger>
+          <wpml:actionTriggerType>reachPoint</wpml:actionTriggerType>
+        </wpml:actionTrigger>
+        <wpml:action>
+          <wpml:actionId>0</wpml:actionId>
+          <wpml:actionActuatorFunc>${func}</wpml:actionActuatorFunc>
+          <wpml:actionActuatorFuncParam>
+            <wpml:payloadPositionIndex>0</wpml:payloadPositionIndex>
+          </wpml:actionActuatorFuncParam>
+        </wpml:action>
+      </wpml:actionGroup>`;
+  const lastIdx = waypoints.length - 1;
+  const buildActionGroup = (i) => {
+    if (action === 'TAKE_PHOTO') return actionGroup(i, i, 'takePhoto');
+    if (action === 'START_RECORD') {
+      let g = '';
+      if (i === 0) g += actionGroup(0, 0, 'startRecord');
+      if (i === lastIdx) g += actionGroup(1, lastIdx, 'stopRecord');
+      return g;
+    }
+    return '';
+  };
 
   // ── template.kml ────────────────────────────────────────────────────────────
   // Minimal waypoint template — DJI Fly reads this to populate the mission UI.
@@ -498,6 +659,7 @@ function exportKMZ(){
       </wpml:waypointTurnParam>
       <wpml:useStraightLine>1</wpml:useStraightLine>
       <wpml:gimbalPitchAngle>${gimbal.toFixed(1)}</wpml:gimbalPitchAngle>
+      ${buildActionGroup(i)}
     </Placemark>`).join('');
 
   const templateKml =
@@ -536,28 +698,6 @@ function exportKMZ(){
 
   // ── waylines.wpml ────────────────────────────────────────────────────────────
   // Execution file — this is what the firmware actually flies.
-  // Each waypoint gets a takePhoto action group if TAKE_PHOTO was selected.
-  const buildActionGroup = (i) => {
-    if(action !== 'TAKE_PHOTO') return '';
-    return `
-      <wpml:actionGroup>
-        <wpml:actionGroupId>${i}</wpml:actionGroupId>
-        <wpml:actionGroupStartIndex>${i}</wpml:actionGroupStartIndex>
-        <wpml:actionGroupEndIndex>${i}</wpml:actionGroupEndIndex>
-        <wpml:actionGroupMode>sequence</wpml:actionGroupMode>
-        <wpml:actionTrigger>
-          <wpml:actionTriggerType>reachPoint</wpml:actionTriggerType>
-        </wpml:actionTrigger>
-        <wpml:action>
-          <wpml:actionId>0</wpml:actionId>
-          <wpml:actionActuatorFunc>takePhoto</wpml:actionActuatorFunc>
-          <wpml:actionActuatorFuncParam>
-            <wpml:payloadPositionIndex>0</wpml:payloadPositionIndex>
-          </wpml:actionActuatorFuncParam>
-        </wpml:action>
-      </wpml:actionGroup>`;
-  };
-
   const wpLines = waypoints.map((w, i) => `
     <Placemark>
       <Point><coordinates>${w[1].toFixed(8)},${w[0].toFixed(8)},${w[2].toFixed(1)}</coordinates></Point>

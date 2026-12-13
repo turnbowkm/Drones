@@ -3,6 +3,7 @@ import sys
 import json
 import math
 import textwrap
+import re
 from collections import deque
 from datetime import date
 import numpy as np
@@ -12,6 +13,8 @@ import rasterio
 from rasterio import features as rio_features
 from rasterio.transform import from_origin
 from rasterio.windows import from_bounds
+from rasterio.vrt import WarpedVRT
+from rasterio.enums import Resampling
 import contextily as cx
 import shapely
 from shapely.geometry import shape, LineString, Point, Polygon as ShpPolygon
@@ -58,7 +61,9 @@ ROOF_ROI_GEOJSON = None   # e.g. os.path.join(DOWNLOADS_DIR, "roi.geojson")
 #                 GeoJSON's coordinate system (or the GeoJSON must be lon/lat).
 # OPTIONAL - a warning is printed and the report is built without it:
 #   ORTHO_PATH    Orthophoto GeoTIFF. Only used for the imagery on pages 1-2.
-# Also optional: an internet connection for the page-1 street basemap (skipped on failure).
+#   MESH_PATH     WebODM textured model .zip, for the 3D model page (point cloud used without it).
+# Also optional: an internet connection for the page-1 street basemap (skipped on failure),
+# or county aerial imagery for that map instead (AERIAL_SOURCE below).
 GEOJSON_PATH = os.path.join(DOWNLOADS_DIR, f"{TASK_PREFIX}-measurements.geojson")
 # Point cloud filename candidates, tried in order (COPC first, then plain LAZ/LAS).
 LAZ_NAMES = ["georeferenced_model.copc.laz", "georeferenced_model.laz", "georeferenced_model.las"]
@@ -72,6 +77,20 @@ OUT_EDGES_GEOJSON = os.path.join(DOWNLOADS_DIR, "roof_edges.geojson")  # WGS84, 
 OUT_ESTIMATE_CSV = os.path.join(DOWNLOADS_DIR, "roof_estimates.csv")
 OUT_CUTLIST_CSV = os.path.join(DOWNLOADS_DIR, "roof_metal_cutlist.csv")
 
+# ---- INSPECTION PHOTOS (optional) ----
+# Drone photos or video frames added at the end of the report, with numbered captions.
+# Use either or both:
+#   PHOTO_DIR: a folder of photos to include (all .jpg/.jpeg/.png, sorted by file name).
+#              The caption is the file name, so name them like "North slope hail hits.jpg".
+#   PHOTOS:    a list of paths, or (path, caption) pairs, e.g.
+#              [(r"C:\Users\Kevin\Downloads\drone_output1\frame_42s.jpg", "Ridge cap damage")]
+# Photos with GPS in their EXIF (photos from the drone, or frames from
+# videoimagextraction.py) are also pinned on a photo location map.
+PHOTO_DIR = None           # e.g. os.path.join(DOWNLOADS_DIR, "report_photos")
+PHOTOS = []
+PHOTOS_PER_PAGE = "auto"   # "auto" (6 for wide video frames, 4 for upright photos), or 2 (large), 4, 6
+PHOTO_MAP = True           # photo location map page (only if some photos have GPS)
+
 # ---- SCENARIO TOGGLES ----
 # True = include in the report. Each enabled scenario adds 2 pages (estimate + install layout)
 # and a row on the page-1 comparison; report order follows this dict. Keys must match SCENARIOS.
@@ -83,10 +102,60 @@ SCENARIO_TOGGLES = {
 }
 
 PROJECT_NAME = "Roof Inspection & Estimate"
+
+# ---- MULTIPLE STRUCTURES ----
+# Roof faces are grouped into structures (house, detached garage, shed, ...) and the PDF gets a
+# full report for each one, after a site summary page. Faces closer than STRUCTURE_GAP_M belong
+# to the same structure, so an attached garage or porch stays with the house.
+# To group faces yourself (geojson mode), give each feature a "structure" property in WebODM
+# (e.g. "House", "Garage"); faces without one are grouped by distance.
+SPLIT_STRUCTURES = True    # False = one report for all faces together
+STRUCTURE_GAP_M = 1.0      # Faces farther apart than this are separate structures
+STRUCTURE_NAMES = []       # Names by size, largest first, e.g. ["House", "Garage", "Shed"]
 ORTHO_BUFFER_M = 4.5       # Padding around roof in meters for ortho views
 SITE_MAP_BUFFER_M = 35.0   # Padding for the page-1 site map
 BASEMAP_ZOOM = 16          # USGS USTopo tiles max out at zoom 16
+
+# ---- COUNTY / STATE AERIAL IMAGERY (optional) ----
+# Airplane orthoimagery (typically 3-6 in/px) as the background of the page-1 site map,
+# around the drone orthophoto. Leave AERIAL_SOURCE = None for the USGS topo street map.
+# If the imagery can't be loaded, the report prints a warning and uses the topo map.
+# AERIAL_SOURCE can be any ONE of:
+#   1. An ArcGIS REST service URL ending in /ImageServer or /MapServer. Most county and
+#      state GIS sites publish imagery this way; look for "REST services" on their GIS
+#      page. Example (Cook County):
+#      "https://gis.cookcountyil.gov/imagery/rest/services/CookOrtho2023/ImageServer"
+#   2. A tile URL with {z}/{x}/{y} placeholders, e.g. ".../MapServer/tile/{z}/{y}/{x}"
+#   3. A GeoTIFF (.tif) or JPEG 2000 (.jp2) file downloaded from the county GIS site,
+#      e.g. r"C:\Users\Kevin\Downloads\county_ortho_2024.tif" (any coordinate system).
+# Only public services work (no login tokens).
+AERIAL_SOURCE = None
+AERIAL_LABEL = "County aerial imagery"   # Shown in the map title, e.g. "Williamson Co. 2024 aerial"
+AERIAL_CREDIT = ""                       # Credit line printed on the map, e.g. "Imagery: Williamson County GIS"
+AERIAL_RES_M = 0.075                     # Requested pixel size for ArcGIS services (0.075 m = 3 in)
 CHUNK_POINTS = 5_000_000   # Chunk size when streaming a non-COPC LAZ/LAS
+
+# ---- 3D MODEL PAGE ----
+# Adds a page (after page 3) with the drone point cloud rendered in true color from five
+# angles, with each roof facet outlined and labeled with its name and pitch.
+MODEL_PAGE = True
+MODEL_PAD_M = 6.0          # Ground/yard shown around the roof, meters
+MODEL_MAX_PTS = 2_000_000  # Points used for rendering (randomly thinned above this)
+MODEL_ELEV_DEG = 35        # Camera height angle for the views (0 = level, 90 = straight down)
+# OPTIONAL: WebODM textured mesh (Download Assets -> Textured Model, a .zip with the .obj,
+# .mtl and texture images) for a photo-realistic 3D model page.
+#   USE_TEXTURED_MESH = True  -> use the mesh if MESH_PATH exists, else the point cloud
+#   USE_TEXTURED_MESH = False -> always use the point cloud (no mesh needed)
+USE_TEXTURED_MESH = True
+MESH_PATH = os.path.join(DOWNLOADS_DIR, f"{TASK_PREFIX}-textured_model.zip")
+MESH_SAMPLE_M = 0.012      # Texture sampling spacing on the mesh, meters (smaller = sharper, slower)
+# Tree removal for the 3D model page (mesh or point cloud; needs color). Leaf-green surfaces
+# that stand above the ground, or above the roof, are replaced: over the roof by that facet's
+# roof color on its plane, elsewhere by lawn color at ground level. Measurements are unchanged.
+REMOVE_TREES = True
+TREE_MIN_HEIGHT_M = 1.0        # Outside the roof: green surfaces higher than this above ground
+TREE_ROOF_CLEARANCE_M = 0.3    # Over the roof: green surfaces higher than this above the roof plane
+TREE_GREEN_INDEX = 0.05        # Excess-green threshold (2g - r - b on normalized color); lower = more aggressive
 POINT_PAD_M = 15.0         # Point cloud padding around roof (ground estimate + edge sections)
 
 STEEP_PITCH = 8            # Pitch (x/12) at or above which steep charge applies
@@ -496,6 +565,78 @@ def load_cropped_ortho(ortho_path, bounds, buffer_m=5.0):
         return img, extent
 
 
+def load_aerial(bounds, crs):
+    """County/state aerial imagery for `bounds` (minx, miny, maxx, maxy) in the LAZ `crs`.
+
+    Returns (rgb_uint8_image, [xmin, xmax, ymin, ymax]) for ArcGIS services and local
+    files, the string "tiles" for a {z}/{x}/{y} URL (drawn later with contextily),
+    or (None, None) if AERIAL_SOURCE is not set or loading fails.
+    """
+    src_ref = (AERIAL_SOURCE or "").strip()
+    if not src_ref:
+        return None, None
+    minx, miny, maxx, maxy = bounds
+    try:
+        # --- tile URL: contextily draws it directly ---
+        if "{z}" in src_ref:
+            return "tiles", None
+
+        # --- ArcGIS REST ImageServer / MapServer: ask for one image of exactly this area ---
+        if src_ref.lower().startswith("http"):
+            import io
+            import requests
+            from PIL import Image
+            base = src_ref.rstrip("/")
+            epsg = crs.to_epsg() if hasattr(crs, "to_epsg") else None
+            sr = str(epsg) if epsg else json.dumps({"wkt": crs.to_wkt()})
+            w_px = int(min(2048, max(256, (maxx - minx) / AERIAL_RES_M)))
+            h_px = int(min(2048, max(256, (maxy - miny) / AERIAL_RES_M)))
+            params = {"bbox": f"{minx},{miny},{maxx},{maxy}", "bboxSR": sr, "imageSR": sr,
+                      "size": f"{w_px},{h_px}", "f": "json"}
+            if base.lower().endswith("/imageserver"):
+                url = base + "/exportImage"
+                params.update(format="jpgpng", interpolation="RSP_BilinearInterpolation")
+            elif base.lower().endswith("/mapserver"):
+                url = base + "/export"
+                params.update(format="png32", transparent="false")
+            else:
+                raise ValueError("URL must end in /ImageServer or /MapServer, or contain {z}/{x}/{y}")
+            resp = requests.get(url, params=params, timeout=60)
+            resp.raise_for_status()
+            meta = resp.json()
+            if "error" in meta:
+                raise RuntimeError(meta["error"].get("message", meta["error"]))
+            img_resp = requests.get(meta["href"], timeout=60)
+            img_resp.raise_for_status()
+            img_bytes = img_resp.content
+            img = np.asarray(Image.open(io.BytesIO(img_bytes)).convert("RGB"))
+            e = meta.get("extent", {})   # the server may adjust the extent; trust what it returns
+            extent = [e.get("xmin", minx), e.get("xmax", maxx), e.get("ymin", miny), e.get("ymax", maxy)]
+            print(f"Aerial imagery: {img.shape[1]}x{img.shape[0]} px from {base}")
+            return img, extent
+
+        # --- local GeoTIFF / JP2: reproject on the fly to the LAZ CRS and crop ---
+        if not os.path.isfile(src_ref):
+            raise FileNotFoundError(src_ref)
+        with rasterio.open(src_ref) as src, WarpedVRT(src, crs=crs, resampling=Resampling.bilinear) as vrt:
+            window = from_bounds(minx, miny, maxx, maxy, transform=vrt.transform)
+            window = window.intersection(rasterio.windows.Window(0, 0, vrt.width, vrt.height))
+            if window.width <= 0 or window.height <= 0:
+                raise ValueError("the imagery file does not cover this roof")
+            bands = [1, 2, 3] if vrt.count >= 3 else [1]   # RGB; drops NIR on 4-band imagery
+            img = np.transpose(vrt.read(bands, window=window), (1, 2, 0))
+            if img.shape[2] == 1:
+                img = np.repeat(img, 3, axis=2)
+            if img.dtype != np.uint8:
+                img = np.clip(img / max(img.max(), 1) * 255, 0, 255).astype(np.uint8)
+            wb = rasterio.windows.bounds(window, vrt.transform)
+            print(f"Aerial imagery: {img.shape[1]}x{img.shape[0]} px from {src_ref}")
+            return img, [wb[0], wb[2], wb[1], wb[3]]
+    except Exception as e:
+        print(f"WARNING: aerial imagery failed to load ({e}) - using the street map instead.", file=sys.stderr)
+        return None, None
+
+
 def read_crs():
     """CRS from the LAZ header, falling back to the orthophoto CRS."""
     with laspy.open(LAZ_PATH) as r:
@@ -504,6 +645,151 @@ def read_crs():
         with rasterio.open(ORTHO_PATH) as src:
             crs = src.crs
     return crs
+
+
+def load_report_photos(crs):
+    """Collect PHOTO_DIR + PHOTOS into a list of dicts: num, path, caption, img (RGB array,
+    rotated per EXIF and downsized to keep the PDF small), meta text, xy (photo position in
+    the LAZ CRS, or None without GPS)."""
+    from PIL import Image, ImageOps
+    items = []
+    if PHOTO_DIR:
+        if os.path.isdir(PHOTO_DIR):
+            for n in sorted(os.listdir(PHOTO_DIR)):
+                if n.lower().endswith((".jpg", ".jpeg", ".png")):
+                    items.append((os.path.join(PHOTO_DIR, n), None))
+        else:
+            print(f"WARNING: PHOTO_DIR not found: {PHOTO_DIR}", file=sys.stderr)
+    for entry in PHOTOS:
+        items.append((entry, None) if isinstance(entry, str) else (entry[0], entry[1]))
+
+    to_crs = Transformer.from_crs("EPSG:4326", crs, always_xy=True) if crs is not None else None
+    photos = []
+    for path, caption in items:
+        try:
+            im = Image.open(path)
+            exif = im.getexif()
+            gps = exif.get_ifd(0x8825)
+            taken = exif.get_ifd(0x8769).get(36867) or exif.get(306)
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            im.thumbnail((1600, 1600))
+        except Exception as e:
+            print(f"WARNING: skipping photo {path}: {e}", file=sys.stderr)
+            continue
+        lat = lon = None
+        try:
+            if 2 in gps and 4 in gps:
+                dms = lambda v: float(v[0]) + float(v[1]) / 60 + float(v[2]) / 3600
+                lat = dms(gps[2]) * (-1 if gps.get(1) in ("S", b"S") else 1)
+                lon = dms(gps[4]) * (-1 if gps.get(3) in ("W", b"W") else 1)
+        except Exception:
+            lat = lon = None
+        if caption is None:
+            stem = os.path.splitext(os.path.basename(path))[0]
+            # "03 North slope.jpg" -> "North slope" (leading numbers only set the order)
+            caption = re.sub(r"^\d+[\s._-]*", "", stem).replace("_", " ").strip() or stem
+        meta = []
+        if taken:
+            meta.append(str(taken).replace(":", "-", 2))
+        if lat is not None:
+            meta.append(f"GPS {lat:.6f}, {lon:.6f}")
+        photos.append({
+            "num": len(photos) + 1, "path": path, "caption": caption, "img": np.asarray(im),
+            "meta": "  ·  ".join(meta),
+            "xy": to_crs.transform(lon, lat) if (lat is not None and to_crs) else None,
+        })
+    if items:
+        print(f"Inspection photos: {len(photos)} of {len(items)} loaded, "
+              f"{sum(p['xy'] is not None for p in photos)} with GPS.")
+    return photos
+
+
+def photos_per_page(photos):
+    """2, 4 or 6. 'auto': mostly wide photos (video frames) -> 6, otherwise 4."""
+    if PHOTOS_PER_PAGE in (2, 4, 6):
+        return PHOTOS_PER_PAGE
+    wide = sum(p["img"].shape[1] > p["img"].shape[0] * 1.2 for p in photos)
+    return 6 if wide * 2 >= len(photos) else 4
+
+
+def photo_page_count(photos):
+    """(map pages, photo pages) the photos will add."""
+    if not photos:
+        return 0, 0
+    has_gps = PHOTO_MAP and any(p["xy"] is not None for p in photos)
+    return (1 if has_gps else 0), int(math.ceil(len(photos) / photos_per_page(photos)))
+
+
+def photo_pages(pdf, photos, facet_records, roof_bounds):
+    """Photo location map (if GPS) + photo pages, 2/4/6 per page with numbered captions."""
+    n_map, n_pages = photo_page_count(photos)
+    if n_map:
+        located = [p for p in photos if p["xy"] is not None]
+        xs = [p["xy"][0] for p in located] + [roof_bounds[0], roof_bounds[2]]
+        ys = [p["xy"][1] for p in located] + [roof_bounds[1], roof_bounds[3]]
+        b = (min(xs), min(ys), max(xs), max(ys))
+        fig = plt.figure(figsize=(8.5, 11))
+        fig.suptitle("Inspection Photo Locations", fontsize=14, fontweight="bold", color="#1B365D", y=0.965)
+        fig.text(0.5, 0.935, "Numbered pins show where each photo was taken (from its GPS; accurate to a few meters).",
+                 ha="center", fontsize=8.5, color="#555555")
+        ax = fig.add_axes([0.05, 0.08, 0.90, 0.83])
+        img, ext = load_cropped_ortho(ORTHO_PATH, b, buffer_m=6.0)
+        if img is not None:
+            ax.imshow(img, extent=ext, origin="upper", zorder=0)
+        for f in facet_records:
+            x, y = f["poly"].exterior.xy
+            ax.add_patch(MplPolygon(np.column_stack((x, y)), closed=True, facecolor=f["color"],
+                                    edgecolor="white", alpha=0.25, lw=0.8, zorder=1))
+        for p in located:
+            ax.scatter(*p["xy"], s=230, color="#B3261E", edgecolor="white", linewidth=1.5, zorder=3)
+            ax.text(*p["xy"], str(p["num"]), color="white", fontsize=7.5, fontweight="bold",
+                    ha="center", va="center", zorder=4)
+        pad = 6.0
+        ax.set_xlim(b[0] - pad, b[2] + pad)
+        ax.set_ylim(b[1] - pad, b[3] + pad)
+        ax.set_aspect("equal")
+        ax.set_xticks([])
+        ax.set_yticks([])
+        missing = [str(p["num"]) for p in photos if p["xy"] is None]
+        if missing:
+            fig.text(0.05, 0.05, f"No GPS (not shown): photo {', '.join(missing)}.", fontsize=8, color="#666666")
+        pdf.savefig(fig, dpi=200)
+        plt.close(fig)
+
+    per = photos_per_page(photos)
+    cols, rows = (1, 2) if per == 2 else (2, per // 2)
+    for page in range(n_pages):
+        fig = plt.figure(figsize=(8.5, 11))
+        title = "Inspection Photos" + (f" ({page + 1} of {n_pages})" if n_pages > 1 else "")
+        fig.suptitle(title, fontsize=14, fontweight="bold", color="#1B365D", y=0.965)
+        cell_w, cell_h = 0.90 / cols, 0.87 / rows
+        fig_w, fig_h = fig.get_size_inches()
+        chunk = photos[page * per:(page + 1) * per]
+        top = 0.92
+        for r0 in range(0, len(chunk), cols):
+            row = chunk[r0:r0 + cols]
+            sizes = []
+            for p in row:            # fit each photo in its cell at its own aspect ratio
+                ih, iw = p["img"].shape[:2]
+                max_w, max_h = cell_w - 0.02, cell_h - 0.065   # figure fractions
+                w = min(max_w, max_h * fig_h * iw / (ih * fig_w))
+                sizes.append((w, w * fig_w * ih / (iw * fig_h), max_w))
+            row_h = max(h for _, h, _ in sizes)
+            for k, (p, (w, h, max_w)) in enumerate(zip(row, sizes)):
+                x0 = 0.05 + k * cell_w + 0.01 + (max_w - w) / 2
+                ax = fig.add_axes([x0, top - h, w, h])
+                ax.imshow(p["img"])
+                ax.set_xticks([])
+                ax.set_yticks([])
+                for sp in ax.spines.values():
+                    sp.set_edgecolor("#D0D7DE")
+                fig.text(x0, top - h - 0.018, textwrap.shorten(f"{p['num']}. {p['caption']}", 100 // cols),
+                         fontsize=9, fontweight="bold", color="#1B365D")
+                if p["meta"]:
+                    fig.text(x0, top - h - 0.035, p["meta"], fontsize=7, color="#666666")
+            top -= row_h + 0.06          # next row starts under this row's captions
+        pdf.savefig(fig, dpi=200)
+        plt.close(fig)
 
 
 def is_copc(path):
@@ -539,6 +825,333 @@ def read_points(bounds, pad):
             if m.any():
                 parts.append(np.vstack((x[m], y[m], np.asarray(chunk.z)[m])).T)
     return np.vstack(parts) if parts else np.empty((0, 3))
+
+
+
+def read_colored_points(bounds, pad):
+    """Points near the roof with RGB colors in 0-1 (None if the cloud has no color)."""
+    minx, miny, maxx, maxy = bounds
+    lo, hi = (minx - pad, miny - pad), (maxx + pad, maxy + pad)
+
+    def take(las_like, mask=None):
+        dims = set(las_like.point_format.dimension_names)
+        sel = slice(None) if mask is None else mask
+        xyz = np.vstack((np.asarray(las_like.x)[sel], np.asarray(las_like.y)[sel], np.asarray(las_like.z)[sel])).T
+        rgb = None
+        if {"red", "green", "blue"} <= dims:
+            rgb = np.vstack((np.asarray(las_like.red)[sel], np.asarray(las_like.green)[sel],
+                             np.asarray(las_like.blue)[sel])).T.astype(np.float32)
+        return xyz, rgb
+
+    if is_copc(LAZ_PATH):
+        try:
+            with laspy.CopcReader.open(LAZ_PATH) as reader:
+                xyz, rgb = take(reader.query(laspy.Bounds(mins=np.array(lo), maxs=np.array(hi))))
+        except Exception as e:
+            print(f"WARNING: COPC query failed ({e}); streaming the file instead.", file=sys.stderr)
+            xyz = None
+    else:
+        xyz = None
+    if xyz is None:
+        parts, cparts = [], []
+        with laspy.open(LAZ_PATH) as reader:
+            for chunk in reader.chunk_iterator(CHUNK_POINTS):
+                x, y = np.asarray(chunk.x), np.asarray(chunk.y)
+                m = (x >= lo[0]) & (x <= hi[0]) & (y >= lo[1]) & (y <= hi[1])
+                if m.any():
+                    a, c = take(chunk, m)
+                    parts.append(a)
+                    if c is not None:
+                        cparts.append(c)
+        xyz = np.vstack(parts) if parts else np.empty((0, 3))
+        rgb = np.vstack(cparts) if cparts and len(cparts) == len(parts) else None
+    if rgb is not None and len(rgb):
+        # LAS stores 16-bit color, but many tools (WebODM included) write 8-bit values
+        rgb = rgb / (65535.0 if rgb.max() > 255 else 255.0)
+    return xyz, rgb
+
+
+def load_textured_mesh(zip_path, bounds, pad, ref_xyz=None):
+    """Load WebODM's textured mesh (odm_textured_model_geo.obj inside the zip), keep the
+    triangles near the roof, and return them as densely sampled colored points
+    (xyz, rgb 0-1) so render_cloud can draw them with correct occlusion.
+
+    ODM writes the mesh with an x/y offset subtracted (to keep float precision). The offset
+    is read from a coords.txt if the zip has one; otherwise the mesh is moved onto the LAZ.
+    Either way the final position is refined against the point cloud `ref_xyz`.
+    Returns (None, None) if the file is missing or can't be read.
+    """
+    import zipfile
+    import io
+    from PIL import Image
+    if not zip_path or not os.path.isfile(zip_path):
+        print(f"No textured mesh at {zip_path} - using the point cloud for the 3D model page.")
+        return None, None
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            names = z.namelist()
+            objs = [n for n in names if n.lower().endswith(".obj")]
+            if not objs:
+                raise ValueError("no .obj file in the zip")
+            obj_name = next((n for n in objs if "_geo" in n), objs[0])
+            folder = obj_name.rsplit("/", 1)[0] + "/" if "/" in obj_name else ""
+
+            # --- parse OBJ: vertices, texture coords, faces per material ---
+            V, VT, faces, face_mat = [], [], [], []
+            mtllib, mat = None, None
+            for line in io.TextIOWrapper(z.open(obj_name), encoding="utf-8", errors="ignore"):
+                if line.startswith("v "):
+                    V.append(line.split()[1:4])
+                elif line.startswith("vt "):
+                    VT.append(line.split()[1:3])
+                elif line.startswith("f "):
+                    idx = [w.split("/") for w in line.split()[1:]]
+                    for k in range(1, len(idx) - 1):            # fan-triangulate polygons
+                        tri = (idx[0], idx[k], idx[k + 1])
+                        faces.append([int(t[0]) for t in tri] + [int(t[1]) if len(t) > 1 and t[1] else 0 for t in tri])
+                        face_mat.append(mat)
+                elif line.startswith("usemtl"):
+                    mat = line.split(maxsplit=1)[1].strip()
+                elif line.startswith("mtllib"):
+                    mtllib = line.split(maxsplit=1)[1].strip()
+            V = np.asarray(V, dtype=np.float64)
+            VT = np.asarray(VT, dtype=np.float64) if VT else np.zeros((1, 2))
+            F = np.asarray(faces, dtype=np.int64)
+            F[:, :3] -= 1                                          # OBJ indices are 1-based
+            F[:, 3:] = np.where(F[:, 3:] > 0, F[:, 3:] - 1, 0)
+            face_mat = np.asarray(face_mat, dtype=object)
+
+            # --- textures from the .mtl ---
+            textures = {}
+            mtl_name = folder + mtllib if mtllib and (folder + mtllib) in names else next((n for n in names if n.lower().endswith(".mtl")), None)
+            if mtl_name:
+                cur = None
+                for line in io.TextIOWrapper(z.open(mtl_name), encoding="utf-8", errors="ignore"):
+                    if line.startswith("newmtl"):
+                        cur = line.split(maxsplit=1)[1].strip()
+                    elif line.strip().startswith("map_Kd") and cur:
+                        tex = line.split(maxsplit=1)[1].strip()
+                        tex_path = folder + tex if (folder + tex) in names else tex
+                        if tex_path in names:
+                            textures[cur] = np.asarray(Image.open(io.BytesIO(z.read(tex_path))).convert("RGB"), dtype=np.float32) / 255.0
+
+            # --- ODM coordinate offset ---
+            coords = next((n for n in names if n.lower().endswith("coords.txt")), None)
+            offset = np.zeros(3)
+            if coords:
+                lines = z.read(coords).decode("utf-8", "ignore").split("\n")
+                xy = [float(t) for t in lines[1].split()[:2]]
+                offset[:2] = xy
+        if not coords:
+            with laspy.open(LAZ_PATH) as r:
+                laz_c = (np.asarray(r.header.mins) + np.asarray(r.header.maxs)) / 2
+            mesh_c = (V.min(axis=0) + V.max(axis=0)) / 2
+            if np.hypot(*(laz_c[:2] - mesh_c[:2])) > 1000:       # mesh is in local (offset) coordinates
+                offset[:2] = laz_c[:2] - mesh_c[:2]
+            if abs(laz_c[2] - mesh_c[2]) > 200:
+                offset[2] = laz_c[2] - mesh_c[2]
+        V = V + offset
+
+        # --- keep triangles near the roof ---
+        minx, miny, maxx, maxy = bounds
+        tri = V[F[:, :3]]                                          # (n, 3 vertices, xyz)
+        tmin, tmax = tri.min(axis=1), tri.max(axis=1)              # keep any triangle that overlaps the area
+        keep = (tmax[:, 0] > minx - pad) & (tmin[:, 0] < maxx + pad) & (tmax[:, 1] > miny - pad) & (tmin[:, 1] < maxy + pad)
+        tri, uv, mats = tri[keep], VT[F[keep][:, 3:]], face_mat[keep]
+        if not len(tri):
+            raise ValueError("the mesh has no triangles near the roof")
+
+        # --- sample each triangle densely; color from its texture ---
+        area = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+        spacing = max(MESH_SAMPLE_M, np.sqrt(area.sum() * 2.5 / (MODEL_MAX_PTS * 2)))
+        n_per = np.maximum(1, np.ceil(area * 2.5 / spacing ** 2)).astype(np.int64)
+        rep = np.repeat(np.arange(len(tri)), n_per)
+        rng = np.random.default_rng(0)
+        a, b = rng.random(len(rep)), rng.random(len(rep))
+        flip = a + b > 1                                           # uniform points inside a triangle
+        a[flip], b[flip] = 1 - a[flip], 1 - b[flip]
+        w = np.column_stack((1 - a - b, a, b))
+        xyz = np.einsum("nk,nkd->nd", w, tri[rep])
+        uvs = np.einsum("nk,nkd->nd", w, uv[rep])
+        rgb = np.full((len(rep), 3), 0.6, dtype=np.float32)        # grey where there is no texture
+        for name, tex in textures.items():
+            m = mats[rep] == name
+            if m.any():
+                th, tw = tex.shape[:2]
+                px = np.clip((uvs[m, 0] % 1.0) * (tw - 1), 0, tw - 1).astype(np.int64)
+                py = np.clip((1 - uvs[m, 1] % 1.0) * (th - 1), 0, th - 1).astype(np.int64)
+                rgb[m] = tex[py, px]
+        # crop the samples too (big triangles, e.g. flat lawn, can reach far past the roof)
+        inside = (xyz[:, 0] > minx - pad) & (xyz[:, 0] < maxx + pad) & (xyz[:, 1] > miny - pad) & (xyz[:, 1] < maxy + pad)
+        xyz, rgb = xyz[inside], rgb[inside]
+
+        # --- refine the position against the point cloud (median nearest-neighbor shift) ---
+        if ref_xyz is not None and len(ref_xyz) > 100 and len(xyz) > 100:
+            from scipy.spatial import cKDTree
+            tree = cKDTree(ref_xyz)
+            sample = xyz[rng.choice(len(xyz), min(len(xyz), 50000), replace=False)]
+            total = np.zeros(3)
+            for max_d in (5.0, 2.0, 1.0, 0.5, 0.3, 0.3):
+                d, i = tree.query(sample + total, distance_upper_bound=max_d)
+                ok = np.isfinite(d)
+                if ok.sum() < 50:
+                    break
+                total += np.median(ref_xyz[i[ok]] - (sample[ok] + total), axis=0)
+            xyz = xyz + total
+            print(f"Textured mesh aligned to the point cloud (fine shift {np.round(total, 2).tolist()} m).")
+
+        print(f"Textured mesh: {len(tri):,} triangles near the roof, {len(textures)} texture(s), {len(xyz):,} samples.")
+        return xyz, rgb
+    except Exception as e:
+        print(f"WARNING: could not use the textured mesh ({e}) - using the point cloud instead.", file=sys.stderr)
+        return None, None
+
+
+def remove_trees(xyz, rgb, facet_records, ground_xyz):
+    """Hide trees in the 3D model: leaf-green samples above the roof planes (inside the roof
+    outline) or above TREE_MIN_HEIGHT_M (outside it) are flattened onto the roof plane /
+    ground and recolored with the facet's roof color / the lawn color.
+    `ground_xyz` (the LAZ points) gives the ground height. Returns (xyz, rgb, n_removed)."""
+    from scipy.ndimage import minimum_filter
+    xyz, rgb = xyz.copy(), rgb.copy()
+    s = rgb.sum(axis=1) + 1e-6
+    exg = (2 * rgb[:, 1] - rgb[:, 0] - rgb[:, 2]) / s          # excess green, normalized
+    green = exg > TREE_GREEN_INDEX
+
+    # Ground height: lowest LAZ point per 1 m cell, then the lowest within 5 m (gets under trees)
+    gx0, gy0 = ground_xyz[:, 0].min(), ground_xyz[:, 1].min()
+    nx = int(np.ceil(np.ptp(ground_xyz[:, 0]))) + 1
+    ny = int(np.ceil(np.ptp(ground_xyz[:, 1]))) + 1
+    gi = np.clip((ground_xyz[:, 0] - gx0).astype(np.int64), 0, nx - 1)
+    gj = np.clip((ground_xyz[:, 1] - gy0).astype(np.int64), 0, ny - 1)
+    grid = np.full(nx * ny, np.inf)
+    np.minimum.at(grid, gj * nx + gi, ground_xyz[:, 2])
+    grid = grid.reshape(ny, nx)
+    grid[~np.isfinite(grid)] = np.percentile(ground_xyz[:, 2], 5)
+    grid = minimum_filter(grid, size=5)
+    si = np.clip((xyz[:, 0] - gx0).astype(np.int64), 0, nx - 1)
+    sj = np.clip((xyz[:, 1] - gy0).astype(np.int64), 0, ny - 1)
+    ground = grid[sj, si]
+
+    on_roof = np.zeros(len(xyz), dtype=bool)
+    removed = np.zeros(len(xyz), dtype=bool)
+    for f in facet_records:
+        inside = shapely.contains_xy(f["poly"], xyz[:, 0], xyz[:, 1])
+        if not inside.any():
+            continue
+        on_roof |= inside
+        pz = plane_z(xyz[inside, 0], xyz[inside, 1], f["normal"], f["centroid"])
+        # leaves above the roof plane, or tucked under the eaves (anything green this high
+        # inside the roof outline is a branch: walls and roofing aren't leaf-green)
+        above = green[inside] & ((xyz[inside, 2] > pz + TREE_ROOF_CLEARANCE_M) |
+                                 (xyz[inside, 2] - ground[inside] > TREE_MIN_HEIGHT_M))
+        idx = np.flatnonzero(inside)
+        near_plane = np.abs(xyz[inside, 2] - pz) <= TREE_ROOF_CLEARANCE_M
+        roof_col = np.median(rgb[idx[near_plane & ~green[inside]]], axis=0) if (near_plane & ~green[inside]).any() \
+            else np.array([0.45, 0.45, 0.45])
+        hit = idx[above]
+        xyz[hit, 2] = pz[above]
+        rgb[hit] = roof_col
+        removed[hit] = True
+
+    tall = green & ~on_roof & (xyz[:, 2] - ground > TREE_MIN_HEIGHT_M)
+    low_green = green & ~on_roof & (xyz[:, 2] - ground < 0.3)
+    lawn_col = np.median(rgb[low_green], axis=0) if low_green.any() else np.array([0.35, 0.5, 0.3])
+    xyz[tall, 2] = ground[tall]
+    rgb[tall] = lawn_col
+    removed |= tall
+    return xyz, rgb, int(removed.sum())
+
+
+def view_axes(azim_deg, elev_deg):
+    """Unit vectors for a camera at compass bearing `azim_deg` (0 = N, 90 = E) from the
+    house and `elev_deg` above the horizon: (to_camera, screen_right, screen_up)."""
+    a, e = np.radians(azim_deg), np.radians(elev_deg)
+    c = np.array([np.sin(a) * np.cos(e), np.cos(a) * np.cos(e), np.sin(e)])
+    r = np.array([-np.cos(a), np.sin(a), 0.0])
+    u = np.cross(c, r)
+    return c, r, u
+
+
+def render_cloud(xyz, rgb, azim_deg, elev_deg, frame, px_size):
+    """Render points to an RGB image with a z-buffer: each pixel shows the point closest
+    to the camera, so walls and roofs hide what is behind them (unlike a 3D scatter plot).
+    `frame` = (sx_min, sx_max, sy_min, sy_max) in screen meters; `px_size` = meters/pixel."""
+    c, r, u = view_axes(azim_deg, elev_deg)
+    sx, sy, depth = xyz @ r, xyz @ u, xyz @ c
+    x0, x1, y0, y1 = frame
+    w = int(np.ceil((x1 - x0) / px_size)) + 2
+    h = int(np.ceil((y1 - y0) / px_size)) + 2
+    ix = np.floor((sx - x0) / px_size).astype(np.int64)
+    iy = np.floor((y1 - sy) / px_size).astype(np.int64)
+    # 2x2 splat per point fills the small gaps between points
+    ix = np.concatenate([ix, ix + 1, ix, ix + 1])
+    iy = np.concatenate([iy, iy, iy + 1, iy + 1])
+    d = np.tile(depth, 4)
+    col = np.tile(rgb, (4, 1))
+    ok = (ix >= 0) & (ix < w) & (iy >= 0) & (iy < h)
+    flat, d, col = iy[ok] * w + ix[ok], d[ok], col[ok]
+    order = np.lexsort((d, flat))                 # by pixel, then nearest to camera last
+    flat, col = flat[order], col[order]
+    last = np.r_[flat[1:] != flat[:-1], True]     # last entry per pixel = nearest point
+    img = np.ones((h * w, 3), dtype=np.float32)   # white background
+    img[flat[last]] = col[last]
+    img = img.reshape(h, w, 3)
+    # Fill pinholes: an empty pixel with at least 5 of 8 filled neighbors takes their average
+    # (open background has few filled neighbors, so it stays white)
+    # (two passes, so small clusters of 2-3 empty pixels are filled too)
+    filled = np.zeros(h * w, dtype=bool)
+    filled[flat[last]] = True
+    filled = filled.reshape(h, w)
+    for _ in range(2):
+        cnt = np.zeros((h, w), dtype=np.float32)
+        acc = np.zeros((h, w, 3), dtype=np.float32)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dx or dy:
+                    f = np.roll(np.roll(filled, dy, 0), dx, 1)
+                    cnt += f
+                    acc += np.roll(np.roll(img, dy, 0), dx, 1) * f[..., None]
+        hole = ~filled & (cnt >= 5)
+        img[hole] = acc[hole] / cnt[hole][:, None]
+        filled |= hole
+    return img, (x0, x0 + w * px_size, y1 - h * px_size, y1)
+
+
+def draw_model_view(ax, xyz, rgb, facet_records, azim_deg, elev_deg, title, labels=True):
+    """One rendered view of the point cloud with the measured facets outlined on top."""
+    c, r, u = view_axes(azim_deg, elev_deg)
+    sx, sy = xyz @ r, xyz @ u
+    lo_x, hi_x = np.percentile(sx, [0.2, 99.8])
+    lo_y, hi_y = np.percentile(sy, [0.2, 99.8])
+    span = max(hi_x - lo_x, hi_y - lo_y)
+    # pixel size ~ point spacing so the splats touch; capped to keep the PDF small
+    spacing = np.sqrt(max((hi_x - lo_x) * (hi_y - lo_y), 1.0) / max(len(xyz), 1))
+    px = max(spacing * 1.25, span / 1600)
+    img, ext = render_cloud(xyz, rgb, azim_deg, elev_deg, (lo_x, hi_x, lo_y, hi_y), px)
+    ax.imshow(img, extent=ext, origin="upper", interpolation="bilinear")
+    for f in facet_records:
+        v = np.asarray(f["verts_3d"], dtype=float)
+        n = np.asarray(f["normal"], dtype=float)
+        if n[2] < 0:
+            n = -n
+        facing = float(n @ c) > 0.05          # only outline faces the camera can see
+        p2 = np.column_stack((v @ r, v @ u))
+        ax.plot(p2[:, 0], p2[:, 1], color=f["color"] if facing else (0.4, 0.4, 0.4),
+                lw=1.6 if facing else 0.6, ls="-" if facing else ":", zorder=3)
+        if labels and facing:
+            cen = np.asarray(f["centroid"], dtype=float)
+            ax.text(cen @ r, cen @ u, f"{f['name']}\n{f['pitch_label']}", ha="center", va="center",
+                    fontsize=7, fontweight="bold", color=text_color_for_bg(f["color"]), zorder=5,
+                    bbox=dict(boxstyle="round,pad=0.2", facecolor=f["color"], edgecolor="white", alpha=0.9, lw=0.6))
+    ax.set_xlim(ext[0], ext[1])
+    ax.set_ylim(ext[2], ext[3])
+    ax.set_aspect("equal")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for sp in ax.spines.values():
+        sp.set_edgecolor("#D0D7DE")
+    ax.set_title(title, fontsize=9, fontweight="bold", color="#1B365D", pad=3)
 
 
 # ==========================================
@@ -693,7 +1306,8 @@ def write_edges_geojson(edges, crs, path):
         x2, y2 = tr.transform(e["p2"][0], e["p2"][1])
         feats.append({
             "type": "Feature",
-            "properties": {"type": e["type"], "length_ft": round(e["length_ft"], 2)},
+            "properties": {"structure": e.get("structure", ""), "type": e["type"],
+                           "length_ft": round(e["length_ft"], 2)},
             "geometry": {"type": "LineString",
                          "coordinates": [[x1, y1, e["p1"][2]], [x2, y2, e["p2"][2]]]},
         })
@@ -882,7 +1496,7 @@ def draw_metal_layout(ax, f, lay, scenario_title, cutlist):
             "Total (LF)": round(sum(lens), 1)}
 
 
-def install_layout_page(pdf, sc, facet_records, edges, roof_bounds, cutlist):
+def install_layout_page(pdf, sc, facet_records, edges, roof_bounds, cutlist, structure=""):
     """Plan-view installation layout (course / panel direction, trim locations) for one scenario."""
     lay = sc["layout"]
     style = lay["style"]
@@ -894,7 +1508,7 @@ def install_layout_page(pdf, sc, facet_records, edges, roof_bounds, cutlist):
     ax.text(0.07, 0.942, f"{sc['title'].upper()} INSTALLATION LAYOUT", color="white", fontsize=title_fs(f"{sc['title']} INSTALLATION LAYOUT", 46), fontweight="bold", va="center")
     sub = (f"Courses at {lay['exposure_in']} in exposure, {lay['stagger_in']} in stagger" if style == "shingle"
            else f"Panels run eave to ridge, {lay['panel_width_in']} in coverage")
-    ax.text(0.07, 0.918, sub + "  |  plan view, north up", color="#D0DCE8", fontsize=8.5, va="center")
+    ax.text(0.07, 0.918, (f"{structure}  |  " if structure else "") + sub + "  |  plan view, north up", color="#D0DCE8", fontsize=8.5, va="center")
 
     ax_l = fig.add_axes([0.05, 0.47, 0.90, 0.42])
     ax_l.set_aspect("equal", adjustable="box")
@@ -1023,6 +1637,9 @@ def load_geojson_facets(laz_crs):
             "poly": poly,
             "has_z": had_z and poly.has_z,
             "name": (feat.get("properties") or {}).get("name"),
+            # optional grouping: give faces of one building the same "structure" value
+            "structure": (feat.get("properties") or {}).get("structure")
+                         or (feat.get("properties") or {}).get("building"),
         })
     if not raw_facets:
         print("ERROR: no usable polygon features in GeoJSON.", file=sys.stderr)
@@ -1280,35 +1897,57 @@ def build_estimate(key, sc, q):
             "subtotal": subtotal, "op": op, "total": total, "order_txt": order_txt}
 
 
-def main():
-    check_inputs()
+def group_structures(raw_facets):
+    """Split facets into structures: [(name, [raw facets])], largest first.
+    Faces with a "structure" property are grouped by it; the rest by distance (faces within
+    STRUCTURE_GAP_M of each other, directly or through other faces, are one structure)."""
+    if not SPLIT_STRUCTURES:
+        return [("", raw_facets)]
+    named, loose = {}, []
+    for rf in raw_facets:
+        key = rf.get("structure")
+        if key not in (None, ""):
+            named.setdefault(str(key), []).append(rf)
+        else:
+            loose.append(rf)
+    # union-find over the faces without a structure property
+    parent = list(range(len(loose)))
+    def root(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+    for a in range(len(loose)):
+        for b in range(a + 1, len(loose)):
+            if loose[a]["poly"].distance(loose[b]["poly"]) <= STRUCTURE_GAP_M:
+                parent[root(a)] = root(b)
+    clusters = {}
+    for a, rf in enumerate(loose):
+        clusters.setdefault(root(a), []).append(rf)
+    groups = [(k, v) for k, v in named.items()] + [(None, v) for v in clusters.values()]
+    groups.sort(key=lambda g: sum(rf["poly"].area for rf in g[1]), reverse=True)
+    if len(groups) == 1 and groups[0][0] is None:
+        return [("", groups[0][1])]
+    out, auto_i = [], 0
+    for key, facets in groups:
+        if key is None:
+            key = STRUCTURE_NAMES[auto_i] if auto_i < len(STRUCTURE_NAMES) else f"Structure {auto_i + 1}"
+            auto_i += 1
+        if FACET_SOURCE == "auto":   # auto-detected faces: number them within each structure
+            facets = [dict(rf, name=f"F{k + 1}") for k, rf in enumerate(facets)]
+        out.append((key, facets))
+    return out
 
-    # ---- 1. CRS, GeoJSON, point cloud ----
-    print("Reading CRS and GeoJSON...")
-    laz_crs = read_crs()
-    print("Detected CRS:", laz_crs)
 
-    if FACET_SOURCE == "auto":
-        raw_facets, pts = auto_facets(laz_crs)
-    else:
-        raw_facets, pts = load_geojson_facets(laz_crs), None
-
+def analyze_structure(sname, raw_facets, pts, laz_crs):
+    """Plane fits, QA, edges, quantities and estimates for one structure's facets."""
     roof_bounds = (
         min(f["poly"].bounds[0] for f in raw_facets),
         min(f["poly"].bounds[1] for f in raw_facets),
         max(f["poly"].bounds[2] for f in raw_facets),
         max(f["poly"].bounds[3] for f in raw_facets),
     )
-
-    if pts is None:
-        print("Reading point cloud near roof...")
-        pts = read_points(roof_bounds, POINT_PAD_M)
-    else:  # auto mode already read the points; keep only those near the detected roof
-        pts = crop_xy(pts, roof_bounds, POINT_PAD_M)
-    if len(pts) == 0:
-        print("ERROR: no points found near the roof - check that the GeoJSON and LAZ share a CRS.", file=sys.stderr)
-        sys.exit(1)
-    print(f"Loaded {len(pts):,} points.")
+    pts = crop_xy(pts, roof_bounds, POINT_PAD_M)
     ground_z = np.percentile(pts[:, 2], 5)
 
     # ---- 2. Facets: plane fit + QA ----
@@ -1388,12 +2027,12 @@ def main():
 
     flagged = [f["name"] for f in facet_records if f["qa"] != "OK"]
     if flagged:
-        print(f"WARNING: {len(flagged)} facet(s) flagged for QA: {', '.join(flagged)}", file=sys.stderr)
+        print(f"WARNING: {sname or 'Roof'}: {len(flagged)} facet(s) flagged for QA: {', '.join(flagged)}", file=sys.stderr)
 
     ortho_img, ortho_extent = load_cropped_ortho(ORTHO_PATH, roof_bounds, buffer_m=ORTHO_BUFFER_M)
 
     # ---- 3. Edges ----
-    print("Classifying edges...")
+    print(f"{sname or 'Roof'}: classifying edges...")
     edges = classify_edges(facet_records, pts)
     edge_df = pd.DataFrame(edges, columns=["type", "p1", "p2", "length_ft"])
 
@@ -1407,8 +2046,6 @@ def main():
         "x1": e["p1"][0], "y1": e["p1"][1], "z1": e["p1"][2],
         "x2": e["p2"][0], "y2": e["p2"][1], "z2": e["p2"][2],
     } for e in edges])
-    edge_export.to_csv(OUT_EDGES_CSV, index=False)
-    write_edges_geojson(edges, laz_crs, OUT_EDGES_GEOJSON)
 
     # ---- 4. Facet table + totals ----
     df_facets = pd.DataFrame([{
@@ -1425,7 +2062,6 @@ def main():
         "Plane Source": f["plane_src"],
         "QA": f["qa"],
     } for f in facet_records])
-    df_facets.to_csv(OUT_CSV, index=False)
 
     num_faces = len(facet_records)
     total_sqft = df_facets["True Area (sf)"].sum()
@@ -1459,46 +2095,85 @@ def main():
         est_records.append({"Scenario": e["title"], "Line Item": "Subtotal", "Line Total": round(e["subtotal"], 2)})
         est_records.append({"Scenario": e["title"], "Line Item": "Overhead & Profit", "Line Total": round(e["op"], 2)})
         est_records.append({"Scenario": e["title"], "Line Item": "ESTIMATED TOTAL", "Line Total": round(e["total"], 2)})
-    pd.DataFrame(est_records).to_csv(OUT_ESTIMATE_CSV, index=False)
 
-    # ---- 6. PDF ----
-    cutlist = []
-    with PdfPages(OUT_PDF) as pdf:
-        # PAGE 1: header, KPIs, site map, costs
-        fig = plt.figure(figsize=(8.5, 11))
-        ax = fig.add_axes([0, 0, 1, 1])
-        ax.axis("off")
+    return dict(
+        sname=sname, roof_bounds=roof_bounds, facet_records=facet_records, flagged=flagged,
+        ortho_img=ortho_img, ortho_extent=ortho_extent, edges=edges, edge_summary=edge_summary,
+        edge_export=edge_export, df_facets=df_facets, num_faces=num_faces, total_sqft=total_sqft,
+        total_squares=total_squares, steep_squares=steep_squares, rel_max_height_ft=rel_max_height_ft,
+        roof_rise_ft=roof_rise_ft, predominant_pitch=predominant_pitch, ridge_hip_lf=ridge_hip_lf,
+        eave_rake_lf=eave_rake_lf, estimates=estimates, est_records=est_records,
+    )
 
-        ax.add_patch(FancyBboxPatch((0.05, 0.905), 0.90, 0.06, boxstyle="round,pad=0.01", facecolor="#1B365D", edgecolor="none"))
-        ax.text(0.07, 0.942, PROJECT_NAME.upper(), color="white", fontsize=15, fontweight="bold", va="center")
-        ax.text(0.07, 0.918, f"Generated: {date.today().strftime('%B %d, %Y')}  |  Source: WebODM Point Cloud & Roof Planes", color="#D0DCE8", fontsize=8.5, va="center")
-        hdr_step = min(0.019, 0.045 / max(len(estimates), 1))
-        for i, e in enumerate(estimates):
-            y_hdr = 0.9565 - i * hdr_step
-            ax.text(0.93, y_hdr, f"{e['title']}:  ${e['total']:,.0f}", color="#7FE5A3", fontsize=10.5 if len(estimates) <= 2 else 8.5, fontweight="bold", ha="right", va="center")
 
-        kpis = [
-            ("TOTAL TRUE AREA", f"{total_sqft:,.0f} sq ft", f"{total_squares:.2f} Squares"),
-            ("STEEP AREA", f"{steep_squares:.2f} sq", f"Pitch >= {STEEP_PITCH}/12"),
-            ("ROOF FACES", f"{num_faces} Facets", f"Main Pitch: {predominant_pitch}"),
-            ("MAX REL. HEIGHT", f"{rel_max_height_ft:.1f} ft", f"Roof Rise: {roof_rise_ft:.1f} ft")
-        ]
-        for i, (title, val, sub) in enumerate(kpis):
-            x0 = 0.05 + i * 0.23
-            ax.add_patch(FancyBboxPatch((x0, 0.805), 0.21, 0.08, boxstyle="round,pad=0.008", facecolor="#F4F6F9", edgecolor="#D0D7DE"))
-            ax.text(x0 + 0.012, 0.868, title, fontsize=7.5, color="#555555", fontweight="bold")
-            ax.text(x0 + 0.012, 0.838, val, fontsize=12.5, color="#1B365D", fontweight="bold")
-            ax.text(x0 + 0.012, 0.815, sub, fontsize=7.5, color="#666666")
+def structure_page_count(S):
+    return 3 + (1 if MODEL_PAGE else 0) + 2 * len(S["estimates"])
 
-        ax_map = fig.add_axes([0.05, 0.455, 0.90, 0.315])
-        ax_map.set_xlim(roof_bounds[0] - SITE_MAP_BUFFER_M, roof_bounds[2] + SITE_MAP_BUFFER_M)
-        ax_map.set_ylim(roof_bounds[1] - SITE_MAP_BUFFER_M, roof_bounds[3] + SITE_MAP_BUFFER_M)
-        ax_map.set_aspect("equal", adjustable="box")
 
-        if laz_crs is not None:
+def structure_pages(pdf, S, page0, photo_note, other_polys, laz_crs, cutlist):
+    """The full report for one structure (summary, imagery & edges, facets, 3D model, and an
+    estimate + install layout per scenario), starting at PDF page `page0`."""
+    sname = S["sname"]
+    report_title = f"{PROJECT_NAME} — {sname}" if sname else PROJECT_NAME
+    sfx = f" — {sname}" if sname else ""
+    roof_bounds, facet_records, flagged = S["roof_bounds"], S["facet_records"], S["flagged"]
+    ortho_img, ortho_extent, edges = S["ortho_img"], S["ortho_extent"], S["edges"]
+    edge_summary, df_facets, num_faces = S["edge_summary"], S["df_facets"], S["num_faces"]
+    total_sqft, total_squares, steep_squares = S["total_sqft"], S["total_squares"], S["steep_squares"]
+    rel_max_height_ft, roof_rise_ft = S["rel_max_height_ft"], S["roof_rise_ft"]
+    predominant_pitch, estimates = S["predominant_pitch"], S["estimates"]
+    ridge_hip_lf, eave_rake_lf = S["ridge_hip_lf"], S["eave_rake_lf"]
+
+    # PAGE 1: header, KPIs, site map, costs
+    fig = plt.figure(figsize=(8.5, 11))
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.axis("off")
+
+    ax.add_patch(FancyBboxPatch((0.05, 0.905), 0.90, 0.06, boxstyle="round,pad=0.01", facecolor="#1B365D", edgecolor="none"))
+    ax.text(0.07, 0.942, report_title.upper(), color="white", fontsize=title_fs(report_title, 30), fontweight="bold", va="center")
+    ax.text(0.07, 0.918, f"Generated: {date.today().strftime('%B %d, %Y')}  |  Source: WebODM Point Cloud & Roof Planes", color="#D0DCE8", fontsize=8.5, va="center")
+    hdr_step = min(0.019, 0.045 / max(len(estimates), 1))
+    for i, e in enumerate(estimates):
+        y_hdr = 0.9565 - i * hdr_step
+        ax.text(0.93, y_hdr, f"{e['title']}:  ${e['total']:,.0f}", color="#7FE5A3", fontsize=10.5 if len(estimates) <= 2 else 8.5, fontweight="bold", ha="right", va="center")
+
+    kpis = [
+        ("TOTAL TRUE AREA", f"{total_sqft:,.0f} sq ft", f"{total_squares:.2f} Squares"),
+        ("STEEP AREA", f"{steep_squares:.2f} sq", f"Pitch >= {STEEP_PITCH}/12"),
+        ("ROOF FACES", f"{num_faces} Facets", f"Main Pitch: {predominant_pitch}"),
+        ("MAX REL. HEIGHT", f"{rel_max_height_ft:.1f} ft", f"Roof Rise: {roof_rise_ft:.1f} ft")
+    ]
+    for i, (title, val, sub) in enumerate(kpis):
+        x0 = 0.05 + i * 0.23
+        ax.add_patch(FancyBboxPatch((x0, 0.805), 0.21, 0.08, boxstyle="round,pad=0.008", facecolor="#F4F6F9", edgecolor="#D0D7DE"))
+        ax.text(x0 + 0.012, 0.868, title, fontsize=7.5, color="#555555", fontweight="bold")
+        ax.text(x0 + 0.012, 0.838, val, fontsize=12.5, color="#1B365D", fontweight="bold")
+        ax.text(x0 + 0.012, 0.815, sub, fontsize=7.5, color="#666666")
+
+    ax_map = fig.add_axes([0.05, 0.455, 0.90, 0.315])
+    ax_map.set_xlim(roof_bounds[0] - SITE_MAP_BUFFER_M, roof_bounds[2] + SITE_MAP_BUFFER_M)
+    ax_map.set_ylim(roof_bounds[1] - SITE_MAP_BUFFER_M, roof_bounds[3] + SITE_MAP_BUFFER_M)
+    ax_map.set_aspect("equal", adjustable="box")
+
+    map_bounds = (roof_bounds[0] - SITE_MAP_BUFFER_M, roof_bounds[1] - SITE_MAP_BUFFER_M,
+                  roof_bounds[2] + SITE_MAP_BUFFER_M, roof_bounds[3] + SITE_MAP_BUFFER_M)
+    background = "STREET MAP"
+    if laz_crs is not None:
+        crs_epsg = laz_crs.to_epsg() if hasattr(laz_crs, "to_epsg") else None
+        crs_for_cx = f"EPSG:{crs_epsg}" if crs_epsg else laz_crs.to_wkt()
+        aerial_img, aerial_ext = load_aerial(map_bounds, laz_crs)
+        if aerial_img is not None and not isinstance(aerial_img, str):
+            ax_map.imshow(aerial_img, extent=aerial_ext, origin="upper", zorder=0)
+            background = AERIAL_LABEL.upper()
+        elif isinstance(aerial_img, str):   # tile URL
             try:
-                crs_epsg = laz_crs.to_epsg() if hasattr(laz_crs, "to_epsg") else None
-                crs_for_cx = f"EPSG:{crs_epsg}" if crs_epsg else laz_crs.to_wkt()
+                cx.add_basemap(ax_map, crs=crs_for_cx, source=AERIAL_SOURCE, reset_extent=False,
+                               attribution=AERIAL_CREDIT or False, attribution_size=5.5, zorder=0)
+                background = AERIAL_LABEL.upper()
+            except Exception as e:
+                print(f"WARNING: aerial tiles failed to load ({e}) - using the street map instead.", file=sys.stderr)
+        if background == "STREET MAP":
+            try:
                 cx.add_basemap(
                     ax_map,
                     crs=crs_for_cx,
@@ -1510,293 +2185,526 @@ def main():
                 )
             except Exception as e:
                 print(f"WARNING: basemap failed to load: {e}", file=sys.stderr)
+        elif AERIAL_CREDIT and not isinstance(aerial_img, str):
+            ax_map.text(0.005, 0.005, AERIAL_CREDIT, transform=ax_map.transAxes, fontsize=5.5,
+                        color="black", backgroundcolor=(1, 1, 1, 0.7), va="bottom", ha="left", zorder=5)
 
-        ortho_wide, ortho_wide_ext = load_cropped_ortho(ORTHO_PATH, roof_bounds, buffer_m=20.0)
-        if ortho_wide is not None:
-            ax_map.imshow(ortho_wide, extent=ortho_wide_ext, origin="upper", zorder=1)
+    ortho_wide, ortho_wide_ext = load_cropped_ortho(ORTHO_PATH, roof_bounds, buffer_m=20.0)
+    if ortho_wide is not None:
+        ax_map.imshow(ortho_wide, extent=ortho_wide_ext, origin="upper", zorder=1)
 
-        for f in facet_records:
-            x, y = f["poly"].exterior.xy
-            ax_map.add_patch(MplPolygon(
-                np.column_stack((x, y)), closed=True,
-                facecolor=f["color"], edgecolor="white", alpha=0.25, lw=0.8, zorder=2
-            ))
+    for f in facet_records:
+        x, y = f["poly"].exterior.xy
+        ax_map.add_patch(MplPolygon(
+            np.column_stack((x, y)), closed=True,
+            facecolor=f["color"], edgecolor="white", alpha=0.25, lw=0.8, zorder=2
+        ))
+    for poly in other_polys:          # the site's other structures, for context
+        x, y = poly.exterior.xy
+        ax_map.plot(x, y, color="white", lw=0.9, ls="--", alpha=0.9, zorder=2)
 
-        ax_map.set_title("SITE CONTEXT MAP (STREET MAP + DRONE ORTHOPHOTO)", fontsize=9.5, fontweight="bold", color="#1B365D", pad=4)
-        ax_map.set_xticks([])
-        ax_map.set_yticks([])
+    ax_map.set_title(f"SITE CONTEXT MAP ({background} + DRONE ORTHOPHOTO)", fontsize=9.5, fontweight="bold", color="#1B365D", pad=4)
+    ax_map.set_xticks([])
+    ax_map.set_yticks([])
 
-        def style_header_row(tbl, ncols_left=None):
-            for (r, c), cell in tbl.get_celld().items():
-                if r == 0:
-                    cell.set_facecolor("#1B365D")
-                    cell.set_text_props(color="white", fontweight="bold")
+    def style_header_row(tbl, ncols_left=None):
+        for (r, c), cell in tbl.get_celld().items():
+            if r == 0:
+                cell.set_facecolor("#1B365D")
+                cell.set_text_props(color="white", fontweight="bold")
 
-        ax.text(0.05, 0.425, "SCENARIO COMPARISON", fontsize=10, fontweight="bold", color="#1B365D")
-        cmp_bottom = 0.415 - 0.03 * (len(estimates) + 1)
-        cmp_rows = [[e["title"], e["order_txt"], f"${e['subtotal']:,.0f}", f"${e['op']:,.0f}",
-                     f"${e['total']:,.0f}", f"${e['total'] / total_sqft:,.2f}"] for e in estimates]
-        t_cmp = ax.table(
-            cellText=cmp_rows,
-            colLabels=["Scenario", "Material Order", "Subtotal", "O&P", "Total", "$ / sq ft"],
-            cellLoc="center",
-            colWidths=[0.34, 0.22, 0.12, 0.10, 0.12, 0.10],
-            bbox=[0.05, cmp_bottom, 0.90, 0.03 * (len(estimates) + 1)]
+    ax.text(0.05, 0.425, "SCENARIO COMPARISON", fontsize=10, fontweight="bold", color="#1B365D")
+    cmp_bottom = 0.415 - 0.03 * (len(estimates) + 1)
+    cmp_rows = [[e["title"], e["order_txt"], f"${e['subtotal']:,.0f}", f"${e['op']:,.0f}",
+                 f"${e['total']:,.0f}", f"${e['total'] / total_sqft:,.2f}"] for e in estimates]
+    t_cmp = ax.table(
+        cellText=cmp_rows,
+        colLabels=["Scenario", "Material Order", "Subtotal", "O&P", "Total", "$ / sq ft"],
+        cellLoc="center",
+        colWidths=[0.34, 0.22, 0.12, 0.10, 0.12, 0.10],
+        bbox=[0.05, cmp_bottom, 0.90, 0.03 * (len(estimates) + 1)]
+    )
+    t_cmp.auto_set_font_size(False)
+    t_cmp.set_fontsize(8.6)
+    style_header_row(t_cmp)
+    lowest = min(range(len(estimates)), key=lambda i: estimates[i]["total"])
+    for (r, c), cell in t_cmp.get_celld().items():
+        if r == lowest + 1 and c == 4:
+            cell.set_facecolor("#E6F4EA")
+            cell.set_text_props(fontweight="bold", color="#137333")
+        if c == 0 and r > 0:
+            cell.set_text_props(ha="left", fontweight="bold")
+
+    ax.text(0.05, cmp_bottom - 0.03, "KEY QUANTITIES", fontsize=10, fontweight="bold", color="#1B365D")
+    t_qty = ax.table(
+        cellText=[[f"{edge_summary['Ridge']['length_ft']:,.0f} LF", f"{edge_summary['Hip']['length_ft']:,.0f} LF",
+                   f"{edge_summary['Valley']['length_ft']:,.0f} LF", f"{edge_summary['Eave']['length_ft']:,.0f} LF",
+                   f"{edge_summary['Rake']['length_ft']:,.0f} LF", f"{steep_squares:.2f} sq"]],
+        colLabels=["Ridge", "Hip", "Valley", "Eave", "Rake", f"Steep (>={STEEP_PITCH}/12)"],
+        cellLoc="center",
+        bbox=[0.05, cmp_bottom - 0.115, 0.90, 0.07]
+    )
+    t_qty.auto_set_font_size(False)
+    t_qty.set_fontsize(8.6)
+    style_header_row(t_qty)
+
+    first_est_page = page0 + (4 if MODEL_PAGE else 3)
+    last_page = first_est_page - 1 + 2 * len(estimates)
+    model_note = f" 3D model: page {page0 + 3}." if MODEL_PAGE else ""
+    model_note += photo_note
+    ax.text(0.05, cmp_bottom - 0.145, f"Per scenario: itemized estimate + installation layout, pages {first_est_page}-{last_page}.{model_note}", fontsize=8.5, color="#333333")
+    if flagged:
+        ax.text(0.05, cmp_bottom - 0.170, f"QA: {len(flagged)} facet(s) flagged - see page {page0 + 2}.", fontsize=8.5, color="#B3261E", fontweight="bold")
+
+    ax.text(0.05, 0.052, textwrap.fill(DISCLAIMER, 125), fontsize=7.2, color="#666666", style="italic", va="bottom")
+    ax.text(0.05, 0.030, "Prices and allowance lines are placeholders; step flashing is not auto-detected. Edit SCENARIOS / ALLOWANCES in the config block.", fontsize=7.2, color="#666666", style="italic")
+    pdf.savefig(fig, dpi=200)
+    plt.close(fig)
+
+    # PAGE 2: plain ortho, edge map, linear measurements
+    fig = plt.figure(figsize=(8.5, 11))
+    fig.suptitle("Roof Imagery & Edge Classification" + sfx, fontsize=14, fontweight="bold", color="#1B365D", y=0.965)
+
+    ax_plain = fig.add_axes([0.05, 0.53, 0.90, 0.38])
+    if ortho_img is not None:
+        ax_plain.imshow(ortho_img, extent=ortho_extent, origin="upper")
+        ax_plain.set_xlim(ortho_extent[0], ortho_extent[1])
+        ax_plain.set_ylim(ortho_extent[2], ortho_extent[3])
+    else:
+        ax_plain.text(0.5, 0.5, "Orthophoto not found", ha="center", va="center", fontsize=11, color="#666666")
+    ax_plain.set_aspect("equal", adjustable="box")
+    ax_plain.set_title("High-Resolution Drone Orthophoto (Unmarked)", fontsize=10.5, fontweight="bold", color="#1B365D")
+    ax_plain.axis("off")
+
+    ax2d = fig.add_axes([0.05, 0.11, 0.55, 0.36])
+    if ortho_img is not None:
+        ax2d.imshow(ortho_img, extent=ortho_extent, origin="upper", zorder=0)
+        poly_alpha = 0.22
+        map_w = ortho_extent[1] - ortho_extent[0]
+        map_h = ortho_extent[3] - ortho_extent[2]
+    else:
+        poly_alpha = 0.45
+        map_w = max(roof_bounds[2] - roof_bounds[0], 1.0)
+        map_h = max(roof_bounds[3] - roof_bounds[1], 1.0)
+
+    for f in facet_records:
+        x, y = f["poly"].exterior.xy
+        ax2d.add_patch(MplPolygon(
+            np.column_stack((x, y)), closed=True,
+            facecolor=f["color"], edgecolor="white", alpha=poly_alpha, lw=0.7, zorder=1
+        ))
+
+    plotted_labels = set()
+    for e in edges:
+        lbl = e["type"] if e["type"] not in plotted_labels else None
+        plotted_labels.add(e["type"])
+        ax2d.plot([e["p1"][0], e["p2"][0]], [e["p1"][1], e["p2"][1]], color="black", lw=3.2, alpha=0.65, zorder=2)
+        ax2d.plot([e["p1"][0], e["p2"][0]], [e["p1"][1], e["p2"][1]], color=EDGE_COLORS[e["type"]], lw=1.8, label=lbl, zorder=3)
+
+    for ls in compute_non_overlapping_labels(facet_records, map_w, map_h):
+        if np.hypot(ls["x"] - ls["orig_x"], ls["y"] - ls["orig_y"]) > map_w * 0.02:
+            ax2d.plot([ls["orig_x"], ls["x"]], [ls["orig_y"], ls["y"]], color="white", lw=1.1, alpha=0.85, zorder=4)
+            ax2d.plot([ls["orig_x"], ls["x"]], [ls["orig_y"], ls["y"]], color="black", lw=0.5, alpha=0.85, zorder=4)
+        ax2d.text(
+            ls["x"], ls["y"], ls["text"],
+            ha="center", va="center", fontsize=ls["fontsize"], fontweight="bold",
+            color=text_color_for_bg(ls["color"]), zorder=5,
+            bbox=dict(boxstyle="round,pad=0.2", facecolor=ls["color"], edgecolor="white", alpha=0.92, lw=0.7)
         )
-        t_cmp.auto_set_font_size(False)
-        t_cmp.set_fontsize(8.6)
-        style_header_row(t_cmp)
-        lowest = min(range(len(estimates)), key=lambda i: estimates[i]["total"])
-        for (r, c), cell in t_cmp.get_celld().items():
-            if r == lowest + 1 and c == 4:
+
+    if ortho_extent is not None:
+        ax2d.set_xlim(ortho_extent[0], ortho_extent[1])
+        ax2d.set_ylim(ortho_extent[2], ortho_extent[3])
+    else:
+        ax2d.autoscale()
+    ax2d.set_aspect("equal", adjustable="box")
+    ax2d.set_title("Edge & Facet Classification Map", fontsize=10, fontweight="bold", color="#1B365D")
+    if plotted_labels:
+        ax2d.legend(
+            loc="upper center", bbox_to_anchor=(0.5, -0.03),
+            ncol=max(1, min(len(plotted_labels), 5)), fontsize=7.5, frameon=True, facecolor="#F8FAFC"
+        )
+    ax2d.axis("off")
+
+    ax_lin = fig.add_axes([0.62, 0.11, 0.33, 0.36])
+    ax_lin.axis("off")
+    ax_lin.text(0.5, 0.96, "LINEAR MEASUREMENTS", ha="center", va="top", fontsize=10, fontweight="bold", color="#1B365D")
+
+    edge_tbl_rows = [[et, str(edge_summary[et]["count"]), f"{edge_summary[et]['length_ft']:,.1f} LF"] for et in ["Ridge", "Valley", "Hip", "Eave", "Rake"]]
+    t_lin = ax_lin.table(
+        cellText=edge_tbl_rows,
+        colLabels=["Edge Type", "Count", "3D Length"],
+        cellLoc="center",
+        bbox=[0.0, 0.25, 1.0, 0.62]
+    )
+    t_lin.auto_set_font_size(False)
+    t_lin.set_fontsize(8.8)
+    for (r, c), cell in t_lin.get_celld().items():
+        if r == 0:
+            cell.set_facecolor("#1B365D")
+            cell.set_text_props(color="white", fontweight="bold")
+        else:
+            if c == 0:
+                cell.set_facecolor(EDGE_COLORS[edge_tbl_rows[r - 1][0]])
+                cell.set_text_props(color="black", fontweight="bold")
+            elif r % 2 == 0:
+                cell.set_facecolor("#F4F6F9")
+
+    ax_lin.text(
+        0.5, 0.16,
+        f"Total Perimeter: {eave_rake_lf:,.1f} LF\nRidge + Hip: {ridge_hip_lf:,.1f} LF",
+        ha="center", va="top", fontsize=8.5, fontweight="bold", color="#333333",
+        bbox=dict(boxstyle="round,pad=0.4", facecolor="#F4F6F9", edgecolor="#D0D7DE")
+    )
+
+    pdf.savefig(fig, dpi=200)
+    plt.close(fig)
+
+    # PAGE 3: facet schedule + 3D model
+    fig = plt.figure(figsize=(8.5, 11))
+    fig.suptitle("Facet Schedule & 3D Roof Visualization" + sfx, fontsize=14, fontweight="bold", color="#1B365D", y=0.965)
+
+    ax_ftbl = fig.add_axes([0.05, 0.49, 0.90, 0.42])
+    ax_ftbl.axis("off")
+    qa_note = f"{len(flagged)} FLAGGED" if flagged else "ALL PASS QA"
+    ax_ftbl.text(
+        0.0, 1.01,
+        f"ALL ROOF FACETS ({num_faces} TOTAL, {qa_note}) — COLORS MATCH EDGE MAP & 3D MODEL",
+        fontsize=9.0, fontweight="bold", color="#1B365D"
+    )
+
+    show_cols = ["Facet", "Pitch", "Slope (°)", "Planar (sf)", "True Area (sf)", "Squares", "Points", "RMSE (m)", "QA"]
+    df_show = df_facets[show_cols].copy()
+    df_show["RMSE (m)"] = df_show["RMSE (m)"].map(lambda v: "-" if pd.isna(v) else f"{v:.3f}")
+
+    tbl_h = min(0.96, max(0.28, (num_faces + 1) * 0.07))
+    t_fac = ax_ftbl.table(
+        cellText=df_show.values,
+        colLabels=["Facet", "Pitch", "Slope (°)", "Planar sf", "True sf", "Squares", "Points", "RMSE (m)", "QA"],
+        cellLoc="center",
+        colWidths=FACET_COL_WIDTHS,
+        bbox=[0.0, 0.98 - tbl_h, 1.0, tbl_h]
+    )
+    t_fac.auto_set_font_size(False)
+    t_fac.set_fontsize(7.8)
+    for (r, c), cell in t_fac.get_celld().items():
+        if r == 0:
+            cell.set_facecolor("#1B365D")
+            cell.set_text_props(color="white", fontweight="bold")
+        else:
+            rec = facet_records[r - 1]
+            if c == 0:
+                cell.set_facecolor(rec["color"])
+                cell.set_text_props(color=text_color_for_bg(rec["color"]), fontweight="bold")
+            elif c == len(show_cols) - 1 and rec["qa"] != "OK":
+                cell.set_facecolor("#FDE2E1")
+                cell.set_text_props(color="#B3261E", fontweight="bold")
+            elif r % 2 == 0:
+                cell.set_facecolor("#F4F6F9")
+
+    axes_w_pt = 0.90 * 8.5 * 72  # facet table axes width in points
+    for (r, c), cell in t_fac.get_celld().items():
+        if r > 0 and c in (0, len(show_cols) - 1):
+            txt = facet_records[r - 1]["name"] if c == 0 else facet_records[r - 1]["qa"]
+            cell.set_fontsize(min(7.8, 0.92 * FACET_COL_WIDTHS[c] * axes_w_pt / (0.62 * max(len(txt), 1))))
+
+    ax3d = fig.add_axes([0.05, 0.04, 0.90, 0.42], projection="3d")
+    xs, ys, zs = [], [], []
+    for f in facet_records:
+        verts = f["verts_3d"]
+        xs.extend([v[0] for v in verts])
+        ys.extend([v[1] for v in verts])
+        zs.extend([v[2] for v in verts])
+        poly3d = Poly3DCollection([verts], alpha=0.88, edgecolor="black", linewidths=0.8)
+        poly3d.set_facecolor(f["color"])
+        ax3d.add_collection3d(poly3d)
+
+    xr = max(max(xs) - min(xs), 1.0)
+    yr = max(max(ys) - min(ys), 1.0)
+    zr = max(max(zs) - min(zs), 1.0)
+    ax3d.set_xlim(min(xs), max(xs))
+    ax3d.set_ylim(min(ys), max(ys))
+    ax3d.set_zlim(min(zs) - 1, max(zs) + 1)
+    ax3d.set_box_aspect((xr, yr, zr * 1.5))
+    ax3d.view_init(elev=32, azim=-45)
+    ax3d.set_title("3D Roof Facet Model (Color-Matched to Facet Schedule)", fontsize=10.5, fontweight="bold", color="#1B365D")
+    ax3d.set_xticklabels([])
+    ax3d.set_yticklabels([])
+    ax3d.set_zlabel("Elevation (m)", fontsize=8)
+
+    pdf.savefig(fig, dpi=200)
+    plt.close(fig)
+
+    # PAGE 4 (optional): true-color 3D model from the drone point cloud
+    if MODEL_PAGE:
+        print(f"{sname or 'Roof'}: rendering 3D model page...")
+        m_xyz, m_rgb = read_colored_points(roof_bounds, MODEL_PAD_M)
+        cloud_xyz = m_xyz                              # ground reference for tree removal
+        model_src = f"True-color point cloud ({len(m_xyz):,} points)"
+        mesh_xyz, mesh_rgb = (load_textured_mesh(MESH_PATH, roof_bounds, MODEL_PAD_M, ref_xyz=m_xyz)
+                              if USE_TEXTURED_MESH else (None, None))
+        if mesh_xyz is not None:
+            m_xyz, m_rgb = mesh_xyz, mesh_rgb
+            model_src = "WebODM textured 3D model"
+        if len(m_xyz) == 0:
+            print("WARNING: no points for the 3D model page - skipping its images.", file=sys.stderr)
+        if len(m_xyz) > MODEL_MAX_PTS:
+            keep = np.random.default_rng(0).choice(len(m_xyz), MODEL_MAX_PTS, replace=False)
+            m_xyz = m_xyz[keep]
+            m_rgb = m_rgb[keep] if m_rgb is not None else None
+        if REMOVE_TREES and len(m_xyz):
+            if m_rgb is None:
+                print("NOTE: the point cloud has no color, so trees can't be found - not removed.")
+            else:
+                m_xyz, m_rgb, n_trees = remove_trees(m_xyz, m_rgb, facet_records, cloud_xyz)
+                print(f"Tree removal: {n_trees:,} of {len(m_xyz):,} samples flattened/recolored.")
+                if n_trees:
+                    model_src += ", trees removed"
+        if len(m_xyz) and m_rgb is None:   # no color in the cloud: shade by height instead
+            zz = m_xyz[:, 2]
+            m_rgb = plt.get_cmap("terrain")(np.clip((zz - zz.min()) / max(np.ptp(zz), 0.1), 0, 1) * 0.85)[:, :3]
+
+        fig = plt.figure(figsize=(8.5, 11))
+        fig.suptitle("3D Model — Drone Survey" + sfx, fontsize=14, fontweight="bold", color="#1B365D", y=0.965)
+        fig.text(0.5, 0.935, f"{model_src}. Outlines are the measured roof "
+                 f"facets, labeled with name and pitch; dotted = facing away from the camera.",
+                 ha="center", fontsize=8, color="#555555")
+        if len(m_xyz):
+            draw_model_view(fig.add_axes([0.05, 0.50, 0.90, 0.42]), m_xyz, m_rgb, facet_records,
+                            225, MODEL_ELEV_DEG, "VIEW FROM SOUTHWEST")
+            small = [(0, "FROM NORTH"), (90, "FROM EAST"), (180, "FROM SOUTH"), (270, "FROM WEST")]
+            for k, (az, name) in enumerate(small):
+                ax_v = fig.add_axes([0.05 + (k % 2) * 0.46, 0.255 - (k // 2) * 0.235, 0.44, 0.215])
+                draw_model_view(ax_v, m_xyz, m_rgb, facet_records, az, MODEL_ELEV_DEG, name, labels=False)
+        pdf.savefig(fig, dpi=200)
+        plt.close(fig)
+
+    # PAGES 4+ (5+ with the 3D model page): itemized estimate per scenario
+    for e in estimates:
+        fig = plt.figure(figsize=(8.5, 11))
+        ax = fig.add_axes([0, 0, 1, 1])
+        ax.axis("off")
+        ax.add_patch(FancyBboxPatch((0.05, 0.905), 0.90, 0.06, boxstyle="round,pad=0.01", facecolor="#1B365D", edgecolor="none"))
+        ax.text(0.07, 0.942, f"{e['title'].upper()} ESTIMATE", color="white", fontsize=title_fs(f"{e['title']} ESTIMATE", 38), fontweight="bold", va="center")
+        ax.text(0.07, 0.918, f"{report_title}  |  {total_sqft:,.0f} sq ft true area  |  {total_squares:.2f} squares", color="#D0DCE8", fontsize=8.5, va="center")
+        ax.text(0.93, 0.933, f"${e['total']:,.0f}", color="#7FE5A3", fontsize=16, fontweight="bold", ha="right", va="center")
+        ax.text(0.93, 0.913, "ESTIMATED TOTAL", color="#D0DCE8", fontsize=7.5, ha="right", va="center")
+
+        n_rows = len(e["table"])
+        tbl_h = min(0.76, 0.045 * (n_rows + 1))
+        t_est = ax.table(
+            cellText=e["table"],
+            colLabels=["Line Item", "Quantity", "Unit Rate", "Line Total"],
+            cellLoc="center",
+            colWidths=[0.46, 0.22, 0.16, 0.16],
+            bbox=[0.05, 0.88 - tbl_h, 0.90, tbl_h]
+        )
+        t_est.auto_set_font_size(False)
+        t_est.set_fontsize(9)
+        for (r, c), cell in t_est.get_celld().items():
+            if r == 0:
+                cell.set_facecolor("#1B365D")
+                cell.set_text_props(color="white", fontweight="bold")
+            elif r == n_rows:
                 cell.set_facecolor("#E6F4EA")
                 cell.set_text_props(fontweight="bold", color="#137333")
+            elif r >= n_rows - 2:
+                cell.set_facecolor("#F4F6F9")
+                cell.set_text_props(fontweight="bold")
             if c == 0 and r > 0:
-                cell.set_text_props(ha="left", fontweight="bold")
-
-        ax.text(0.05, cmp_bottom - 0.03, "KEY QUANTITIES", fontsize=10, fontweight="bold", color="#1B365D")
-        t_qty = ax.table(
-            cellText=[[f"{edge_summary['Ridge']['length_ft']:,.0f} LF", f"{edge_summary['Hip']['length_ft']:,.0f} LF",
-                       f"{edge_summary['Valley']['length_ft']:,.0f} LF", f"{edge_summary['Eave']['length_ft']:,.0f} LF",
-                       f"{edge_summary['Rake']['length_ft']:,.0f} LF", f"{steep_squares:.2f} sq"]],
-            colLabels=["Ridge", "Hip", "Valley", "Eave", "Rake", f"Steep (>={STEEP_PITCH}/12)"],
-            cellLoc="center",
-            bbox=[0.05, cmp_bottom - 0.115, 0.90, 0.07]
-        )
-        t_qty.auto_set_font_size(False)
-        t_qty.set_fontsize(8.6)
-        style_header_row(t_qty)
-
-        last_page = 3 + 2 * len(estimates)
-        ax.text(0.05, cmp_bottom - 0.145, f"Per scenario: itemized estimate + installation layout, pages 4-{last_page}.", fontsize=8.5, color="#333333")
-        if flagged:
-            ax.text(0.05, cmp_bottom - 0.170, f"QA: {len(flagged)} facet(s) flagged - see page 3.", fontsize=8.5, color="#B3261E", fontweight="bold")
+                cell.set_text_props(ha="left")
 
         ax.text(0.05, 0.052, textwrap.fill(DISCLAIMER, 125), fontsize=7.2, color="#666666", style="italic", va="bottom")
-        ax.text(0.05, 0.030, "Prices and allowance lines are placeholders; step flashing is not auto-detected. Edit SCENARIOS / ALLOWANCES in the config block.", fontsize=7.2, color="#666666", style="italic")
+        ax.text(0.05, 0.030, "Prices and allowance lines are placeholders; replace with supplier / subcontractor quotes.", fontsize=7.2, color="#666666", style="italic")
         pdf.savefig(fig, dpi=200)
         plt.close(fig)
 
-        # PAGE 2: plain ortho, edge map, linear measurements
-        fig = plt.figure(figsize=(8.5, 11))
-        fig.suptitle("Roof Imagery & Edge Classification", fontsize=14, fontweight="bold", color="#1B365D", y=0.965)
+        install_layout_page(pdf, SCENARIOS[e["key"]], facet_records, edges, roof_bounds, cutlist, structure=sname)
 
-        ax_plain = fig.add_axes([0.05, 0.53, 0.90, 0.38])
-        if ortho_img is not None:
-            ax_plain.imshow(ortho_img, extent=ortho_extent, origin="upper")
-            ax_plain.set_xlim(ortho_extent[0], ortho_extent[1])
-            ax_plain.set_ylim(ortho_extent[2], ortho_extent[3])
-        else:
-            ax_plain.text(0.5, 0.5, "Orthophoto not found", ha="center", va="center", fontsize=11, color="#666666")
-        ax_plain.set_aspect("equal", adjustable="box")
-        ax_plain.set_title("High-Resolution Drone Orthophoto (Unmarked)", fontsize=10.5, fontweight="bold", color="#1B365D")
-        ax_plain.axis("off")
 
-        ax2d = fig.add_axes([0.05, 0.11, 0.55, 0.36])
-        if ortho_img is not None:
-            ax2d.imshow(ortho_img, extent=ortho_extent, origin="upper", zorder=0)
-            poly_alpha = 0.22
-            map_w = ortho_extent[1] - ortho_extent[0]
-            map_h = ortho_extent[3] - ortho_extent[2]
-        else:
-            poly_alpha = 0.45
-            map_w = max(roof_bounds[2] - roof_bounds[0], 1.0)
-            map_h = max(roof_bounds[3] - roof_bounds[1], 1.0)
+STRUCTURE_COLORS = ["#E6194B", "#3CB44B", "#4363D8", "#F58231", "#911EB4", "#42D4F4", "#F032E6", "#BFEF45"]
 
-        for f in facet_records:
+
+def site_summary_page(pdf, structs, page_starts, photo_note):
+    """Page 1 when the site has several structures: map, per-structure totals, page index."""
+    fig = plt.figure(figsize=(8.5, 11))
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.axis("off")
+    ax.add_patch(FancyBboxPatch((0.05, 0.905), 0.90, 0.06, boxstyle="round,pad=0.01", facecolor="#1B365D", edgecolor="none"))
+    ax.text(0.07, 0.942, PROJECT_NAME.upper(), color="white", fontsize=15, fontweight="bold", va="center")
+    ax.text(0.07, 0.918, f"Site summary: {len(structs)} structures  |  Generated: {date.today().strftime('%B %d, %Y')}",
+            color="#D0DCE8", fontsize=8.5, va="center")
+
+    tot_sf = sum(S["total_sqft"] for S in structs)
+    kpis = [("STRUCTURES", f"{len(structs)}", "Full report for each"),
+            ("TOTAL TRUE AREA", f"{tot_sf:,.0f} sq ft", f"{tot_sf / 100:.2f} Squares"),
+            ("ROOF FACES", f"{sum(S['num_faces'] for S in structs)} Facets", "All structures"),
+            ("STEEP AREA", f"{sum(S['steep_squares'] for S in structs):.2f} sq", f"Pitch >= {STEEP_PITCH}/12")]
+    for i, (title, val, sub) in enumerate(kpis):
+        x0 = 0.05 + i * 0.23
+        ax.add_patch(FancyBboxPatch((x0, 0.805), 0.21, 0.08, boxstyle="round,pad=0.008", facecolor="#F4F6F9", edgecolor="#D0D7DE"))
+        ax.text(x0 + 0.012, 0.868, title, fontsize=7.5, color="#555555", fontweight="bold")
+        ax.text(x0 + 0.012, 0.838, val, fontsize=12.5, color="#1B365D", fontweight="bold")
+        ax.text(x0 + 0.012, 0.815, sub, fontsize=7.5, color="#666666")
+
+    # site map: orthophoto with each structure outlined and numbered
+    b = (min(S["roof_bounds"][0] for S in structs), min(S["roof_bounds"][1] for S in structs),
+         max(S["roof_bounds"][2] for S in structs), max(S["roof_bounds"][3] for S in structs))
+    ax_map = fig.add_axes([0.05, 0.43, 0.90, 0.35])
+    img, ext = load_cropped_ortho(ORTHO_PATH, b, buffer_m=8.0)
+    if img is not None:
+        ax_map.imshow(img, extent=ext, origin="upper", zorder=0)
+    for k, S in enumerate(structs):
+        col = STRUCTURE_COLORS[k % len(STRUCTURE_COLORS)]
+        for f in S["facet_records"]:
             x, y = f["poly"].exterior.xy
-            ax2d.add_patch(MplPolygon(
-                np.column_stack((x, y)), closed=True,
-                facecolor=f["color"], edgecolor="white", alpha=poly_alpha, lw=0.7, zorder=1
-            ))
+            ax_map.add_patch(MplPolygon(np.column_stack((x, y)), closed=True, facecolor=col,
+                                        edgecolor="white", alpha=0.35, lw=0.8, zorder=1))
+        pt = shapely.union_all([f["poly"] for f in S["facet_records"]]).representative_point()
+        ax_map.text(pt.x, pt.y, f"{k + 1}. {S['sname']}", ha="center", va="center", fontsize=8.5,
+                    fontweight="bold", color="white", zorder=3,
+                    bbox=dict(boxstyle="round,pad=0.25", facecolor=col, edgecolor="white", lw=0.8))
+    pad = 6.0
+    ax_map.set_xlim(b[0] - pad, b[2] + pad)
+    ax_map.set_ylim(b[1] - pad, b[3] + pad)
+    ax_map.set_aspect("equal", adjustable="box")
+    ax_map.set_xticks([])
+    ax_map.set_yticks([])
+    ax_map.set_title("SITE MAP — STRUCTURES", fontsize=9.5, fontweight="bold", color="#1B365D", pad=4)
 
-        plotted_labels = set()
-        for e in edges:
-            lbl = e["type"] if e["type"] not in plotted_labels else None
-            plotted_labels.add(e["type"])
-            ax2d.plot([e["p1"][0], e["p2"][0]], [e["p1"][1], e["p2"][1]], color="black", lw=3.2, alpha=0.65, zorder=2)
-            ax2d.plot([e["p1"][0], e["p2"][0]], [e["p1"][1], e["p2"][1]], color=EDGE_COLORS[e["type"]], lw=1.8, label=lbl, zorder=3)
+    # per-structure table with a total row
+    est_keys = [e["key"] for e in structs[0]["estimates"]]
+    cols = ["Structure", "Pages", "Facets", "True sf", "Squares", "Main pitch"] + \
+           [textwrap.fill(SCENARIOS[k]["title"], 13) for k in est_keys]
+    rows = []
+    for k, S in enumerate(structs):
+        p0 = page_starts[k]
+        rows.append([f"{k + 1}. {S['sname']}", f"{p0}-{p0 + structure_page_count(S) - 1}", str(S["num_faces"]),
+                     f"{S['total_sqft']:,.0f}", f"{S['total_squares']:.2f}", S["predominant_pitch"]] +
+                    [f"${e['total']:,.0f}" for e in S["estimates"]])
+    rows.append(["ALL STRUCTURES", "", str(sum(S["num_faces"] for S in structs)), f"{tot_sf:,.0f}",
+                 f"{tot_sf / 100:.2f}", ""] +
+                [f"${sum(S['estimates'][i]['total'] for S in structs):,.0f}" for i in range(len(est_keys))])
+    ax.text(0.05, 0.40, "STRUCTURES & ESTIMATED TOTALS", fontsize=10, fontweight="bold", color="#1B365D")
+    n_sc = len(est_keys)
+    widths = [0.20, 0.08, 0.07, 0.09, 0.09, 0.09] + [0.38 / max(n_sc, 1)] * n_sc
+    widths = [w / sum(widths) for w in widths]
+    tbl_h = min(0.30, 0.032 * (len(rows) + 2.2))
+    t = ax.table(cellText=rows, colLabels=cols, cellLoc="center", colWidths=widths,
+                 bbox=[0.05, 0.39 - tbl_h, 0.90, tbl_h])
+    t.auto_set_font_size(False)
+    t.set_fontsize(8 if len(rows) <= 8 else 6.5)
+    for (r, c), cell in t.get_celld().items():
+        if r == 0:
+            cell.set_facecolor("#1B365D")
+            cell.set_text_props(color="white", fontweight="bold", fontsize=6.5)
+        elif r == len(rows):
+            cell.set_facecolor("#E6F4EA")
+            cell.set_text_props(fontweight="bold", color="#137333")
+        elif c == 0:
+            col = STRUCTURE_COLORS[(r - 1) % len(STRUCTURE_COLORS)]
+            cell.set_facecolor(col)
+            cell.set_text_props(color="white", fontweight="bold", ha="left")
+    y = 0.39 - tbl_h - 0.03
+    notes = ["Each structure has its own full report (summary, imagery & edges, facet schedule"
+             + (", 3D model" if MODEL_PAGE else "") + ", and an estimate + installation layout per scenario)."]
+    if any(S["flagged"] for S in structs):
+        notes.append("QA: " + "; ".join(f"{S['sname']}: {len(S['flagged'])} facet(s) flagged"
+                                         for S in structs if S["flagged"]) + ".")
+    if any(q > 0 for _, q, _, _ in ALLOWANCES):
+        notes.append("Every structure's estimate includes the allowance lines (dumpster, permit, ...); "
+                     "the ALL STRUCTURES row simply adds them, so remove duplicates when quoting the site as one job.")
+    if photo_note:
+        notes.append(photo_note.strip())
+    ax.text(0.05, y, "\n".join(textwrap.fill(n, 120) for n in notes), fontsize=8, color="#333333", va="top", linespacing=1.4)
+    ax.text(0.05, 0.052, textwrap.fill(DISCLAIMER, 125), fontsize=7.2, color="#666666", style="italic", va="bottom")
+    pdf.savefig(fig, dpi=200)
+    plt.close(fig)
 
-        for ls in compute_non_overlapping_labels(facet_records, map_w, map_h):
-            if np.hypot(ls["x"] - ls["orig_x"], ls["y"] - ls["orig_y"]) > map_w * 0.02:
-                ax2d.plot([ls["orig_x"], ls["x"]], [ls["orig_y"], ls["y"]], color="white", lw=1.1, alpha=0.85, zorder=4)
-                ax2d.plot([ls["orig_x"], ls["x"]], [ls["orig_y"], ls["y"]], color="black", lw=0.5, alpha=0.85, zorder=4)
-            ax2d.text(
-                ls["x"], ls["y"], ls["text"],
-                ha="center", va="center", fontsize=ls["fontsize"], fontweight="bold",
-                color=text_color_for_bg(ls["color"]), zorder=5,
-                bbox=dict(boxstyle="round,pad=0.2", facecolor=ls["color"], edgecolor="white", alpha=0.92, lw=0.7)
-            )
 
-        if ortho_extent is not None:
-            ax2d.set_xlim(ortho_extent[0], ortho_extent[1])
-            ax2d.set_ylim(ortho_extent[2], ortho_extent[3])
-        else:
-            ax2d.autoscale()
-        ax2d.set_aspect("equal", adjustable="box")
-        ax2d.set_title("Edge & Facet Classification Map", fontsize=10, fontweight="bold", color="#1B365D")
-        if plotted_labels:
-            ax2d.legend(
-                loc="upper center", bbox_to_anchor=(0.5, -0.03),
-                ncol=max(1, min(len(plotted_labels), 5)), fontsize=7.5, frameon=True, facecolor="#F8FAFC"
-            )
-        ax2d.axis("off")
+def main():
+    check_inputs()
 
-        ax_lin = fig.add_axes([0.62, 0.11, 0.33, 0.36])
-        ax_lin.axis("off")
-        ax_lin.text(0.5, 0.96, "LINEAR MEASUREMENTS", ha="center", va="top", fontsize=10, fontweight="bold", color="#1B365D")
+    # ---- 1. CRS, facets, point cloud ----
+    print("Reading CRS and GeoJSON...")
+    laz_crs = read_crs()
+    print("Detected CRS:", laz_crs)
 
-        edge_tbl_rows = [[et, str(edge_summary[et]["count"]), f"{edge_summary[et]['length_ft']:,.1f} LF"] for et in ["Ridge", "Valley", "Hip", "Eave", "Rake"]]
-        t_lin = ax_lin.table(
-            cellText=edge_tbl_rows,
-            colLabels=["Edge Type", "Count", "3D Length"],
-            cellLoc="center",
-            bbox=[0.0, 0.25, 1.0, 0.62]
-        )
-        t_lin.auto_set_font_size(False)
-        t_lin.set_fontsize(8.8)
-        for (r, c), cell in t_lin.get_celld().items():
-            if r == 0:
-                cell.set_facecolor("#1B365D")
-                cell.set_text_props(color="white", fontweight="bold")
-            else:
-                if c == 0:
-                    cell.set_facecolor(EDGE_COLORS[edge_tbl_rows[r - 1][0]])
-                    cell.set_text_props(color="black", fontweight="bold")
-                elif r % 2 == 0:
-                    cell.set_facecolor("#F4F6F9")
+    if FACET_SOURCE == "auto":
+        raw_facets, pts = auto_facets(laz_crs)
+    else:
+        raw_facets, pts = load_geojson_facets(laz_crs), None
 
-        ax_lin.text(
-            0.5, 0.16,
-            f"Total Perimeter: {eave_rake_lf:,.1f} LF\nRidge + Hip: {ridge_hip_lf:,.1f} LF",
-            ha="center", va="top", fontsize=8.5, fontweight="bold", color="#333333",
-            bbox=dict(boxstyle="round,pad=0.4", facecolor="#F4F6F9", edgecolor="#D0D7DE")
-        )
+    all_bounds = (
+        min(f["poly"].bounds[0] for f in raw_facets),
+        min(f["poly"].bounds[1] for f in raw_facets),
+        max(f["poly"].bounds[2] for f in raw_facets),
+        max(f["poly"].bounds[3] for f in raw_facets),
+    )
+    if pts is None:
+        print("Reading point cloud near roof...")
+        pts = read_points(all_bounds, POINT_PAD_M)
+    else:  # auto mode already read the points; keep only those near the detected roof
+        pts = crop_xy(pts, all_bounds, POINT_PAD_M)
+    if len(pts) == 0:
+        print("ERROR: no points found near the roof - check that the GeoJSON and LAZ share a CRS.", file=sys.stderr)
+        sys.exit(1)
+    print(f"Loaded {len(pts):,} points.")
 
-        pdf.savefig(fig, dpi=200)
-        plt.close(fig)
+    # ---- 2-5. Per structure: planes, QA, edges, quantities, estimates ----
+    groups = group_structures(raw_facets)
+    if len(groups) > 1:
+        print(f"Found {len(groups)} structures: " +
+              ", ".join(f"{n} ({len(g)} faces)" for n, g in groups))
+    structs = [analyze_structure(name, g, pts, laz_crs) for name, g in groups]
+    multi = len(structs) > 1
 
-        # PAGE 3: facet schedule + 3D model
-        fig = plt.figure(figsize=(8.5, 11))
-        fig.suptitle("Facet Schedule & 3D Roof Visualization", fontsize=14, fontweight="bold", color="#1B365D", y=0.965)
+    # ---- CSV / GeoJSON outputs (a Structure column tells the buildings apart) ----
+    def tagged(df, S):
+        df = df.copy()
+        df.insert(0, "Structure", S["sname"] or "Roof")
+        return df
+    pd.concat([tagged(S["df_facets"], S) for S in structs]).to_csv(OUT_CSV, index=False)
+    pd.concat([tagged(S["edge_export"], S) for S in structs]).to_csv(OUT_EDGES_CSV, index=False)
+    pd.concat([tagged(pd.DataFrame(S["est_records"]), S) for S in structs]).to_csv(OUT_ESTIMATE_CSV, index=False)
+    write_edges_geojson([dict(e, structure=S["sname"]) for S in structs for e in S["edges"]], laz_crs, OUT_EDGES_GEOJSON)
 
-        ax_ftbl = fig.add_axes([0.05, 0.49, 0.90, 0.42])
-        ax_ftbl.axis("off")
-        qa_note = f"{len(flagged)} FLAGGED" if flagged else "ALL PASS QA"
-        ax_ftbl.text(
-            0.0, 1.01,
-            f"ALL ROOF FACETS ({num_faces} TOTAL, {qa_note}) — COLORS MATCH EDGE MAP & 3D MODEL",
-            fontsize=9.0, fontweight="bold", color="#1B365D"
-        )
+    # ---- 6. PDF ----
+    cutlist = []
+    photos = load_report_photos(laz_crs)
+    n_photo_map, n_photo_pages = photo_page_count(photos)
 
-        show_cols = ["Facet", "Pitch", "Slope (°)", "Planar (sf)", "True Area (sf)", "Squares", "Points", "RMSE (m)", "QA"]
-        df_show = df_facets[show_cols].copy()
-        df_show["RMSE (m)"] = df_show["RMSE (m)"].map(lambda v: "-" if pd.isna(v) else f"{v:.3f}")
+    page_starts, page = [], (2 if multi else 1)
+    for S in structs:
+        page_starts.append(page)
+        page += structure_page_count(S)
+    n_pages = page - 1 + n_photo_map + n_photo_pages
+    photo_note = ""
+    if n_photo_map + n_photo_pages:
+        p0, p1 = page, n_pages
+        photo_note = f" Photos: page{'s' if p1 > p0 else ''} {p0}{f'-{p1}' if p1 > p0 else ''}."
 
-        tbl_h = min(0.96, max(0.28, (num_faces + 1) * 0.07))
-        t_fac = ax_ftbl.table(
-            cellText=df_show.values,
-            colLabels=["Facet", "Pitch", "Slope (°)", "Planar sf", "True sf", "Squares", "Points", "RMSE (m)", "QA"],
-            cellLoc="center",
-            colWidths=FACET_COL_WIDTHS,
-            bbox=[0.0, 0.98 - tbl_h, 1.0, tbl_h]
-        )
-        t_fac.auto_set_font_size(False)
-        t_fac.set_fontsize(7.8)
-        for (r, c), cell in t_fac.get_celld().items():
-            if r == 0:
-                cell.set_facecolor("#1B365D")
-                cell.set_text_props(color="white", fontweight="bold")
-            else:
-                rec = facet_records[r - 1]
-                if c == 0:
-                    cell.set_facecolor(rec["color"])
-                    cell.set_text_props(color=text_color_for_bg(rec["color"]), fontweight="bold")
-                elif c == len(show_cols) - 1 and rec["qa"] != "OK":
-                    cell.set_facecolor("#FDE2E1")
-                    cell.set_text_props(color="#B3261E", fontweight="bold")
-                elif r % 2 == 0:
-                    cell.set_facecolor("#F4F6F9")
+    with PdfPages(OUT_PDF) as pdf:
+        if multi:
+            site_summary_page(pdf, structs, page_starts, photo_note)
+        for k, S in enumerate(structs):
+            others = [f["poly"] for T in structs if T is not S for f in T["facet_records"]]
+            n_before = len(cutlist)
+            structure_pages(pdf, S, page_starts[k], photo_note, others, laz_crs, cutlist)
+            for row in cutlist[n_before:]:
+                row["Structure"] = S["sname"] or "Roof"
 
-        axes_w_pt = 0.90 * 8.5 * 72  # facet table axes width in points
-        for (r, c), cell in t_fac.get_celld().items():
-            if r > 0 and c in (0, len(show_cols) - 1):
-                txt = facet_records[r - 1]["name"] if c == 0 else facet_records[r - 1]["qa"]
-                cell.set_fontsize(min(7.8, 0.92 * FACET_COL_WIDTHS[c] * axes_w_pt / (0.62 * max(len(txt), 1))))
-
-        ax3d = fig.add_axes([0.05, 0.04, 0.90, 0.42], projection="3d")
-        xs, ys, zs = [], [], []
-        for f in facet_records:
-            verts = f["verts_3d"]
-            xs.extend([v[0] for v in verts])
-            ys.extend([v[1] for v in verts])
-            zs.extend([v[2] for v in verts])
-            poly3d = Poly3DCollection([verts], alpha=0.88, edgecolor="black", linewidths=0.8)
-            poly3d.set_facecolor(f["color"])
-            ax3d.add_collection3d(poly3d)
-
-        xr = max(max(xs) - min(xs), 1.0)
-        yr = max(max(ys) - min(ys), 1.0)
-        zr = max(max(zs) - min(zs), 1.0)
-        ax3d.set_xlim(min(xs), max(xs))
-        ax3d.set_ylim(min(ys), max(ys))
-        ax3d.set_zlim(min(zs) - 1, max(zs) + 1)
-        ax3d.set_box_aspect((xr, yr, zr * 1.5))
-        ax3d.view_init(elev=32, azim=-45)
-        ax3d.set_title("3D Roof Facet Model (Color-Matched to Facet Schedule)", fontsize=10.5, fontweight="bold", color="#1B365D")
-        ax3d.set_xticklabels([])
-        ax3d.set_yticklabels([])
-        ax3d.set_zlabel("Elevation (m)", fontsize=8)
-
-        pdf.savefig(fig, dpi=200)
-        plt.close(fig)
-
-        # PAGES 4+: itemized estimate per scenario
-        for e in estimates:
-            fig = plt.figure(figsize=(8.5, 11))
-            ax = fig.add_axes([0, 0, 1, 1])
-            ax.axis("off")
-            ax.add_patch(FancyBboxPatch((0.05, 0.905), 0.90, 0.06, boxstyle="round,pad=0.01", facecolor="#1B365D", edgecolor="none"))
-            ax.text(0.07, 0.942, f"{e['title'].upper()} ESTIMATE", color="white", fontsize=title_fs(f"{e['title']} ESTIMATE", 38), fontweight="bold", va="center")
-            ax.text(0.07, 0.918, f"{PROJECT_NAME}  |  {total_sqft:,.0f} sq ft true area  |  {total_squares:.2f} squares", color="#D0DCE8", fontsize=8.5, va="center")
-            ax.text(0.93, 0.933, f"${e['total']:,.0f}", color="#7FE5A3", fontsize=16, fontweight="bold", ha="right", va="center")
-            ax.text(0.93, 0.913, "ESTIMATED TOTAL", color="#D0DCE8", fontsize=7.5, ha="right", va="center")
-
-            n_rows = len(e["table"])
-            tbl_h = min(0.76, 0.045 * (n_rows + 1))
-            t_est = ax.table(
-                cellText=e["table"],
-                colLabels=["Line Item", "Quantity", "Unit Rate", "Line Total"],
-                cellLoc="center",
-                colWidths=[0.46, 0.22, 0.16, 0.16],
-                bbox=[0.05, 0.88 - tbl_h, 0.90, tbl_h]
-            )
-            t_est.auto_set_font_size(False)
-            t_est.set_fontsize(9)
-            for (r, c), cell in t_est.get_celld().items():
-                if r == 0:
-                    cell.set_facecolor("#1B365D")
-                    cell.set_text_props(color="white", fontweight="bold")
-                elif r == n_rows:
-                    cell.set_facecolor("#E6F4EA")
-                    cell.set_text_props(fontweight="bold", color="#137333")
-                elif r >= n_rows - 2:
-                    cell.set_facecolor("#F4F6F9")
-                    cell.set_text_props(fontweight="bold")
-                if c == 0 and r > 0:
-                    cell.set_text_props(ha="left")
-
-            ax.text(0.05, 0.052, textwrap.fill(DISCLAIMER, 125), fontsize=7.2, color="#666666", style="italic", va="bottom")
-            ax.text(0.05, 0.030, "Prices and allowance lines are placeholders; replace with supplier / subcontractor quotes.", fontsize=7.2, color="#666666", style="italic")
-            pdf.savefig(fig, dpi=200)
-            plt.close(fig)
-
-            install_layout_page(pdf, SCENARIOS[e["key"]], facet_records, edges, roof_bounds, cutlist)
+        # LAST PAGES (optional): photo location map + inspection photos
+        all_records = [f for S in structs for f in S["facet_records"]]
+        photo_pages(pdf, photos, all_records, all_bounds)
 
     if cutlist:
-        pd.DataFrame(cutlist).to_csv(OUT_CUTLIST_CSV, index=False)
+        cut_df = pd.DataFrame(cutlist)
+        cut_df = cut_df[["Structure"] + [c for c in cut_df.columns if c != "Structure"]]
+        cut_df.to_csv(OUT_CUTLIST_CSV, index=False)
         print(f"Saved metal panel cut list to: {OUT_CUTLIST_CSV}")
-    print(f"Done! Saved {3 + 2 * len(estimates)}-page PDF report to: {OUT_PDF}")
+    print(f"Done! Saved {n_pages}-page PDF report to: {OUT_PDF}"
+          + (f" ({len(structs)} structures)" if multi else ""))
     print(f"Saved scenario estimates CSV to: {OUT_ESTIMATE_CSV}")
     print(f"Saved facet CSV to: {OUT_CSV}")
     print(f"Saved edge CSV to: {OUT_EDGES_CSV}")
