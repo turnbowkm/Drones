@@ -269,6 +269,30 @@ FACET_SOURCE  = "geojson"                          # or "auto"
 ```
 Pricing and scenario options are in the same configuration section.
 
+### Optional: county aerial imagery on the site map
+
+Page 1's site map normally shows a USGS street map around your drone orthophoto.
+To show the county's or state's airplane aerial imagery there instead (usually 3-6 in/px),
+set `AERIAL_SOURCE` in the same configuration section to one of:
+
+- an **ArcGIS REST link** ending in `/ImageServer` or `/MapServer`. Most county GIS sites
+  publish imagery this way; look for "REST services" or "ArcGIS services" on their GIS page.
+  Example: `"https://gis.cookcountyil.gov/imagery/rest/services/CookOrtho2023/ImageServer"`
+- a **tile URL** containing `{z}`, `{x}` and `{y}`
+- a **GeoTIFF or JPEG 2000 file** you downloaded from the county GIS site or the
+  [Illinois Geospatial Data Clearinghouse](https://clearinghouse.isgs.illinois.edu/).
+  Any coordinate system works; it's reprojected to match the drone data.
+
+```python
+AERIAL_SOURCE = "https://.../ImageServer"
+AERIAL_LABEL  = "Williamson Co. 2024 aerial"   # shown in the map title
+AERIAL_CREDIT = "Imagery: Williamson County GIS"
+```
+
+Only public services work (not ones that need a login). If the imagery can't be loaded,
+the report prints a warning and falls back to the street map. Credit the source as the
+provider asks.
+
 ```bash
 python Rooftopreport.py
 ```

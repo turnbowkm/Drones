@@ -12,6 +12,8 @@ import rasterio
 from rasterio import features as rio_features
 from rasterio.transform import from_origin
 from rasterio.windows import from_bounds
+from rasterio.vrt import WarpedVRT
+from rasterio.enums import Resampling
 import contextily as cx
 import shapely
 from shapely.geometry import shape, LineString, Point, Polygon as ShpPolygon
@@ -58,7 +60,8 @@ ROOF_ROI_GEOJSON = None   # e.g. os.path.join(DOWNLOADS_DIR, "roi.geojson")
 #                 GeoJSON's coordinate system (or the GeoJSON must be lon/lat).
 # OPTIONAL - a warning is printed and the report is built without it:
 #   ORTHO_PATH    Orthophoto GeoTIFF. Only used for the imagery on pages 1-2.
-# Also optional: an internet connection for the page-1 street basemap (skipped on failure).
+# Also optional: an internet connection for the page-1 street basemap (skipped on failure),
+# or county aerial imagery for that map instead (AERIAL_SOURCE below).
 GEOJSON_PATH = os.path.join(DOWNLOADS_DIR, f"{TASK_PREFIX}-measurements.geojson")
 # Point cloud filename candidates, tried in order (COPC first, then plain LAZ/LAS).
 LAZ_NAMES = ["georeferenced_model.copc.laz", "georeferenced_model.laz", "georeferenced_model.las"]
@@ -86,6 +89,24 @@ PROJECT_NAME = "Roof Inspection & Estimate"
 ORTHO_BUFFER_M = 4.5       # Padding around roof in meters for ortho views
 SITE_MAP_BUFFER_M = 35.0   # Padding for the page-1 site map
 BASEMAP_ZOOM = 16          # USGS USTopo tiles max out at zoom 16
+
+# ---- COUNTY / STATE AERIAL IMAGERY (optional) ----
+# Airplane orthoimagery (typically 3-6 in/px) as the background of the page-1 site map,
+# around the drone orthophoto. Leave AERIAL_SOURCE = None for the USGS topo street map.
+# If the imagery can't be loaded, the report prints a warning and uses the topo map.
+# AERIAL_SOURCE can be any ONE of:
+#   1. An ArcGIS REST service URL ending in /ImageServer or /MapServer. Most county and
+#      state GIS sites publish imagery this way; look for "REST services" on their GIS
+#      page. Example (Cook County):
+#      "https://gis.cookcountyil.gov/imagery/rest/services/CookOrtho2023/ImageServer"
+#   2. A tile URL with {z}/{x}/{y} placeholders, e.g. ".../MapServer/tile/{z}/{y}/{x}"
+#   3. A GeoTIFF (.tif) or JPEG 2000 (.jp2) file downloaded from the county GIS site,
+#      e.g. r"C:\Users\Kevin\Downloads\county_ortho_2024.tif" (any coordinate system).
+# Only public services work (no login tokens).
+AERIAL_SOURCE = None
+AERIAL_LABEL = "County aerial imagery"   # Shown in the map title, e.g. "Williamson Co. 2024 aerial"
+AERIAL_CREDIT = ""                       # Credit line printed on the map, e.g. "Imagery: Williamson County GIS"
+AERIAL_RES_M = 0.075                     # Requested pixel size for ArcGIS services (0.075 m = 3 in)
 CHUNK_POINTS = 5_000_000   # Chunk size when streaming a non-COPC LAZ/LAS
 POINT_PAD_M = 15.0         # Point cloud padding around roof (ground estimate + edge sections)
 
@@ -494,6 +515,78 @@ def load_cropped_ortho(ortho_path, bounds, buffer_m=5.0):
         win_bounds = rasterio.windows.bounds(window, src.transform)
         extent = [win_bounds[0], win_bounds[2], win_bounds[1], win_bounds[3]]
         return img, extent
+
+
+def load_aerial(bounds, crs):
+    """County/state aerial imagery for `bounds` (minx, miny, maxx, maxy) in the LAZ `crs`.
+
+    Returns (rgb_uint8_image, [xmin, xmax, ymin, ymax]) for ArcGIS services and local
+    files, the string "tiles" for a {z}/{x}/{y} URL (drawn later with contextily),
+    or (None, None) if AERIAL_SOURCE is not set or loading fails.
+    """
+    src_ref = (AERIAL_SOURCE or "").strip()
+    if not src_ref:
+        return None, None
+    minx, miny, maxx, maxy = bounds
+    try:
+        # --- tile URL: contextily draws it directly ---
+        if "{z}" in src_ref:
+            return "tiles", None
+
+        # --- ArcGIS REST ImageServer / MapServer: ask for one image of exactly this area ---
+        if src_ref.lower().startswith("http"):
+            import io
+            import requests
+            from PIL import Image
+            base = src_ref.rstrip("/")
+            epsg = crs.to_epsg() if hasattr(crs, "to_epsg") else None
+            sr = str(epsg) if epsg else json.dumps({"wkt": crs.to_wkt()})
+            w_px = int(min(2048, max(256, (maxx - minx) / AERIAL_RES_M)))
+            h_px = int(min(2048, max(256, (maxy - miny) / AERIAL_RES_M)))
+            params = {"bbox": f"{minx},{miny},{maxx},{maxy}", "bboxSR": sr, "imageSR": sr,
+                      "size": f"{w_px},{h_px}", "f": "json"}
+            if base.lower().endswith("/imageserver"):
+                url = base + "/exportImage"
+                params.update(format="jpgpng", interpolation="RSP_BilinearInterpolation")
+            elif base.lower().endswith("/mapserver"):
+                url = base + "/export"
+                params.update(format="png32", transparent="false")
+            else:
+                raise ValueError("URL must end in /ImageServer or /MapServer, or contain {z}/{x}/{y}")
+            resp = requests.get(url, params=params, timeout=60)
+            resp.raise_for_status()
+            meta = resp.json()
+            if "error" in meta:
+                raise RuntimeError(meta["error"].get("message", meta["error"]))
+            img_resp = requests.get(meta["href"], timeout=60)
+            img_resp.raise_for_status()
+            img_bytes = img_resp.content
+            img = np.asarray(Image.open(io.BytesIO(img_bytes)).convert("RGB"))
+            e = meta.get("extent", {})   # the server may adjust the extent; trust what it returns
+            extent = [e.get("xmin", minx), e.get("xmax", maxx), e.get("ymin", miny), e.get("ymax", maxy)]
+            print(f"Aerial imagery: {img.shape[1]}x{img.shape[0]} px from {base}")
+            return img, extent
+
+        # --- local GeoTIFF / JP2: reproject on the fly to the LAZ CRS and crop ---
+        if not os.path.isfile(src_ref):
+            raise FileNotFoundError(src_ref)
+        with rasterio.open(src_ref) as src, WarpedVRT(src, crs=crs, resampling=Resampling.bilinear) as vrt:
+            window = from_bounds(minx, miny, maxx, maxy, transform=vrt.transform)
+            window = window.intersection(rasterio.windows.Window(0, 0, vrt.width, vrt.height))
+            if window.width <= 0 or window.height <= 0:
+                raise ValueError("the imagery file does not cover this roof")
+            bands = [1, 2, 3] if vrt.count >= 3 else [1]   # RGB; drops NIR on 4-band imagery
+            img = np.transpose(vrt.read(bands, window=window), (1, 2, 0))
+            if img.shape[2] == 1:
+                img = np.repeat(img, 3, axis=2)
+            if img.dtype != np.uint8:
+                img = np.clip(img / max(img.max(), 1) * 255, 0, 255).astype(np.uint8)
+            wb = rasterio.windows.bounds(window, vrt.transform)
+            print(f"Aerial imagery: {img.shape[1]}x{img.shape[0]} px from {src_ref}")
+            return img, [wb[0], wb[2], wb[1], wb[3]]
+    except Exception as e:
+        print(f"WARNING: aerial imagery failed to load ({e}) - using the street map instead.", file=sys.stderr)
+        return None, None
 
 
 def read_crs():
@@ -1495,21 +1588,39 @@ def main():
         ax_map.set_ylim(roof_bounds[1] - SITE_MAP_BUFFER_M, roof_bounds[3] + SITE_MAP_BUFFER_M)
         ax_map.set_aspect("equal", adjustable="box")
 
+        map_bounds = (roof_bounds[0] - SITE_MAP_BUFFER_M, roof_bounds[1] - SITE_MAP_BUFFER_M,
+                      roof_bounds[2] + SITE_MAP_BUFFER_M, roof_bounds[3] + SITE_MAP_BUFFER_M)
+        background = "STREET MAP"
         if laz_crs is not None:
-            try:
-                crs_epsg = laz_crs.to_epsg() if hasattr(laz_crs, "to_epsg") else None
-                crs_for_cx = f"EPSG:{crs_epsg}" if crs_epsg else laz_crs.to_wkt()
-                cx.add_basemap(
-                    ax_map,
-                    crs=crs_for_cx,
-                    source=cx.providers.USGS.USTopo,
-                    zoom=BASEMAP_ZOOM,
-                    reset_extent=False,
-                    attribution_size=5.5,
-                    zorder=0
-                )
-            except Exception as e:
-                print(f"WARNING: basemap failed to load: {e}", file=sys.stderr)
+            crs_epsg = laz_crs.to_epsg() if hasattr(laz_crs, "to_epsg") else None
+            crs_for_cx = f"EPSG:{crs_epsg}" if crs_epsg else laz_crs.to_wkt()
+            aerial_img, aerial_ext = load_aerial(map_bounds, laz_crs)
+            if aerial_img is not None and not isinstance(aerial_img, str):
+                ax_map.imshow(aerial_img, extent=aerial_ext, origin="upper", zorder=0)
+                background = AERIAL_LABEL.upper()
+            elif isinstance(aerial_img, str):   # tile URL
+                try:
+                    cx.add_basemap(ax_map, crs=crs_for_cx, source=AERIAL_SOURCE, reset_extent=False,
+                                   attribution=AERIAL_CREDIT or False, attribution_size=5.5, zorder=0)
+                    background = AERIAL_LABEL.upper()
+                except Exception as e:
+                    print(f"WARNING: aerial tiles failed to load ({e}) - using the street map instead.", file=sys.stderr)
+            if background == "STREET MAP":
+                try:
+                    cx.add_basemap(
+                        ax_map,
+                        crs=crs_for_cx,
+                        source=cx.providers.USGS.USTopo,
+                        zoom=BASEMAP_ZOOM,
+                        reset_extent=False,
+                        attribution_size=5.5,
+                        zorder=0
+                    )
+                except Exception as e:
+                    print(f"WARNING: basemap failed to load: {e}", file=sys.stderr)
+            elif AERIAL_CREDIT and not isinstance(aerial_img, str):
+                ax_map.text(0.005, 0.005, AERIAL_CREDIT, transform=ax_map.transAxes, fontsize=5.5,
+                            color="black", backgroundcolor=(1, 1, 1, 0.7), va="bottom", ha="left", zorder=5)
 
         ortho_wide, ortho_wide_ext = load_cropped_ortho(ORTHO_PATH, roof_bounds, buffer_m=20.0)
         if ortho_wide is not None:
@@ -1522,7 +1633,7 @@ def main():
                 facecolor=f["color"], edgecolor="white", alpha=0.25, lw=0.8, zorder=2
             ))
 
-        ax_map.set_title("SITE CONTEXT MAP (STREET MAP + DRONE ORTHOPHOTO)", fontsize=9.5, fontweight="bold", color="#1B365D", pad=4)
+        ax_map.set_title(f"SITE CONTEXT MAP ({background} + DRONE ORTHOPHOTO)", fontsize=9.5, fontweight="bold", color="#1B365D", pad=4)
         ax_map.set_xticks([])
         ax_map.set_yticks([])
 
