@@ -434,16 +434,18 @@ def basin_3d_fig(F, D, b, show_all=False, ve=3.0, view="proposed", dark=False, m
     net = D[0].get("net") if D else None
     if net and view == "proposed":                 # tile (buried: drawn just above the ground) and risers
         xo, yo = T["x0"] + c0 * T["cell"], T["y1"] - (r0 + (ny - 1) * st) * T["cell"]
-        gsurf = net["ground"]
         tx, ty, tz = [], [], []
         for r_ in net["reaches"]:
-            for c in r_["cells"] + [None]:
-                if c is None or not (r0 <= c // w < r1 and c0 <= c % w < c1):
+            _, xs_, ys_, _, gz = ag.reach_samples(T, net, r_)
+            ci = np.floor((xs_ - T["x0"]) / T["cell"]).astype(int)
+            ri = np.floor((T["y1"] - ys_) / T["cell"]).astype(int)
+            for x_, y_, g_, ok_ in zip(xs_, ys_, gz, (ri >= r0) & (ri < r1) & (ci >= c0) & (ci < c1)):
+                if ok_:
+                    tx.append((x_ - xo) * FT), ty.append((y_ - yo) * FT)
+                    tz.append((g_ * FT - zmin) * ve + 0.6 * ve)
+                else:
                     tx.append(None), ty.append(None), tz.append(None)
-                    continue
-                x_, y_ = ag.cell_xy(T, c)
-                tx.append((x_ - xo) * FT), ty.append((y_ - yo) * FT)
-                tz.append((gsurf[c] * FT - zmin) * ve + 0.6 * ve)
+            tx.append(None), ty.append(None), tz.append(None)
         data.append(go.Scatter3d(x=tx, y=ty, z=tz, mode="lines", hoverinfo="skip", showlegend=False,
                                  line=dict(color="#111111" if not dark else "#f2f2f2", width=5, dash="dash")))
         for r_ in net["risers"]:
@@ -459,7 +461,8 @@ def basin_3d_fig(F, D, b, show_all=False, ve=3.0, view="proposed", dark=False, m
                 data.append(go.Scatter3d(x=[(o["x"] - xo) * FT], y=[(o["y"] - yo) * FT],
                                          z=[(z0f_at(zb, T, o["cell"]) * FT - zmin) * ve + 1.5 * ve],
                                          mode="markers", marker=dict(symbol="diamond", size=5, color="#ffd166"),
-                                         hoverinfo="text", text="Tile outlet", showlegend=False))
+                                         hoverinfo="text", showlegend=False,
+                                         text=f"Tile outlet: invert {o['inv'] * FT:.1f} ft"))
     for q in B:                                   # labels at each ridge top
         x_ = (q["x"] - (T["x0"] + c0 * T["cell"])) * FT
         y_ = (q["y"] - (T["y1"] - (r0 + (ny - 1) * st) * T["cell"])) * FT
@@ -1788,8 +1791,7 @@ def server(input, output, session):
         if net:
             tl = []
             for r_ in net["reaches"]:
-                xs_, ys_ = ag.cell_xy(F["T"], np.array(r_["cells"]))
-                tl.append(feat(to_ll(F, LineString(zip(xs_, ys_))), size=r_["size_in"]))
+                tl.append(feat(to_ll(F, LineString(r_["xy"])), size=r_["size_in"]))
             layers.append(GeoJSON(data=fc(tl), name="Outlet tile",
                                   style={"color": "#141414", "weight": 2.5, "opacity": 0.95, "dashArray": "6 4"}))
             for r_ in net["risers"]:
@@ -1798,17 +1800,18 @@ def server(input, output, session):
                                      title=f"Riser {r_['id']}", icon=DivIcon(html='<div class="riser"></div>',
                                                                             icon_size=[12, 12], icon_anchor=[6, 6])))
             for r_ in net["reaches"]:
-                if len(r_["cells"]) > 6:
-                    xm, ym = ag.cell_xy(F["T"], r_["cells"][len(r_["cells"]) // 2])
+                if r_["len_m"] > 12:
+                    xm, ym = (r_["xy"][0][0] + r_["xy"][1][0]) / 2, (r_["xy"][0][1] + r_["xy"][1][1]) / 2
                     lon, lat = F["to_ll"].transform(float(xm), float(ym))
                     labels.append(Marker(location=(lat, lon), draggable=False, pane="pz_edge", keyboard=False,
                                          icon=DivIcon(html=f'<span class="t-label">{r_["size_in"]}"</span>',
                                                       icon_size=[26, 14], icon_anchor=[-3, 7])))
             for o in net["outlets"]:
+                ok_o = o["stable"] and o.get("drop_ft", 0) < 0.05
                 lon, lat = F["to_ll"].transform(o["x"], o["y"])
                 labels.append(Marker(location=(lat, lon), draggable=False, pane="pz_edge", keyboard=False,
-                                     title="Tile outlet" + ("" if o["daylight"] else ": check the outlet"),
-                                     icon=DivIcon(html=f'<div class="t-out{"" if o["daylight"] else " bad"}"></div>',
+                                     title="Tile outlet" + ("" if ok_o else ": check the outlet"),
+                                     icon=DivIcon(html=f'<div class="t-out{"" if ok_o else " bad"}"></div>',
                                                   icon_size=[14, 14], icon_anchor=[7, 7])))
         if cls:
             layers.append(GeoJSON(data=fc([f for f in cls if not f["properties"]["sel"]]),
@@ -2398,15 +2401,13 @@ def server(input, output, session):
                           "geometry": {"type": "LineString", "coordinates": [list(tf(x0, y0)), list(tf(x1, y1))]}})
         net = designs()[0].get("net") if designs() else None
         if net:
-            T = F["T"]
             for r_ in net["reaches"]:
-                xs_, ys_ = ag.cell_xy(T, np.array(r_["cells"]))
+                (xa, ya), (xb, yb) = r_["xy"]
                 feats.append({"type": "Feature", "properties": {
                     "item": "tile", "size_in": r_["size_in"], "length_ft": round(r_["len_ft"]),
                     "grade_pct": round(r_["grade_min"] * 100, 2), "invert_start_ft": round(r_["inv0"] * FT, 2),
                     "invert_end_ft": round(r_["inv1"] * FT, 2), "carries": " + ".join(r_["basins"])},
-                    "geometry": {"type": "LineString", "coordinates": [list(tf(float(a), float(c)))
-                                                                       for a, c in zip(xs_, ys_)]}})
+                    "geometry": {"type": "LineString", "coordinates": [list(tf(xa, ya)), list(tf(xb, yb))]}})
             for r_ in net["risers"]:
                 feats.append({"type": "Feature", "properties": {"item": "riser", "basin": r_["id"],
                                                                 "invert_ft": round(r_["inv"] * FT, 2),

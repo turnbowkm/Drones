@@ -211,7 +211,12 @@ TILE_N = 0.015            # Manning n of the tile
 TILE_MIN_GRADE = 0.002    # Tile is laid at least this steep (ft/ft) all the way to its outlet
 TILE_MIN_COVER_FT = 2.5   # ...and at least this deep under the finished ground (berms built, borrow dug)
 TILE_MAX_DEPTH_FT = 10.0  # Deeper than this is flagged (trenching gets hard)
-TILE_OUTLET_SEARCH_M = 150.0  # Past the field edge, how far to look for ground low enough for the tile to daylight
+TILE_OUTLET_SEARCH_M = 150.0  # Past the field edge, how far down the drainage way to look for the tile outlet
+TILE_OUTLET_DATA_M = 10.0     # The outlet counts as checked when the drone terrain runs this far past the field edge
+TILE_OUTLET_ABOVE_FT = 0.5    # The outlet pipe empties this far above the channel / ditch bottom (free outfall)
+TILE_OUTLET_PIPE_FT = 20.0    # Rigid outlet pipe at the end (may come out of the bank with little cover)
+TILE_DEPTH_TRADE = 40.0       # Routing: 1 ft deeper outlet is worth this many ft of tile (joins the nearest line)
+TILE_OUTLET_MAX_DROP_FT = 6.0 # Lowest the outlet may be set below the ground there (needs a ditch / channel that deep)
 RISER_HEIGHT_FT = 2.0     # Inlet riser stands this far above the basin floor
 WASCOB_TIE_IN_FT = 10.0   # A ridge ends this far past where the ground rises out of the water (or where the
                           # ground reaches its top, if sooner): no long freeboard-only berm over dry ground
@@ -1087,23 +1092,22 @@ def tile_runs(T, cells, field_mask=None, max_m=1500.0):
     return out_
 
 
-def _step_m(T, a, b):
-    w = T["shape"][1]
-    return T["cell"] * (math.sqrt(2) if (a // w != b // w and a % w != b % w) else 1.0)
-
-
 def tile_network(T, B):
-    """Risers and the outlet tile that drains every basin of a layout.
+    """Risers and the outlet tile that drains every basin of a layout, as a contractor would lay it: straight runs,
+    each at one even grade, falling from the risers down to a stable outlet.
 
-    Each basin's riser stands at the low point of its pool just upstream of the berm. Its tile runs down the flow
-    path (under any berm below it) until it reaches tile already laid for a basin further down, where it ties in,
-    or leaves the field. Past the field edge the tile carries on, at grade, until the ground falls below it and it
-    can outlet (daylight); if that doesn't happen within TILE_OUTLET_SEARCH_M it is flagged.
-
-    Grade: inverts are set from the risers down, each point as high as it can be with TILE_MIN_COVER_FT under the
-    finished ground and at least TILE_MIN_GRADE fall from every pipe above it, so all of it drains to the outlet.
-    Size: every stretch carries the full-head flow of all the risers above it (Manning, flowing full, at the
-    flattest grade it is laid on), and the tile never gets smaller downstream."""
+    Riser: at the low point of each pool, just upstream of the berm (its surface inlet).
+    Outlet: the lowest ground on the drainage way below the field (followed past the field edge through the drone
+    terrain), where the outlet pipe empties TILE_OUTLET_ABOVE_FT above the ditch / channel bottom. The last
+    TILE_OUTLET_PIPE_FT is rigid outlet pipe (it may come out of the bank with little cover).
+    Layout: risers are joined lowest first. Each runs in a straight line to the closest point of the tile already
+    laid (or the outlet), keeping TILE_MIN_GRADE fall and TILE_MIN_COVER_FT under the finished ground (berms built,
+    borrow dug) all along; a join that would need the outlet a little deeper is weighed against a longer run
+    (TILE_DEPTH_TRADE), and the outlet is then lowered as far as the joins need. The terrain only sets depth and
+    cover, not the route.
+    Grade: each run is as steep as the cover allows (the shallowest trench), and never flatter than TILE_MIN_GRADE.
+    Size: each run carries the full-head flow of every riser above it (Manning, flowing full, at its grade) and
+    the tile never gets smaller downstream."""
     cell, w, rec = T["cell"], T["shape"][1], T["rec"]
     if "_z0full" not in T:
         T["_z0full"] = fill_nearest(T["z"])
@@ -1111,11 +1115,12 @@ def tile_network(T, B):
     g2 = z0.copy()
     for b in B:
         g2[b["rows"], b["cols"]] += b["dz"]
-    g = g2.ravel()
+    gf = g2.ravel()
     z0f = z0.ravel()
     has_z = np.isfinite(T["z"]).ravel()
     fieldf = T["field"].ravel()
     cover = TILE_MIN_COVER_FT / M_TO_FT
+    pipe_m = TILE_OUTLET_PIPE_FT / M_TO_FT
     flags = {}
 
     # risers: first cell up the flow path from the ridge centerline that is clear of the berm
@@ -1129,130 +1134,187 @@ def tile_network(T, B):
                 rc = int(k)
                 break
         x, y = cell_xy(T, rc)
-        risers.append({"id": b.get("id", f"#{kb + 1}"), "cell": rc, "x": float(x), "y": float(y), "ground": float(g[rc]),
-                       "q": float(b["q_max"])})
+        risers.append({"id": b.get("id", f"#{kb + 1}"), "cell": rc, "x": float(x), "y": float(y),
+                       "ground": float(gf[rc]), "q": float(b["q_max"])})
+    ids = [r["id"] for r in risers]
 
-    # routes, lowest basin first so the ones above tie into it
-    nxt, outlets, in_net = {}, [], set()
-    for k in sorted(range(len(B)), key=lambda k: -T["acc"][risers[k]["cell"]]):
-        c = risers[k]["cell"]
-        if c in in_net:
-            continue
-        path, end = [c], None
-        while len(path) < 20000:
-            n = int(rec[c])
-            if n == c or not fieldf[n]:
-                end = "outlet"
+    # outlet: the lowest ground on the drainage way below the lowest riser, past the field edge
+    low = min(risers, key=lambda r: r["ground"])
+    c, path_out, L_out, edge_c = low["cell"], [], 0.0, None
+    for _ in range(40000):
+        n = int(rec[c])
+        if n == c or not has_z[n]:
+            break
+        if not fieldf[n]:
+            if edge_c is None:
+                edge_c = c
+            L_out += cell * (math.sqrt(2) if (n // w != c // w and n % w != c % w) else 1.0)
+            if L_out > TILE_OUTLET_SEARCH_M:
                 break
-            path.append(n)
-            if n in in_net:
-                end = "junction"
-                break
-            c = n
-        for a, bb in zip(path[:-1], path[1:]):
-            nxt[a] = bb
-        if end == "outlet":
-            nxt[path[-1]] = None
-            outlets.append(path[-1])
-        in_net.update(path)
+            path_out.append((n, L_out))
+        c = n
+    if path_out:
+        oc, o_ext = min(path_out, key=lambda p: (z0f[p[0]], -p[1]))
+    else:
+        oc, o_ext = c, 0.0
+    ox, oy = cell_xy(T, oc)
+    o_ground = float(z0f[oc])
+    stable = bool(path_out) and path_out[-1][1] >= TILE_OUTLET_DATA_M
+    outlet = {"x": float(ox), "y": float(oy), "cell": int(oc), "ground": o_ground,
+              "inv": o_ground + TILE_OUTLET_ABOVE_FT / M_TO_FT, "stable": stable, "ext_ft": o_ext * M_TO_FT}
 
-    # flows: each riser's full-head flow down its route
-    up = {c: set() for c in in_net}
-    q = dict.fromkeys(in_net, 0.0)
+    # network: nodes (outlet, risers, junctions) joined by straight runs, each from its upper to its lower node.
+    # cap = the highest invert a node can have so that everything above it still drains to it at TILE_MIN_GRADE
+    # with full cover (worked out from the top down); inverts are then set from the outlet up, each run as steep as
+    # the cover allows (the shallowest trench) without going above its cap.
+    step = max(cell / 2, 0.25)
+    o_nat = o_ground + TILE_OUTLET_ABOVE_FT / M_TO_FT
+    nodes = [{"kind": "outlet", "x": outlet["x"], "y": outlet["y"], "G": np.inf, "id": "outlet"}]
+    edges = []
+
+    def line(e_u, e_d):
+        """Samples of a straight run from node e_d (d = 0) up to node e_u: distance from the lower end and the
+        highest invert with full cover there (none needed over the rigid outlet pipe)."""
+        U, D_ = nodes[e_u], nodes[e_d]
+        L = math.hypot(U["x"] - D_["x"], U["y"] - D_["y"])
+        n = max(2, int(L / step) + 1)
+        t = np.linspace(0, 1, n)[1:]
+        d = t * L
+        G = sample(T, g2, D_["x"] + (U["x"] - D_["x"]) * t, D_["y"] + (U["y"] - D_["y"]) * t) - cover
+        if D_["kind"] == "outlet":
+            G = np.where(d > pipe_m, G, np.inf)
+        G[-1] = min(G[-1], U["G"])
+        return {"u": e_u, "d": e_d, "L": L, "dd": d, "G": G, "lim": float(np.min(G - TILE_MIN_GRADE * d))}
+
+    def caps(E):
+        ups = {}
+        for e in E:
+            ups.setdefault(e["d"], []).append(e)
+        cap = {}
+
+        def go(nd):
+            c_ = nodes[nd]["G"]
+            for e in ups.get(nd, []):
+                c_ = min(c_, e["lim"], go(e["u"]) - TILE_MIN_GRADE * e["L"])
+            cap[nd] = c_
+            return c_
+        go(0)
+        return cap
+
+    def split(E, e_i, t):
+        """Put a junction on run e_i at fraction t from its lower end; returns the runs and the junction's node."""
+        e = E[e_i]
+        U, D_ = nodes[e["u"]], nodes[e["d"]]
+        x, y = D_["x"] + (U["x"] - D_["x"]) * t, D_["y"] + (U["y"] - D_["y"]) * t
+        nodes.append({"kind": "junction", "x": x, "y": y, "id": "junction",
+                      "G": float(sample(T, g2, x, y)[0]) - cover})
+        j = len(nodes) - 1
+        return [q for k, q in enumerate(E) if k != e_i] + [line(e["u"], j), line(j, e["d"])], j
+
+    for k in sorted(range(len(risers)), key=lambda k: risers[k]["ground"]):
+        r = risers[k]
+        nodes.append({"kind": "riser", "x": r["x"], "y": r["y"], "G": r["ground"] - cover, "id": r["id"]})
+        rn = len(nodes) - 1
+        r["node"] = rn
+        cap0 = caps(edges)[0] if edges else np.inf
+        drop0 = max(0.0, o_nat - cap0)
+        best = None
+        cands = [(j, None) for j in range(rn)]
+        for e_i, e in enumerate(edges):               # nearest point inside each run
+            U, D_ = nodes[e["u"]], nodes[e["d"]]
+            vx, vy = U["x"] - D_["x"], U["y"] - D_["y"]
+            t = ((r["x"] - D_["x"]) * vx + (r["y"] - D_["y"]) * vy) / max(vx * vx + vy * vy, 1e-9)
+            if 0.03 < t < 0.97:
+                cands.append((None, (e_i, t)))
+        n_before = len(nodes)
+        for j, et in cands:
+            if j is not None:
+                E2, tgt = list(edges), j
+            else:
+                E2, tgt = split(edges, et[0], et[1])
+            if math.hypot(nodes[tgt]["x"] - r["x"], nodes[tgt]["y"] - r["y"]) < 1e-6:
+                del nodes[n_before:]
+                continue
+            new = line(rn, tgt)
+            E2 = E2 + [new]
+            extra = max(0.0, o_nat - caps(E2)[0]) - drop0
+            key = new["L"] + TILE_DEPTH_TRADE * max(0.0, extra)
+            if best is None or key < best[0]:
+                best = (key, j, et, E2, [dict(n_) for n_ in nodes[n_before:]])
+            del nodes[n_before:]
+        _, j, et, E2, extra_nodes = best
+        nodes.extend(extra_nodes)
+        edges = E2
+
+    cap = caps(edges)
+    lo = o_nat - TILE_OUTLET_MAX_DROP_FT / M_TO_FT
+    o_inv = max(min(o_nat, cap[0]), lo)
+    outlet["inv"] = o_inv
+    o_drop = o_nat - o_inv
+    short = {}
+    ups = {}
+    for e in edges:
+        ups.setdefault(e["d"], []).append(e)
+    nodes[0]["inv"] = o_inv
+    stack = [0]
+    while stack:                                       # from the outlet up
+        nd = stack.pop()
+        i_d = nodes[nd]["inv"]
+        for e in ups.get(nd, []):
+            smax = float(np.min((e["G"] - i_d) / e["dd"]))
+            inv_u = min(cap[e["u"]], i_d + smax * e["L"])
+            if inv_u < i_d + TILE_MIN_GRADE * e["L"] - 1e-6:     # only when the outlet can't go low enough
+                inv_u = i_d + TILE_MIN_GRADE * e["L"]
+                short["_any"] = max(short.get("_any", 0.0), o_inv - cap[0])
+            nodes[e["u"]]["inv"] = inv_u
+            stack.append(e["u"])
+    for k_, e in enumerate(edges):
+        e["slope"] = (nodes[e["u"]]["inv"] - nodes[e["d"]]["inv"]) / max(e["L"], 1e-9)
+        nodes[e["u"]]["down"] = k_
+    nodes[0]["down"] = None
+    if short.get("_any", 0) > 0.01:
+        msg = (f"tile: too flat to lay all the tile at {TILE_MIN_GRADE * 100:g}% with {TILE_MIN_COVER_FT:g} ft of "
+               f"cover even with the outlet {TILE_OUTLET_MAX_DROP_FT:g} ft down: short of cover by up to "
+               f"{short['_any'] * M_TO_FT:.1f} ft (raise the ground over it, or find a lower outlet)")
+        for q in risers:
+            flags.setdefault(q["id"], []).append(msg)
+    outlet["drop_ft"] = o_drop * M_TO_FT
+
+    # flows, and each edge's riser list
+    for e in edges:
+        e["basins"], e["q"] = set(), 0.0
     for r in risers:
-        c = r["cell"]
-        while c is not None and c in up:
-            if r["id"] in up[c]:
-                break
-            up[c].add(r["id"])
-            q[c] += r["q"]
-            c = nxt.get(c)
+        nd = r["node"]
+        while nodes[nd]["down"] is not None:
+            e = edges[nodes[nd]["down"]]
+            e["basins"].add(r["id"])
+            e["q"] += r["q"]
+            nd = e["d"]
 
-    # inverts, upstream first (drainage area always grows downstream)
-    pred = {}
-    for a, bb in nxt.items():
-        if bb is not None:
-            pred.setdefault(bb, []).append(a)
-    inv = {}
-    for c in sorted(in_net, key=lambda c: T["acc"][c]):
-        v = g[c] - cover
-        for p in pred.get(c, []):
-            v = min(v, inv[p] - TILE_MIN_GRADE * _step_m(T, p, c))
-        inv[c] = v
-
-    # outlets: on past the field edge until the ground drops below the tile
-    outs = []
-    for o in outlets:
-        c, iv, ext, ok_, no_data = o, inv[o], [], False, False
-        L = 0.0
-        while L < TILE_OUTLET_SEARCH_M:
-            n = int(rec[c])
-            if n == c or not has_z[n]:
-                no_data = True
-                break
-            L += _step_m(T, c, n)
-            iv -= TILE_MIN_GRADE * _step_m(T, c, n)
-            ext.append(n)
-            inv[n] = iv
-            up[n], q[n] = up[o], q[o]
-            c = n
-            if z0f[n] <= iv + 0.05:                 # ground at (or below) the tile: it can outlet here
-                ok_ = True
-                break
-        chain_ = [o] + ext
-        for a, bb in zip(chain_[:-1], chain_[1:]):
-            nxt[a] = bb
-        nxt[chain_[-1]] = None
-        x, y = cell_xy(T, chain_[-1])
-        depth = (z0f[chain_[-1]] - inv[chain_[-1]]) * M_TO_FT
-        outs.append({"cell": int(chain_[-1]), "x": float(x), "y": float(y), "inv": float(inv[chain_[-1]]),
-                     "daylight": ok_, "ext_ft": L * M_TO_FT, "depth_ft": float(depth), "basins": sorted(up[o])})
-        if not ok_ and no_data:
-            msg = (f"tile: the drone terrain ends {L * M_TO_FT:.0f} ft past the field edge with the tile {depth:.1f} ft "
-                   "deep: check there is a ditch or low ground for it to outlet into")
-        elif not ok_:
-            msg = (f"tile: no ground low enough for the tile to outlet within {TILE_OUTLET_SEARCH_M * M_TO_FT:.0f} "
-                   f"ft past the field edge ({depth:.1f} ft deep there): needs an outlet ditch, a pump or a lower outlet")
-        if not ok_:
-            for bid in up[o]:
-                flags.setdefault(bid, []).append(msg)
-
-    # reaches: runs of tile carrying the same risers' water
-    starts = [r["cell"] for r in risers if r["cell"] in up] + \
-             [c for c in nxt if len(pred.get(c, [])) > 1]
-    reaches, seen = [], set()
-    for s0 in sorted(set(starts), key=lambda c: T["acc"][c]):
-        if s0 in seen:
-            continue
-        cells, c = [s0], s0
-        while True:
-            n = nxt.get(c)
-            if n is None:
-                break
-            cells.append(n)
-            if up[n] != up[s0] or len(pred.get(n, [])) > 1:
-                break
-            c = n
-        seen.add(s0)
-        L = sum(_step_m(T, a, bb) for a, bb in zip(cells[:-1], cells[1:]))
-        grades = [(inv[a] - inv[bb]) / _step_m(T, a, bb) for a, bb in zip(cells[:-1], cells[1:])]
-        smin = max(min(grades) if grades else TILE_MIN_GRADE, TILE_MIN_GRADE * 0.999)
-        qq = q[s0]
-        d_in = (qq * TILE_N / (0.463 * math.sqrt(smin))) ** 0.375 * 12 if qq > 0 else 4
-        dep = max((g[c_] if fieldf[c_] else z0f[c_]) - inv[c_] for c_ in cells) * M_TO_FT
-        rr = next((r for r in risers if r["cell"] == s0), None)
-        reaches.append({"cells": cells, "basins": sorted(up[s0]), "q_cfs": qq, "size_in": std_tile(max(d_in, 4)),
-                        "len_m": L, "len_ft": L * M_TO_FT, "grade_min": smin, "inv0": inv[cells[0]],
-                        "inv1": inv[cells[-1]], "depth_max_ft": dep, "from": rr["id"] if rr else "junction",
-                        "to": "outlet" if nxt.get(cells[-1]) is None else "junction",
-                        "outside": not fieldf[cells[-1]]})
-    # never smaller downstream
-    feeders = {}
-    for r_ in reaches:
-        feeders.setdefault(r_["cells"][-1], []).append(r_)
-    for r_ in sorted(reaches, key=lambda r_: T["acc"][r_["cells"][0]]):
-        for r2 in feeders.get(r_["cells"][0], []):
-            if r2 is not r_:
+    reaches = []
+    for e_i, e in enumerate(edges):
+        U, D_ = nodes[e["u"]], nodes[e["d"]]
+        L = math.hypot(U["x"] - D_["x"], U["y"] - D_["y"])
+        n = max(2, int(L / step) + 1)
+        s = np.linspace(0, 1, n)                      # 0 = upper end
+        g = sample(T, g2, U["x"] + (D_["x"] - U["x"]) * s, U["y"] + (D_["y"] - U["y"]) * s)
+        iv = U["inv"] + (D_["inv"] - U["inv"]) * s
+        dist_out = (1 - s) * L if D_["kind"] == "outlet" else np.full(n, np.inf)
+        cov = (g - iv)[dist_out > pipe_m] if (dist_out > pipe_m).any() else g[:1] - iv[:1]
+        qq = e["q"]
+        d_in = (qq * TILE_N / (0.463 * math.sqrt(e["slope"]))) ** 0.375 * 12 if qq > 0 else 4
+        reaches.append({"u": e["u"], "d": e["d"], "xy": [(U["x"], U["y"]), (D_["x"], D_["y"])],
+                        "basins": sorted(e["basins"], key=ids.index), "q_cfs": qq, "size_in": std_tile(max(d_in, 4)),
+                        "len_m": L, "len_ft": L * M_TO_FT, "grade_min": e["slope"], "inv0": U["inv"],
+                        "inv1": D_["inv"], "depth_max_ft": float(np.max(g - iv)) * M_TO_FT,
+                        "cover_min_ft": float(np.min(cov)) * M_TO_FT,
+                        "from": U["id"] if U["kind"] == "riser" else "junction",
+                        "to": D_["id"] if D_["kind"] != "junction" else "junction",
+                        "outside": D_["kind"] == "outlet"})
+    # never smaller downstream: upstream runs first
+    for r_ in sorted(reaches, key=lambda r_: -r_["inv0"]):
+        for r2 in reaches:
+            if r2["d"] == r_["u"]:
                 r_["size_in"] = max(r_["size_in"], r2["size_in"])
     for r_ in reaches:
         a_ft2 = math.pi * (r_["size_in"] / 12) ** 2 / 4
@@ -1260,32 +1322,59 @@ def tile_network(T, B):
         r_["label"] = f"{r_['size_in']} in @ {r_['grade_min'] * 100:.2f}%"
         if r_["depth_max_ft"] > TILE_MAX_DEPTH_FT:
             for bid in r_["basins"]:
-                flags.setdefault(bid, []).append(f"tile: up to {r_['depth_max_ft']:.0f} ft deep to keep its grade")
+                flags.setdefault(bid, []).append(f"tile: up to {r_['depth_max_ft']:.0f} ft deep")
+    reaches.sort(key=lambda r_: -r_["inv0"])
     for r in risers:
-        r["inv"] = float(inv[r["cell"]])
+        r["inv"] = float(nodes[r["node"]]["inv"])
         r["top"] = float(r["ground"] + RISER_HEIGHT_FT / M_TO_FT)
-    return {"reaches": reaches, "risers": risers, "outlets": outs, "inv": inv, "nxt": nxt, "ground": g,
-            "flags": flags}
+    outlet["basins"] = list(ids)
+    outlet["size_in"] = max((r_["size_in"] for r_ in reaches if r_["outside"]), default=4)
+    msg = None
+    if o_drop > 0.01:
+        msg = (f"tile outlet: needs a ditch or channel {(o_drop * M_TO_FT + TILE_OUTLET_ABOVE_FT):.1f} ft below the "
+               f"ground at the outlet ({TILE_OUTLET_ABOVE_FT:g} ft under the pipe) to drain the basins with full cover"
+               + ("" if stable else f"; the drone terrain ends {o_ext * M_TO_FT:.0f} ft past the field edge, so "
+                  "confirm it there or fly further downstream"))
+    elif not stable:
+        msg = (f"tile outlet: the drone terrain ends {o_ext * M_TO_FT:.0f} ft past the field edge: confirm a stable "
+               "outlet there (a ditch or channel below the pipe, with riprap) or fly further downstream")
+    if msg:
+        for bid in ids:
+            flags.setdefault(bid, []).append(msg)
+    return {"reaches": reaches, "risers": risers, "outlets": [outlet], "nodes": nodes, "g2": g2, "flags": flags}
+
+
+def reach_samples(T, net, r, step=None):
+    """Points along a tile run from its upper end: station (m), x, y, invert (m), finished ground (m)."""
+    (xu, yu), (xd, yd) = r["xy"]
+    L = r["len_m"]
+    n = max(2, int(L / (step or max(T["cell"] / 2, 0.25))) + 1)
+    s = np.linspace(0, 1, n)
+    xs, ys = xu + (xd - xu) * s, yu + (yd - yu) * s
+    return s * L, xs, ys, r["inv0"] + (r["inv1"] - r["inv0"]) * s, sample(T, net["g2"], xs, ys)
 
 
 def write_tile_csv(path, nets, T, crs=None):
-    """Risers and tile stretches for staking: inverts (survey datum, ft), grade, size, depth, flow."""
+    """Risers, tile runs and outlet for staking: straight runs between the points given (x, y in the map's
+    coordinates), inverts in the survey datum (ft), grade, size, depth, flow."""
     with open(path, "w") as f:
-        f.write("system,item,from,to,size_in,length_ft,grade_pct,invert_start_ft,invert_end_ft,max_depth_ft,"
-                "flow_cfs,velocity_fps,x,y,ground_ft,top_ft,notes\n")
+        f.write("system,item,from,to,size_in,length_ft,grade_pct,invert_upper_ft,invert_lower_ft,max_depth_ft,"
+                "min_cover_ft,flow_cfs,velocity_fps,x_upper,y_upper,x_lower,y_lower,ground_ft,top_ft,notes\n")
         for sid, net in nets:
             for r in net["risers"]:
-                f.write(f"{sid},riser,{r['id']},,,,,{r['inv'] * M_TO_FT:.2f},,,{r['q']:.2f},,{r['x']:.2f},{r['y']:.2f},"
-                        f"{r['ground'] * M_TO_FT:.2f},{r['top'] * M_TO_FT:.2f},\n")
+                f.write(f"{sid},riser,{r['id']},,,,,{r['inv'] * M_TO_FT:.2f},,,,{r['q']:.2f},,{r['x']:.2f},"
+                        f"{r['y']:.2f},,,{r['ground'] * M_TO_FT:.2f},{r['top'] * M_TO_FT:.2f},\n")
             for k, r in enumerate(net["reaches"]):
-                x0, y0 = cell_xy(T, r["cells"][0])
+                (xu, yu), (xd, yd) = r["xy"]
                 f.write(f"{sid},tile {k + 1},{r['from']},{r['to']},{r['size_in']},{r['len_ft']:.0f},"
                         f"{r['grade_min'] * 100:.2f},{r['inv0'] * M_TO_FT:.2f},{r['inv1'] * M_TO_FT:.2f},"
-                        f"{r['depth_max_ft']:.1f},{r['q_cfs']:.2f},{r['v_fps']:.2f},{x0:.2f},{y0:.2f},,,"
-                        f"\"carries {' + '.join(r['basins'])}{'; outlet pipe past the field edge' if r['outside'] else ''}\"\n")
+                        f"{r['depth_max_ft']:.1f},{r['cover_min_ft']:.1f},{r['q_cfs']:.2f},{r['v_fps']:.2f},"
+                        f"{xu:.2f},{yu:.2f},{xd:.2f},{yd:.2f},,,\"carries {' + '.join(r['basins'])}\"\n")
             for o in net["outlets"]:
-                f.write(f"{sid},outlet,,,,{o['ext_ft']:.0f},,{o['inv'] * M_TO_FT:.2f},,{o['depth_ft']:.1f},,,{o['x']:.2f},"
-                        f"{o['y']:.2f},,,\"{'daylights' if o['daylight'] else 'check the outlet'}\"\n")
+                f.write(f"{sid},outlet,,,{o['size_in']},{TILE_OUTLET_PIPE_FT:g},,,{o['inv'] * M_TO_FT:.2f},,,,,,,"
+                        f"{o['x']:.2f},{o['y']:.2f},{o['ground'] * M_TO_FT:.2f},,\"rigid outlet pipe with animal guard, "
+                        f"{TILE_OUTLET_ABOVE_FT:g} ft above the channel bottom, riprap below; "
+                        f"{'stable outlet' if o['stable'] else 'confirm the outlet (drone terrain ends here)'}\"\n")
 
 
 def basin_cost(b, tile_m):
@@ -1310,13 +1399,14 @@ def add_costs(T, B):
     qb = {i: float(b["q_max"]) for i, b in zip(ids, B)}
     for bid, b in zip(ids, B):
         own = [r for r in net["reaches"] if r["from"] == bid]
-        tile_usd = sum(r["len_ft"] * tile_price(r["size_in"]) * qb[bid] / max(sum(qb[i] for i in r["basins"]), 1e-9)
+        tile_usd = sum(r["len_ft"] * tile_price(r["size_in"]) * max(qb[bid], 0.02)
+                       / sum(max(qb[i], 0.02) for i in r["basins"])
                        for r in net["reaches"] if bid in r["basins"])
         b["net"] = net
         b["riser"] = next(r for r in net["risers"] if r["id"] == bid)
         if own:
             b["tile_in"] = own[0]["size_in"]
-        b["flags"] = [f for f in b["flags"] if not f.startswith("tile:")] + net["flags"].get(bid, [])
+        b["flags"] = [f for f in b["flags"] if not f.startswith(("tile:", "tile outlet:"))] + net["flags"].get(bid, [])
         k = {"earthwork": b["fill_m3"] * M3_TO_CY * COST_EARTH_USD_CY, "riser": COST_RISER_USD, "tile": tile_usd,
              "seeding": b.get("grass_ac", 0.0) * COST_SEED_USD_AC}
         k["total"] = sum(k.values())
@@ -1978,7 +2068,7 @@ def wascob_series(T, sysd, P10):
         tried = set()
         for _ in range(4):
             cost0 = add_costs(T, final)
-            nflag0 = sum(1 for q in final if any(not f.startswith("tile:") for f in q["flags"]))
+            nflag0 = sum(1 for q in final if any(not f.startswith(("tile:", "tile outlet:")) for f in q["flags"]))
             swap = None
             for b in final:
                 if b["cell"] in tried:
@@ -1988,7 +2078,7 @@ def wascob_series(T, sysd, P10):
                 if not ss or any(x in cells for x in ss):
                     continue
                 c2, f2 = _series_designs(T, [c for c in cells if c != b["cell"]] + ss, P10, sed_rate)
-                if add_costs(T, f2) < cost0 and sum(1 for q in f2 if any(not f.startswith("tile:") for f in q["flags"])) <= nflag0:
+                if add_costs(T, f2) < cost0 and sum(1 for q in f2 if any(not f.startswith(("tile:", "tile outlet:")) for f in q["flags"])) <= nflag0:
                     swap = (c2, f2)
                     break
             if swap is None:
@@ -2751,29 +2841,25 @@ TILE_COLOR = "#1c1c1c"
 
 
 def tile_lines(T, net):
-    """(xs, ys, reach) of each tile stretch, for drawing on a map."""
-    out_ = []
-    for r in net["reaches"]:
-        xs, ys = cell_xy(T, np.array(r["cells"]))
-        out_.append((np.asarray(xs), np.asarray(ys), r))
-    return out_
+    """(xs, ys, run) of each straight tile run, for drawing on a map."""
+    return [(np.array([r["xy"][0][0], r["xy"][1][0]]), np.array([r["xy"][0][1], r["xy"][1][1]]), r)
+            for r in net["reaches"]]
 
 
 def draw_tile_plan(ax, T, net, labels=True, lw=1.4):
-    """Tile (dashed, with a white edge), risers (circles) and outlets (triangles) on a plan map."""
+    """Tile runs (dashed, with a white edge), risers (circles) and the outlet (triangle) on a plan map."""
     import matplotlib.patheffects as pe
     halo = [pe.Stroke(linewidth=lw + 1.8, foreground="white"), pe.Normal()]
     for xs, ys, r in tile_lines(T, net):
         ax.plot(xs, ys, color=TILE_COLOR, lw=lw, ls=(0, (4, 2)), zorder=7, path_effects=halo)
-        if labels and len(xs) > 3:
-            m = len(xs) // 2
-            ax.text(xs[m], ys[m], f" {r['size_in']}\"", fontsize=5.5, color=TILE_COLOR, zorder=9, va="center",
-                    bbox=dict(facecolor="white", edgecolor="none", alpha=0.7, pad=0.3))
+        if labels and r["len_m"] > 12:
+            ax.text(xs.mean(), ys.mean(), f" {r['size_in']}\"", fontsize=5.5, color=TILE_COLOR, zorder=9,
+                    va="center", bbox=dict(facecolor="white", edgecolor="none", alpha=0.7, pad=0.3))
     for r in net["risers"]:
         ax.plot(r["x"], r["y"], marker="o", ms=4.5, mfc="white", mec=TILE_COLOR, mew=1.3, zorder=10)
     for o in net["outlets"]:
-        ax.plot(o["x"], o["y"], marker="^", ms=6, mfc="white" if o["daylight"] else YELLOW, mec=TILE_COLOR,
-                mew=1.1, zorder=10)
+        ax.plot(o["x"], o["y"], marker="^", ms=6, mfc="white" if o["stable"] and o.get("drop_ft", 0) < 0.05
+                else YELLOW, mec=TILE_COLOR, mew=1.1, zorder=10)
 
 
 def tile_legend_handles():
@@ -2784,43 +2870,21 @@ def tile_legend_handles():
 
 def tile_on_line(T, net, x0, y0, u, d0, d1, lateral_m=12.0):
     """The tile that runs near a section line (through x0, y0 along u, from d0 to d1 m), projected onto it: the
-    stations (m) and inverts (m), following the riser's own tile down from the section's start."""
-    cells = np.fromiter(net["inv"].keys(), int)
-    if not len(cells):
+    stations (m) and inverts (m), one per metre of station (the lowest where runs overlap)."""
+    D_, I_ = [], []
+    for r in net["reaches"]:
+        _, xs, ys, iv, _ = reach_samples(T, net, r)
+        d = (xs - x0) * u[0] + (ys - y0) * u[1]
+        lat = np.abs(-(xs - x0) * u[1] + (ys - y0) * u[0])
+        k = (d >= d0) & (d <= d1) & (lat <= lateral_m)
+        D_.append(d[k])
+        I_.append(iv[k])
+    d, iv = np.concatenate(D_), np.concatenate(I_)
+    if len(d) < 2:
         return np.array([]), np.array([])
-    cx, cy = cell_xy(T, cells)
-    d = (cx - x0) * u[0] + (cy - y0) * u[1]
-    lat = np.abs(-(cx - x0) * u[1] + (cy - y0) * u[0])
-    k = (d >= d0) & (d <= d1) & (lat <= lateral_m)
-    if k.sum() < 2:
-        return np.array([]), np.array([])
-    d, iv = d[k], np.array([net["inv"][c] for c in cells[k]])
-    o = np.argsort(d)
-    d, iv = d[o], iv[o]
-    # one invert per metre of station (the lowest: where branches overlap, the one through the berm)
     bins = np.floor(d).astype(int)
-    keep = np.r_[True, bins[1:] != bins[:-1]]
-    out_d, out_iv = [], []
-    for i in np.flatnonzero(keep):
-        j = i + 1
-        while j < len(bins) and bins[j] == bins[i]:
-            j += 1
-        out_d.append(d[i:j].mean())
-        out_iv.append(iv[i:j].min())
-    return np.array(out_d), np.array(out_iv)
-
-
-def tile_inv_along(T, net, xs, ys, tol_m=None):
-    """Tile invert (m) at points along a line: NaN where no tile runs within tol of the point."""
-    tol = tol_m or 1.6 * T["cell"]
-    cells = np.fromiter(net["inv"].keys(), int)
-    if not len(cells):
-        return np.full(len(xs), np.nan)
-    cx, cy = cell_xy(T, cells)
-    iv = np.array([net["inv"][c] for c in cells])
-    d2 = (np.asarray(xs)[:, None] - cx[None, :]) ** 2 + (np.asarray(ys)[:, None] - cy[None, :]) ** 2
-    k = d2.argmin(axis=1)
-    return np.where(np.sqrt(d2[np.arange(len(xs)), k]) <= tol, iv[k], np.nan)
+    ub = np.unique(bins)
+    return (np.array([d[bins == b_].mean() for b_ in ub]), np.array([iv[bins == b_].min() for b_ in ub]))
 
 
 def draw_tile_section(ax, T, bsn, xs, ys, st_ft, color=TILE_COLOR):
@@ -2837,65 +2901,69 @@ def draw_tile_section(ax, T, bsn, xs, ys, st_ft, color=TILE_COLOR):
                 solid_capstyle="butt", zorder=4, label="Riser")
 
 
-def tile_path(net, start):
-    c, path = start, []
-    while c is not None and c not in path:
-        path.append(c)
-        c = net["nxt"].get(c)
-    return path
+def tile_route(net, riser_id):
+    """The runs from a riser down to the outlet, in order."""
+    nodes = net["nodes"]
+    by_u = {r["u"]: r for r in net["reaches"]}
+    nd = next((k for k, n in enumerate(nodes) if n["kind"] == "riser" and n["id"] == riser_id), None)
+    out_ = []
+    while nd is not None and nd in by_u and len(out_) < 200:
+        out_.append(by_u[nd])
+        nd = by_u[nd]["d"]
+    return out_
 
 
 def tile_page(pdf, T, net, title, B=None):
-    """Tile profiles from each riser to the outlet (finished ground, tile invert, sizes and grades) and a table of
-    every stretch: what a contractor needs to lay it to grade."""
-    fig = page(title, f"Outlet tile laid at least {TILE_MIN_GRADE * 100:g}% fall to its outlet and at least "
-                      f"{TILE_MIN_COVER_FT:g} ft under the finished ground (berms built, borrow dug). Each stretch is "
-                      f"sized for the full-head flow of every riser above it, flowing full (n = {TILE_N:g}) at its "
-                      "flattest grade, and never gets smaller downstream. Elevations in the survey datum (ft).")
-    rs = sorted(net["risers"], key=lambda r: -len(tile_path(net, r["cell"])))[:4]
-    n = max(1, len(rs))
+    """Tile profiles from risers to the outlet (finished ground, tile invert, sizes and grades) and a table of
+    every straight run: what a contractor needs to lay it to grade."""
+    o = net["outlets"][0]
+    fig = page(title, f"Straight runs, each at one even grade, falling from the risers to the outlet: at least "
+                      f"{TILE_MIN_GRADE * 100:g}% fall and {TILE_MIN_COVER_FT:g} ft of cover under the finished ground "
+                      f"(berms built, borrow dug). Each run is sized for the full-head flow of every riser above it "
+                      f"(flowing full, n = {TILE_N:g}) and never gets smaller downstream. Stable outlet: the last "
+                      f"{TILE_OUTLET_PIPE_FT:g} ft is rigid pipe with an animal guard, emptying "
+                      f"{TILE_OUTLET_ABOVE_FT:g} ft above the channel bottom onto riprap. Elevations: survey datum (ft).")
+    routes = sorted(((r["id"], tile_route(net, r["id"])) for r in net["risers"]),
+                    key=lambda p: -sum(q["len_m"] for q in p[1]))
+    shown, covered = [], set()
+    for rid, rt in routes:                           # longest first, then any riser whose runs aren't drawn yet
+        if rt and (not shown or not {id(q) for q in rt} <= covered):
+            shown.append((rid, rt))
+            covered |= {id(q) for q in rt}
+        if len(shown) == 4:
+            break
+    n = max(1, len(shown))
     hgt = 0.50 / n
-    g, z0 = net["ground"], T["_z0full"].ravel()
-    fieldf = T["field"].ravel()
-    w = T["shape"][1]
-    size_at = {}
-    for r_ in net["reaches"]:
-        for c in r_["cells"][:-1]:
-            size_at[c] = r_
-    for k, r in enumerate(rs):
-        ax = fig.add_axes([0.08, 0.88 - (k + 1) * hgt + 0.02, 0.86, hgt - 0.045])
-        path = tile_path(net, r["cell"])
-        st = np.concatenate([[0], np.cumsum([T["cell"] * (math.sqrt(2) if (a // w != b // w and a % w != b % w)
-                                                          else 1.0) for a, b in zip(path[:-1], path[1:])])])
-        gr = np.array([g[c] if fieldf[c] else z0[c] for c in path]) * M_TO_FT
-        iv = np.array([net["inv"][c] for c in path]) * M_TO_FT
-        S = st * M_TO_FT
-        ax.fill_between(S, iv, gr, color="#efe6d6", lw=0)
-        ax.plot(S, gr, color="#5b4a2e", lw=1, label="Finished ground")
-        ax.plot(S, iv, color=TILE_COLOR, lw=1.6, label="Tile invert")
-        ax.plot([0, 0], [iv[0], r["top"] * M_TO_FT], color=TILE_COLOR, lw=3, solid_capstyle="butt")
-        ax.text(0, r["top"] * M_TO_FT, f" riser {r['id']}", fontsize=6, va="bottom")
-        last = None
-        for i, c in enumerate(path[:-1]):
-            rr = size_at.get(c)
-            if rr is not None and rr is not last:
-                j = min(len(path) - 1, i + max(1, len(rr["cells"]) // 2))
-                ax.text(S[j], iv[j] - 0.4, f"{rr['size_in']}\" @ {rr['grade_min'] * 100:.2f}%", fontsize=5.5,
-                        ha="center", va="top", color=TILE_COLOR)
-                if last is not None:
-                    ax.axvline(S[i], color="#999999", lw=0.6, ls=":")
-                last = rr
-            if c != r["cell"] and any(q["cell"] == c for q in net["risers"]):
-                q = next(q for q in net["risers"] if q["cell"] == c)
-                ax.plot([S[i], S[i]], [iv[i], q["top"] * M_TO_FT], color=TILE_COLOR, lw=2, alpha=0.6)
-                ax.text(S[i], q["top"] * M_TO_FT, f" {q['id']}", fontsize=5.5, va="bottom", color="#555555")
-            if not fieldf[c] and (i == 0 or fieldf[path[i - 1]]):
-                ax.axvline(S[i], color="#bbbbbb", lw=0.8)
-                ax.text(S[i], ax.get_ylim()[1], " field edge", fontsize=5.5, color="#888888", va="top")
-        ax.plot(S[-1], iv[-1], marker="^", color=TILE_COLOR, ms=5)
+    risers = {r["id"]: r for r in net["risers"]}
+    for k, (rid, rt) in enumerate(shown):
+        ax = fig.add_axes([0.08, 0.86 - (k + 1) * hgt + 0.02, 0.86, hgt - 0.045])
+        S0 = 0.0
+        for i, run in enumerate(rt):
+            st, _, _, iv, g = reach_samples(T, net, run)
+            S = (S0 + st) * M_TO_FT
+            ax.fill_between(S, iv * M_TO_FT, g * M_TO_FT, color="#efe6d6", lw=0)
+            ax.plot(S, g * M_TO_FT, color="#5b4a2e", lw=1, label="Finished ground" if i == 0 else None)
+            ax.plot(S, iv * M_TO_FT, color=TILE_COLOR, lw=1.6, label="Tile invert" if i == 0 else None)
+            ax.text(S.mean(), iv.mean() * M_TO_FT - 0.3, f"{run['size_in']}\" @ {run['grade_min'] * 100:.2f}%\n"
+                    f"{run['len_ft']:.0f} ft", fontsize=5.5, ha="center", va="top", color=TILE_COLOR)
+            if i:
+                ax.axvline(S[0], color="#999999", lw=0.6, ls=":")
+            un = net["nodes"][run["u"]]
+            if un["kind"] == "riser":
+                rr = risers[un["id"]]
+                ax.plot([S[0]] * 2, [rr["inv"] * M_TO_FT, rr["top"] * M_TO_FT], color=TILE_COLOR,
+                        lw=3 if i == 0 else 2, alpha=1 if i == 0 else 0.6, solid_capstyle="butt")
+                ax.text(S[0], rr["top"] * M_TO_FT, f" riser {rr['id']}" if i == 0 else f" {rr['id']}",
+                        fontsize=6 if i == 0 else 5.5, va="bottom", color="#191919" if i == 0 else "#555555")
+            elif i:
+                ax.text(S[0], iv[0] * M_TO_FT + 0.3, " junction", fontsize=5.5, color="#555555", va="bottom")
+            S0 += run["len_m"]
+        ax.plot(S0 * M_TO_FT, o["inv"] * M_TO_FT, marker="^", color=TILE_COLOR, ms=5)
+        ax.plot([S0 * M_TO_FT - TILE_OUTLET_PIPE_FT, S0 * M_TO_FT], [o["ground"] * M_TO_FT] * 2, alpha=0)
+        ax.text(S0 * M_TO_FT, o["inv"] * M_TO_FT, "outlet ", fontsize=5.5, ha="right", va="bottom")
         ax.set_ylabel("ft", fontsize=6)
         ax.tick_params(labelsize=6)
-        ax.set_title(f"From riser {r['id']} to the outlet", fontsize=7.5, loc="left", color=NAVY)
+        ax.set_title(f"From riser {rid} to the outlet", fontsize=7.5, loc="left", color=NAVY)
         if k == 0:
             ax.legend(fontsize=6, frameon=False, loc="upper right")
         if k == n - 1:
@@ -2904,20 +2972,20 @@ def tile_page(pdf, T, net, title, B=None):
             ax.spines[sp].set_visible(False)
     rows_ = [[f"{i + 1}", r_["from"], r_["to"], " + ".join(r_["basins"]), f"{r_['size_in']}", f"{r_['len_ft']:,.0f}",
               f"{r_['grade_min'] * 100:.2f}", f"{r_['inv0'] * M_TO_FT:.2f}", f"{r_['inv1'] * M_TO_FT:.2f}",
-              f"{r_['depth_max_ft']:.1f}", f"{r_['q_cfs']:.2f}", f"{r_['v_fps']:.1f}"]
+              f"{r_['depth_max_ft']:.1f}", f"{r_['cover_min_ft']:.1f}", f"{r_['q_cfs']:.2f}", f"{r_['v_fps']:.1f}"]
              for i, r_ in enumerate(net["reaches"])]
-    for o in net["outlets"]:
-        rows_.append(["Outlet", "", "", "", "", f"{o['ext_ft']:,.0f}", "", f"{o['inv'] * M_TO_FT:.2f}", "",
-                      f"{o['depth_ft']:.1f}", "", "daylights" if o["daylight"] else "check"])
-    tax = fig.add_axes([0.05, 0.06, 0.90, 0.30])
+    rows_.append(["Outlet", "", "", "", f"{o['size_in']}", f"{TILE_OUTLET_PIPE_FT:g} rigid", "", "",
+                  f"{o['inv'] * M_TO_FT:.2f}", "", "", "", "ok" if o["stable"] and o.get("drop_ft", 0) < 0.05 else "check"])
+    tax = fig.add_axes([0.04, 0.06, 0.92, 0.30])
     tax.axis("off")
     hh = min(1.0, 0.075 * (len(rows_) + 1))
-    table(tax, rows_, ["#", "From", "To", "Carries", "Size\nin", "Length\nft", "Grade\n% (min)", "Invert\nstart ft",
-                       "Invert\nend ft", "Max\ndepth ft", "Flow\ncfs", "Velocity\nft/s"], [0, 1 - hh, 1, hh],
-          [0.05, 0.08, 0.08, 0.18, 0.06, 0.08, 0.08, 0.09, 0.09, 0.08, 0.07, 0.08], fs=6.2)
+    table(tax, rows_, ["#", "From", "To", "Carries", "Size\nin", "Length\nft", "Grade\n%", "Invert\nupper ft",
+                       "Invert\nlower ft", "Max\ndepth ft", "Min\ncover ft", "Flow\ncfs", "Velocity\nft/s"],
+          [0, 1 - hh, 1, hh], [0.05, 0.07, 0.07, 0.19, 0.05, 0.08, 0.06, 0.08, 0.08, 0.07, 0.07, 0.06, 0.07], fs=6.2)
     fl = sorted({f for fs_ in net["flags"].values() for f in fs_})
     if fl:
-        fig.text(0.05, 0.045, textwrap.fill("Check: " + "; ".join(f_.replace("tile: ", "") for f_ in fl), 150),
+        fig.text(0.05, 0.05, "\n".join(textwrap.fill("Check: " + f_.replace("tile outlet: ", "outlet: ")
+                                                     .replace("tile: ", ""), 150) for f_ in fl),
                  fontsize=6.5, color="#9a3b00", va="top")
     pdf.savefig(fig, dpi=200)
     plt.close(fig)
@@ -3296,13 +3364,14 @@ def wascob_3d_page(pdf, T, s, wascob_dz):
             net = s["B"][0]["net"]
             x00 = (cols.start + 0.5) * T["cell"] * M_TO_FT
             y00 = (rows.stop - 0.5) * T["cell"] * M_TO_FT
-            for txs, tys, _r in tile_lines(T, net):
-                kk = [i for i, c in enumerate(_r["cells"]) if rows.start <= c // T["shape"][1] < rows.stop
-                      and cols.start <= c % T["shape"][1] < cols.stop]
-                if len(kk) > 1:
-                    gz = np.array([net["ground"][_r["cells"][i]] for i in kk]) * M_TO_FT - zmin
-                    ax.plot((txs[kk] - T["x0"]) * M_TO_FT - x00, (tys[kk] - T["y1"]) * M_TO_FT + y00, gz + 0.3,
-                            color=TILE_COLOR, lw=1.1, ls=(0, (4, 2)), zorder=15)
+            for _r in net["reaches"]:
+                _, txs, tys, _, gz = reach_samples(T, net, _r)
+                ci = np.floor((txs - T["x0"]) / T["cell"]).astype(int)
+                ri = np.floor((T["y1"] - tys) / T["cell"]).astype(int)
+                kk = (ri >= rows.start) & (ri < rows.stop) & (ci >= cols.start) & (ci < cols.stop)
+                if kk.sum() > 1:
+                    ax.plot((txs[kk] - T["x0"]) * M_TO_FT - x00, (tys[kk] - T["y1"]) * M_TO_FT + y00,
+                            gz[kk] * M_TO_FT - zmin + 0.3, color=TILE_COLOR, lw=1.1, ls=(0, (4, 2)), zorder=15)
             for r in net["risers"]:
                 rx, ry = (r["x"] - T["x0"]) * M_TO_FT - x00, (r["y"] - T["y1"]) * M_TO_FT + y00
                 if 0 <= rx <= np.ptp(X) and 0 <= ry <= np.ptp(Y):
