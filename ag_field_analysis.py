@@ -2808,6 +2808,8 @@ def main():
     outputs.append("earthwork.csv")
     if any(s_["B"] for s_ in systems):
         write_tile_csv(out("tile.csv"), [(s_["id"], s_["B"][0]["net"]) for s_ in systems if s_["B"]], T, crs)
+        write_profile_csv(out("tile_profile.csv"), [(s_["id"], s_["B"], s_["B"][0].get("net")) for s_ in systems
+                                                    if s_["B"]], T)
         outputs.append("tile.csv")
     ww_sec = [(s, sec) for s in systems for sec in waterway_sections(T, s)]
     if ww_sec:
@@ -2840,6 +2842,7 @@ def main():
                 wascob_plan_page(pdf, T, s, wascob_dz, CTX)
                 if s["B"][0].get("net"):
                     tile_page(pdf, T, s["B"][0]["net"], f"System {s['id']}: Risers and Outlet Tile")
+                system_profile_pages(pdf, T, s["B"], s["B"][0].get("net"), f"System {s['id']}")
                 specs_page(pdf, s["B"], s["B"][0].get("net"), f"System {s['id']}: Construction Specifications and O&M")
             if s["W"]["reaches"]:
                 waterway_page(pdf, T, s, CTX)
@@ -3033,6 +3036,209 @@ def tile_page(pdf, T, net, title, B=None):
                  fontsize=6.5, color="#9a3b00", va="top")
     pdf.savefig(fig, dpi=200)
     plt.close(fig)
+
+
+def profile_routes(net):
+    """The tile routes to draw as profiles: the longest riser-to-outlet line first, then each branch from its riser
+    down to where it joins a line already drawn. Each: (riser id, runs, id of the node it joins or None)."""
+    routes = sorted(((r["id"], tile_route(net, r["id"])) for r in net["risers"]),
+                    key=lambda p: -sum(q["len_m"] for q in p[1]))
+    out_, covered = [], set()
+    for rid, rt in routes:
+        part = []
+        for run in rt:
+            if id(run) in covered:
+                break
+            part.append(run)
+        if part:
+            covered |= {id(q) for q in part}
+            jn = None if part[-1] is rt[-1] else net["nodes"][part[-1]["d"]]
+            out_.append((rid, part, (jn.get("id") or "junction") if jn else None))
+    return out_
+
+
+def profile_samples(T, net, B, runs, step=None):
+    """Stations along a tile route (ft from its upper riser) with existing and finished ground, the water at full
+    level, the tile invert and depth, and which basin's berm or pool each point is in."""
+    if "_z0full" not in T:
+        T["_z0full"] = fill_nearest(T["z"])
+    fp = np.full(T["z"].shape, -1, np.int32)
+    wl = np.full(T["z"].shape, np.nan)
+    for k, b in enumerate(B):
+        sub = fp[b["rows"], b["cols"]]
+        sub[b["footprint"]] = k
+        w = wl[b["rows"], b["cols"]]
+        w[b["pool"] & ~b["footprint"]] = b["WL"]
+    S0, rows = 0.0, []
+    for run in runs:
+        st, xs, ys, iv, g = reach_samples(T, net, run, step)
+        ri = np.clip(np.floor((T["y1"] - ys) / T["cell"]).astype(int), 0, fp.shape[0] - 1)
+        ci = np.clip(np.floor((xs - T["x0"]) / T["cell"]).astype(int), 0, fp.shape[1] - 1)
+        z0 = sample(T, T["_z0full"], xs, ys)
+        for j in range(len(st)):
+            rows.append((S0 + st[j], xs[j], ys[j], z0[j], g[j], wl[ri[j], ci[j]], iv[j], fp[ri[j], ci[j]], run))
+        S0 += run["len_m"]
+    a = lambda i: np.array([r_[i] for r_ in rows], float)  # noqa: E731
+    return {"s": a(0) * M_TO_FT, "x": a(1), "y": a(2), "z0": a(3) * M_TO_FT, "g": a(4) * M_TO_FT,
+            "wl": a(5) * M_TO_FT, "inv": a(6) * M_TO_FT, "fp": a(7).astype(int), "run": [r_[8] for r_ in rows]}
+
+
+def sta(ft):
+    """Station label, e.g. 3+45."""
+    return f"{int(ft // 100)}+{int(round(ft % 100)):02d}" if round(ft % 100) < 100 else f"{int(ft // 100) + 1}+00"
+
+
+def system_profile_pages(pdf, T, B, net, title):
+    """Complete profile of the system along the tile: existing and finished ground, every berm the tile passes
+    under (fill brown, borrow orange, its top elevation), the water at full level, the tile invert, risers and
+    outlet, a depth strip, and a station cut sheet for staking and grade control."""
+    if not net:
+        return
+    o = net["outlets"][0]
+    risers = {r["id"]: r for r in net["risers"]}
+    for pi, (rid, runs, joins) in enumerate(profile_routes(net)):
+        P = profile_samples(T, net, B, runs)
+        Ltot = P["s"][-1]
+        to_ = "the outlet" if joins is None else f"riser {joins} (joins the line above)"
+        fig = page(f"{title}: Profile {pi + 1}, riser {rid} to {to_}",
+                   "Along the tile, upstream riser at station 0+00. Existing ground (drone), finished ground with the "
+                   "berms built and borrow dug, the water at its full design level, and the tile invert, each run "
+                   "straight at one grade. Depth = finished ground to invert. Elevations: survey datum (ft); vertical "
+                   "scale exaggerated.")
+        ax = fig.add_axes([0.08, 0.53, 0.86, 0.33])
+        s, z0, g, inv, wl = P["s"], P["z0"], P["g"], P["inv"], P["wl"]
+        ax.fill_between(s, z0, g, where=g > z0 + 0.03, color="#8b5a2b", alpha=0.85, lw=0, label="Berm (fill)")
+        ax.fill_between(s, g, z0, where=g < z0 - 0.03, color="#f2a65a", alpha=0.75, lw=0, label="Borrow (cut)")
+        wet = np.isfinite(wl) & (wl > g)
+        ax.fill_between(s, g, np.where(wet, wl, g), where=wet, color="#2a7bd6", alpha=0.55, lw=0,
+                        label="Water at full level")
+        ax.plot(s, z0, color="#7a7a7a", lw=0.9, ls="--", label="Existing ground")
+        ax.plot(s, g, color="#3b2a14", lw=1.2, label="Finished ground")
+        ax.fill_between(s, inv, g, color="#efe6d6", alpha=0.45, lw=0, zorder=0)
+        ax.plot(s, inv, color=TILE_COLOR, lw=2.0, label="Tile invert", zorder=6)
+        ytop = np.nanmax(np.r_[g, np.where(wet, wl, np.nan)])
+        # each run: size and grade; a tick at each run's ends
+        S0 = 0.0
+        for run in runs:
+            m = (s >= S0 * M_TO_FT - 1e-6) & (s <= (S0 + run["len_m"]) * M_TO_FT + 1e-6)
+            if run["len_ft"] >= 0.12 * Ltot:          # short runs: in the table only (no room for a label)
+                ax.text(s[m].mean(), inv[m].mean() - 0.35, f"{run['size_in']}\" @ {run['grade_min'] * 100:.2f}%  "
+                        f"{run['len_ft']:.0f} ft", fontsize=6, ha="center", va="top", color=TILE_COLOR, zorder=7)
+            un = net["nodes"][run["u"]]
+            if un["kind"] == "riser":
+                rr = risers[un["id"]]
+                x_ = S0 * M_TO_FT
+                first = S0 == 0
+                ax.plot([x_, x_], [rr["inv"] * M_TO_FT, rr["top"] * M_TO_FT], color=TILE_COLOR, lw=3.2,
+                        solid_capstyle="butt", zorder=8)
+                ax.text(x_ + (0.006 if first else -0.006) * Ltot, rr["top"] * M_TO_FT + 0.25,
+                        f"riser {rr['id']}\ninv {rr['inv'] * M_TO_FT:.2f}\ntop {rr['top'] * M_TO_FT:.2f}", fontsize=5.8,
+                        ha="left" if first else "right", va="bottom", zorder=9,
+                        bbox=dict(facecolor="white", edgecolor="none", alpha=0.7, pad=0.5))
+            S0 += run["len_m"]
+        # berms crossed: label each at its crest
+        for k in sorted(set(P["fp"][P["fp"] >= 0])):
+            m = P["fp"] == k
+            j = np.flatnonzero(m)[np.nanargmax(g[m])]
+            ax.annotate(f"{B[k].get('id', k + 1)} berm\ntop {B[k]['top_c'] * M_TO_FT:.1f}", (s[j], g[j]),
+                        xytext=(0, 14), textcoords="offset points", fontsize=6, ha="center", va="bottom",
+                        arrowprops=dict(arrowstyle="-", lw=0.5, color="#555555"), zorder=9)
+        if joins is None:
+            ax.plot(Ltot, o["inv"] * M_TO_FT, marker="^", color=TILE_COLOR, ms=6, zorder=9)
+            ax.text(Ltot, o["inv"] * M_TO_FT - 0.45, f"outlet\ninv {o['inv'] * M_TO_FT:.2f}", fontsize=5.8,
+                    ha="center", va="top")
+        else:
+            ax.text(Ltot, inv[-1] + 0.3, f"joins at riser {joins}", fontsize=5.8, ha="right", va="bottom")
+        ax.set_xlim(-Ltot * 0.02, Ltot * 1.02)
+        ax.set_ylim(np.nanmin(inv) - 2.0, ytop + 4.0)
+        ax.set_ylabel("Elevation, ft", fontsize=7)
+        ax.tick_params(labelsize=6.5)
+        ax.grid(color="#e6e6e6", lw=0.5)
+        ax.legend(fontsize=6.2, frameon=False, ncol=4, loc="upper center", bbox_to_anchor=(0.5, 1.12))
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        tk = np.arange(0, Ltot + 1, 50 if Ltot <= 600 else 100)
+        ax.set_xticks(tk)
+        ax.tick_params(labelbottom=False)
+        # depth strip
+        ax2 = fig.add_axes([0.08, 0.425, 0.86, 0.095], sharex=ax)
+        dep = g - inv
+        ax2.fill_between(s, 0, dep, color="#cfc2a8", lw=0)
+        ax2.plot(s, dep, color="#3b2a14", lw=1)
+        ax2.axhline(TILE_MIN_COVER_FT, color="#c0392b", lw=0.8, ls="--")
+        ax2.text(Ltot * 1.01, TILE_MIN_COVER_FT, f" min cover {TILE_MIN_COVER_FT:g}", fontsize=5.5,
+                 color="#c0392b", va="center")
+        ax2.set_ylim(max(TILE_MAX_DEPTH_FT, np.nanmax(dep) + 0.5), 0)
+        ax2.set_ylabel("Depth, ft", fontsize=6.5)
+        ax2.set_xticks(tk)
+        ax2.set_xticklabels([sta(t) for t in tk], fontsize=6)
+        ax2.set_xlabel("Station along the tile", fontsize=6.5)
+        ax2.tick_params(labelsize=6)
+        ax2.grid(color="#e6e6e6", lw=0.5)
+        for sp in ("top", "right"):
+            ax2.spines[sp].set_visible(False)
+        # cut sheet: even stations plus every riser, berm crest and run end
+        step = 25 if Ltot <= 300 else 50 if Ltot <= 700 else 100
+        keys = {}
+        S0 = 0.0
+        for i, run in enumerate(runs):
+            un = net["nodes"][run["u"]]
+            keys[S0 * M_TO_FT] = (f"riser {un['id']}" if un["kind"] == "riser" else "junction")
+            S0 += run["len_m"]
+        keys[Ltot] = "outlet" if joins is None else f"riser {joins}"
+        for k in sorted(set(P["fp"][P["fp"] >= 0])):
+            m = P["fp"] == k
+            j = np.flatnonzero(m)[np.nanargmax(g[m])]
+            keys[float(s[j])] = f"{B[k].get('id', k + 1)} berm crest"
+        for t in np.arange(0, Ltot, step):            # even stations, unless a named point is right there
+            if min(abs(t - q) for q in keys) > 0.3 * step:
+                keys[float(t)] = ""
+        rows_ = []
+        for st_ in sorted(keys):
+            j = int(np.argmin(np.abs(s - st_)))
+            run = P["run"][j]
+            cf = g[j] - z0[j]
+            rows_.append([sta(st_), keys[st_], f"{z0[j]:.2f}", f"{g[j]:.2f}",
+                          (f"F {cf:.1f}" if cf > 0.05 else f"C {-cf:.1f}" if cf < -0.05 else "-"),
+                          f"{wl[j]:.2f}" if wet[j] else "-", f"{inv[j]:.2f}", f"{g[j] - inv[j]:.1f}",
+                          f"{run['size_in']}", f"{run['grade_min'] * 100:.2f}"])
+        rows_ = rows_[:40]
+        half = (len(rows_) + 1) // 2 if len(rows_) > 20 else len(rows_)
+        hdr = ["Station", "Point", "Existing\nground", "Finished\nground", "Fill /\ncut ft", "Water\nlevel",
+               "Tile\ninvert", "Depth\nft", "Size\nin", "Grade\n%"]
+        wd = [0.09, 0.17, 0.10, 0.10, 0.08, 0.09, 0.10, 0.08, 0.07, 0.08]
+        parts = [rows_[:half], rows_[half:]] if half < len(rows_) else [rows_]
+        for k, part in enumerate(parts):
+            w_ = 0.90 / len(parts)
+            tax = fig.add_axes([0.05 + k * (w_ + 0.01), 0.05, w_ - 0.01, 0.33])
+            tax.axis("off")
+            hh = min(1.0, 0.042 * (len(part) + 1.5))
+            table(tax, part, hdr, [0, 1 - hh, 1, hh], wd, fs=5.6 if len(parts) > 1 else 6.4)
+        pdf.savefig(fig, dpi=200)
+        plt.close(fig)
+
+
+def write_profile_csv(path, items, T):
+    """Station cut sheet along every tile route, every 10 ft: for staking and grade control.
+    items: list of (system id, basins, net)."""
+    with open(path, "w") as f:
+        f.write("system,profile,from_riser,to,station_ft,station,x,y,existing_ground_ft,finished_ground_ft,"
+                "fill_cut_ft,water_level_ft,tile_invert_ft,depth_ft,size_in,grade_pct,berm\n")
+        for sid, B, net in items:
+            if not net:
+                continue
+            for pi, (rid, runs, joins) in enumerate(profile_routes(net)):
+                P = profile_samples(T, net, B, runs)
+                for st_ in list(np.arange(0, P["s"][-1], 10.0)) + [P["s"][-1]]:
+                    j = int(np.argmin(np.abs(P["s"] - st_)))
+                    run = P["run"][j]
+                    k = P["fp"][j]
+                    wet = np.isfinite(P["wl"][j]) and P["wl"][j] > P["g"][j]
+                    f.write(f"{sid},{pi + 1},{rid},{joins or 'outlet'},{P['s'][j]:.1f},{sta(P['s'][j])},"
+                            f"{P['x'][j]:.2f},{P['y'][j]:.2f},{P['z0'][j]:.2f},{P['g'][j]:.2f},"
+                            f"{P['g'][j] - P['z0'][j]:.2f},{P['wl'][j] if wet else float('nan'):.2f},"
+                            f"{P['inv'][j]:.2f},{P['g'][j] - P['inv'][j]:.2f},{run['size_in']},"
+                            f"{run['grade_min'] * 100:.2f},{B[k].get('id', k + 1) if k >= 0 else ''}\n")
 
 
 def specs_page(pdf, B, net, title):

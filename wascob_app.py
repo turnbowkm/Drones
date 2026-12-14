@@ -672,6 +672,7 @@ def write_report(F, D, P, C, path, field_name=""):
             ag.wascob_plan_page(pdf, T, system(B, f"layout ({k + 1} of {n})" if n > 1 else "layout"), dz, CTX)
         if D[0].get("net"):
             ag.tile_page(pdf, T, D[0]["net"], "Risers and Outlet Tile")
+        ag.system_profile_pages(pdf, T, D, D[0].get("net"), "System")
         ag.specs_page(pdf, D, D[0].get("net"), "Construction Specifications and O&M")
     return path
 
