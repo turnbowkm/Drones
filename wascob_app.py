@@ -3,14 +3,20 @@ Interactive WASCOB designer (Shiny for Python).
 
     shiny run --launch-browser wascob_app.py
 
-Click on the map to place a WASCOB (it snaps to the nearest flow path), click again to select or delete one,
+Needs shiny, shinywidgets and ipyleaflet (pip install shiny shinywidgets ipyleaflet faicons).
+
+The map is Leaflet (pan/zoom in the browser, satellite basemap under the drone photo). Click on the map to
+place a WASCOB (it snaps to the nearest flow path), click a basin's label to select or delete it,
 change the design parameters in the sidebar and every basin is redesigned on the spot. The field edge can be
-redrawn point by point on the map, grown/shrunk, or loaded from a GeoJSON boundary; flow systems, erosion and
+edited on the map (drag its corners or draw a new outline), grown/shrunk, or loaded from a GeoJSON boundary; flow systems, erosion and
 the planter passes follow it. Uses the design code in
 ag_field_analysis.py (NRCS 638 basin, balanced cut/fill, broad / grass back / narrow base ridges, planter-pass
 alignment) without changing it. The terrain is built once per field and cached in <prefix>-field/cache/.
 """
+import base64
+import io
 import json
+import math
 import os
 import pickle
 import sys
@@ -28,7 +34,13 @@ import shapely                                        # noqa: E402
 from shapely.geometry import LineString, Point, Polygon, box, mapping, shape  # noqa: E402
 from shapely.ops import transform as shp_transform     # noqa: E402
 from faicons import icon_svg                          # noqa: E402
+from ipyleaflet import (DivIcon, GeoJSON, GeomanDrawControl, ImageOverlay, LayerGroup,  # noqa: E402
+                        LayersControl, Map, Marker, ScaleControl, TileLayer, basemaps)
+from PIL import Image                                 # noqa: E402
+from rasterio import features as rfeatures           # noqa: E402
+from rasterio.transform import Affine                 # noqa: E402
 from shiny import App, reactive, render, ui           # noqa: E402
+from shinywidgets import output_widget, render_widget  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ag_field_analysis as ag                        # noqa: E402
@@ -39,8 +51,9 @@ TYPE_CHOICES = {"auto": "Auto (first that fits)", "broad": "Broad base", "grassb
                 "narrow": "Narrow base"}
 BERM, WATER, BORROW = np.array([0.60, 0.40, 0.20]), np.array([0.12, 0.45, 0.85]), np.array([0.95, 0.55, 0.25])
 APP_CACHE_VERSION = 1
-CLICK_HOLD_S = 0.45      # clicks wait this long in case they are the start of a zoom drag
-BRUSH_QUIET_S = 1.5      # clicks this soon after a zoom drag are its mouse-up
+HOVER_EVERY_S = 0.12     # the hover readout updates at most this often
+EDGE_SIMPLIFY_M = 2.0    # the field outline offered for editing is simplified this much (m)
+PANES = {"pz_edge": {"zIndex": 650}}   # basin labels and outlet pins above everything
 
 
 # ==========================================
@@ -322,6 +335,76 @@ def basin_rows(designs):
 # ==========================================
 # UI
 # ==========================================
+# ==========================================
+# MAP GEOMETRY (grid -> Leaflet)
+# ==========================================
+def geo_setup(F):
+    """Transformers to/from lat-lon and the drone photo + relief as one Web Mercator PNG."""
+    crs = CRS.from_user_input(F["crs"])
+    F["to_ll"] = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+    F["from_ll"] = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
+    T = F["T"]
+    h, w = T["shape"]
+    x0, x1, y0, y1 = ag.grid_ext(T)
+    to_m = Transformer.from_crs(crs, "EPSG:3857", always_xy=True)
+    from_m = Transformer.from_crs("EPSG:3857", crs, always_xy=True)
+    mx, my = to_m.transform([x0, x1, x1, x0], [y0, y0, y1, y1])
+    step = T["cell"] / math.cos(math.radians(F["lat"]))        # one image pixel ~ one grid cell on the ground
+    W, E, S, N = min(mx), max(mx), min(my), max(my)
+    xs = np.arange(W + step / 2, E, step)
+    ys = np.arange(N - step / 2, S, -step)
+    MX, MY = np.meshgrid(xs, ys)
+    ux, uy = from_m.transform(MX, MY)
+    j = np.floor((ux - T["x0"]) / T["cell"]).astype(int)
+    i = np.floor((T["y1"] - uy) / T["cell"]).astype(int)
+    ok = (i >= 0) & (i < h) & (j >= 0) & (j < w)
+    i, j = np.clip(i, 0, h - 1), np.clip(j, 0, w - 1)
+    hs = F["hs"]
+    base_a = np.isfinite(hs).astype(np.float32)
+    hs = np.nan_to_num(hs, nan=0.0)
+    a = F["rgba"][..., 3]
+    rgb = F["rgba"][..., :3] * a[..., None] + (hs[..., None] * 0.9 + 0.08) * (1 - a[..., None])
+    img = np.dstack([rgb, np.maximum(a, base_a)])[i, j]
+    img[~ok] = 0
+    buf = io.BytesIO()
+    Image.fromarray((np.clip(img, 0, 1) * 255).astype(np.uint8)).save(buf, format="png", optimize=True)
+    F["photo_url"] = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    lon0, lat0 = Transformer.from_crs("EPSG:3857", "EPSG:4326", always_xy=True).transform(
+        [xs[0] - step / 2, xs[-1] + step / 2], [ys[-1] - step / 2, ys[0] + step / 2])
+    F["photo_bounds"] = ((lat0[0], lon0[0]), (lat0[1], lon0[1]))
+    return F
+
+
+def to_ll(F, geom):
+    return shp_transform(F["to_ll"].transform, geom)
+
+
+def ll_bounds(F, geom, pad=0.06):
+    x0, y0, x1, y1 = geom.bounds
+    m = pad * max(x1 - x0, y1 - y0)
+    (w, e), (s, n) = F["to_ll"].transform([x0 - m, x1 + m], [y0 - m, y1 + m])
+    return [[s, w], [n, e]]
+
+
+def mask_geom(F, mask, r0=0, c0=0):
+    """Grid cells of a boolean mask as one (multi)polygon in lat-lon."""
+    T = F["T"]
+    mask = np.ascontiguousarray(mask, dtype=np.uint8)
+    if not mask.any():
+        return None
+    tr = Affine(T["cell"], 0, T["x0"] + c0 * T["cell"], 0, -T["cell"], T["y1"] - r0 * T["cell"])
+    polys = [shape(g) for g, v in rfeatures.shapes(mask, mask=mask.astype(bool), transform=tr) if v]
+    return to_ll(F, shapely.unary_union(polys)) if polys else None
+
+
+def fc(features):
+    return {"type": "FeatureCollection", "features": features}
+
+
+def feat(geom, **props):
+    return {"type": "Feature", "geometry": mapping(geom), "properties": props}
+
+
 def num(id_, label, value, step=None, min=None, max=None, tip=None):
     lab = label if tip is None else ui.tooltip(ui.span(label, " ", icon_svg("circle-info", height="0.8em",
                                                                               fill="#8a9a92")), tip)
@@ -419,13 +502,24 @@ table.table tr.sel-row td { background:var(--ag-sel-row); }
 .empty ol { display:inline-block; text-align:left; margin:0; }
 .field-badge { background:var(--ag-accent-bg); color:var(--ag-green); font-weight:600; font-size:.8rem; }
 .theme-toggle { margin-left:auto; }
+.leaflet-container { background: var(--ag-soft); font-family: inherit; }
+.b-label { display:inline-block; background:#fff; color:#111; font-weight:700; font-size:11px; padding:0 5px;
+           border-radius:5px; box-shadow:0 1px 2px rgba(0,0,0,.35); white-space:nowrap; cursor:pointer; }
+.b-label.sel { background:#f2a600; }
+.sys-pin { width:20px; height:20px; border-radius:50%; background:#1b2a4a; color:#fff; border:2px solid #fff;
+           font-size:10px; font-weight:700; display:flex; align-items:center; justify-content:center; }
+.leaflet-div-icon { background:transparent; border:none; }
+[data-bs-theme=dark] .leaflet-control-attribution { background:rgba(26,32,30,.8); color:var(--ag-muted); }
+[data-bs-theme=dark] .leaflet-control-attribution a { color:var(--ag-green); }
+.leaflet-marker-icon:has(.b-label), .leaflet-marker-icon:has(.sys-pin) { pointer-events:none !important; }
 """
 
 MODE_HINT = {
-    "add": "Click a light-blue flow line to place a WASCOB. Drag a box to zoom in, double-click to zoom out.",
+    "add": "Click a light-blue flow line to place a WASCOB. Scroll to zoom, drag to pan.",
     "select": "Click a ridge to select it, then use the Selected basin panel to change or move it.",
     "delete": "Click a ridge to delete it.",
-    "edge": "Click the corners of the field in order, then press Finish. Undo removes the last point.",
+    "edge": "Drag the corners of the pink outline (or draw a new one with the polygon tool, top left), "
+            "then press Apply edge. Right-click a corner to remove it.",
 }
 
 app_ui = ui.page_sidebar(
@@ -543,14 +637,12 @@ app_ui = ui.page_sidebar(
                     ui.div(ui.span(icon_svg("draw-polygon"), " Drawing the field edge", style="font-weight:600"),
                            ui.output_text("edge_count", inline=True),
                            ui.div(class_="spacer"),
-                           ibtn("edge_undo", "Undo", "rotate-left"),
+                           ibtn("edge_undo", "Start over", "rotate-left"),
                            ibtn("edge_cancel", "Cancel", "xmark"),
-                           ibtn("edge_finish", "Finish edge", "check", cls="btn-primary"),
+                           ibtn("edge_finish", "Apply edge", "check", cls="btn-primary"),
                            class_="toolbar edge-bar mt-2")),
             ),
-            ui.output_plot("map", height="680px", click=True, dblclick=True,
-                           hover=ui.hover_opts(delay=120, delay_type="throttle"),
-                           brush=ui.brush_opts(reset_on_new=True, fill="#2f6b4f", stroke="#2f6b4f", opacity=0.15)),
+            ui.card_body(output_widget("map", height="680px"), padding=0),
             ui.card_footer(
                 ui.div(ui.output_text("mode_hint"), class_="hint"),
                 ui.div(ui.output_text("hover_info"), class_="hoverbar mt-1"),
@@ -644,12 +736,12 @@ def server(input, output, session):
     FIELD = reactive.value(None)
     placements = reactive.value([])
     selected = reactive.value(None)
-    zoom = reactive.value(None)
     export_msg = reactive.value("")
-    edge_pts = reactive.value([])
-    pending = reactive.value(None)
-    last_click = {}
-    last_brush = {}
+    edge_draft = reactive.value(None)        # edited field outline waiting for Apply edge
+    field_key = reactive.value(0)            # a new map widget per loaded field
+    hover = reactive.value(None)
+    edge_restart = reactive.value(0)
+    MS = {}                                  # this session's map layers
     counter = {"n": 0}
 
     def layout_path():
@@ -689,6 +781,7 @@ def server(input, output, session):
         F["hs"] = np.where(np.isfinite(T0["z"]), hs, np.nan)
         F["field0"] = F["field"]
         F["edge_ver"] = 0
+        geo_setup(F)
         if os.path.isfile(edge_file(F)):
             try:
                 F, _ = set_field_edge(F, read_edge(edge_file(F), F["crs"]))
@@ -696,8 +789,9 @@ def server(input, output, session):
                 ui.notification_show(f"Saved field edge not used: {e}", type="warning")
         _design_cache.clear()
         FIELD.set(F)
-        edge_pts.set([])
-        zoom.set(None)
+        edge_draft.set(None)
+        ui.update_radio_buttons("mode", selected="add")
+        field_key.set(field_key.get() + 1)
         pl = []
         lp = layout_path()
         if lp and os.path.isfile(lp):
@@ -768,48 +862,56 @@ def server(input, output, session):
     @reactive.effect
     @reactive.event(input.mode)
     def _mode():
-        if input.mode() != "edge":
-            edge_pts.set([])
+        edge_draft.set(None)
 
-    # ---- map clicks ----
-    @reactive.effect
-    @reactive.event(input.map_click)
-    def _click_in():
-        ck = input.map_click()
-        if not ck:
+    # ---- map clicks (Leaflet events arrive inside a reactive context) ----
+    def on_map(**kw):
+        F = FIELD.get()
+        if F is None or "coordinates" not in kw:
             return
-        if last_brush.get("t") and time.time() - last_brush["t"] < BRUSH_QUIET_S:
-            return                                   # the mouse-up of a zoom drag, not a click
-        pending.set((ck["x"], ck["y"], time.time()))
+        lat, lon = kw["coordinates"]
+        x, y = F["from_ll"].transform(lon, lat)
+        t = kw.get("type")
+        if t == "click":
+            with reactive.isolate():
+                if input.mode() != "edge":
+                    _click(x, y)
+        elif t == "mousemove":
+            now = time.time()
+            if now - MS.get("hover_t", 0) > HOVER_EVERY_S:
+                MS["hover_t"] = now
+                hover.set((x, y))
+        elif t == "mouseout":
+            hover.set(None)
 
-    def on_corner(x, y, br):
-        tol = 0.03 * max(br["xmax"] - br["xmin"], br["ymax"] - br["ymin"], 1)
-        return (min(abs(x - br["xmin"]), abs(x - br["xmax"])) < tol
-                and min(abs(y - br["ymin"]), abs(y - br["ymax"])) < tol)
-
-    @reactive.effect
-    def _click_commit():
-        # a drag (zoom box) also sends a click: hold clicks briefly and drop them if a box arrives
-        p = pending.get()
-        if p is None:
-            return
-        wait = CLICK_HOLD_S - (time.time() - p[2])
-        if wait > 0:
-            reactive.invalidate_later(wait)
-            return
-        with reactive.isolate():
-            pending.set(None)
-            last_click.update(x=p[0], y=p[1], t=time.time(), pl=placements.get(), ep=edge_pts.get(),
-                              sel=selected.get())
-            _click(p[0], p[1])
+    def label_hit(F, x, y):
+        m = MS.get("map")
+        if m is None:
+            return None
+        mpp = 156543.03 * math.cos(math.radians(F["lat"])) / 2 ** (m.zoom or 17)   # ground metres per pixel
+        best, bd = None, None
+        for b in designs():
+            _, (x1, y1) = centerline(b)
+            dx, dy = (x - x1) / mpp, (y - y1) / mpp
+            wid = 10 + 7 * len(b["id"])
+            if -2 <= dx <= wid and abs(dy) <= 9:
+                d = abs(dx - wid / 2) + 2 * abs(dy)            # nearest label centre wins when they overlap
+                if bd is None or d < bd:
+                    best, bd = b["id"], d
+        return best
 
     def _click(x, y):
         F = FIELD.get()
         if F is None:
             return
         mode = input.mode()
-        if mode == "edge":
-            edge_pts.set(edge_pts.get() + [(x, y)])
+        bid = label_hit(F, x, y)                 # a click on a basin's label picks that basin
+        if bid is not None:
+            if mode == "delete":
+                set_placements([p for p in placements.get() if p["id"] != bid])
+            else:
+                selected.set(bid)
+                ui.update_select("sel", selected=bid)
             return
         if mode == "add":
             c = snap_cell(F["T"], x, y, input.snap_ac() or 0.5)
@@ -888,34 +990,16 @@ def server(input, output, session):
         set_placements(pl)
         selected.set(pl[0]["id"] if pl else None)
 
-    # ---- zoom ----
-    @reactive.effect
-    @reactive.event(input.map_brush)
-    def _zoom():
-        br = input.map_brush()
-        pending.set(None)
-        if br:
-            last_brush.update(box=br, t=time.time())
-        # the drag started with a click that already went through: take it back
-        if br and last_click.get("t") and time.time() - last_click["t"] < 15:
-            if on_corner(last_click["x"], last_click["y"], br):
-                if placements.get() != last_click["pl"]:
-                    set_placements(last_click["pl"])
-                edge_pts.set(last_click["ep"])
-                selected.set(last_click["sel"])
-                last_click.clear()
-        if br and (br["xmax"] - br["xmin"]) > 3 and (br["ymax"] - br["ymin"]) > 3:
-            zoom.set((br["xmin"], br["xmax"], br["ymin"], br["ymax"]))
-
-    @reactive.effect
-    @reactive.event(input.map_dblclick)
-    def _dbl():
-        zoom.set(None)
+    # ---- map view ----
+    def fit(geom=None):
+        F, m = FIELD.get(), MS.get("map")
+        if F is not None and m is not None:
+            m.fit_bounds(ll_bounds(F, geom if geom is not None else F["field"]))
 
     @reactive.effect
     @reactive.event(input.unzoom)
     def _unzoom():
-        zoom.set(None)
+        fit()
 
     def pal():
         try:
@@ -924,32 +1008,86 @@ def server(input, output, session):
             return LIGHT
 
     # ---- outputs ----
-    @render.plot(alt="Field map with WASCOBs")
+    @render_widget
     def map():
-        F = FIELD.get()
-        cw = session.clientdata.output_width("map") or 700
-        ch = session.clientdata.output_height("map") or 680
-        fig, ax = plt.subplots(figsize=(cw / 100, ch / 100), dpi=100)
-        fig.subplots_adjust(0, 0, 1, 1)
-        ax.set_axis_off()
-        fig.set_facecolor(pal()["bg"])
+        field_key.get()
+        with reactive.isolate():
+            F = FIELD.get()
         if F is None:
-            ax.text(0.5, 0.5, "Loading the field...", ha="center", va="center", transform=ax.transAxes,
-                    color=pal()["fg"])
-            return fig
-        T, field = F["T"], F["field"]
-        D = designs()
-        ext = ag.grid_ext(T)
-        ax.imshow(F["hs"], extent=ext, origin="upper", cmap="gray", vmin=0, vmax=1, interpolation="bilinear")
-        ax.imshow(F["rgba"], extent=ext, origin="upper", interpolation="bilinear")
-        # all flow paths that can take a basin (light), then the main systems
+            return Map(center=(39.8, -89.6), zoom=6, layout={"height": "680px"})
+        sat = basemaps.Esri.WorldImagery
+        m = Map(basemap=TileLayer(url=sat.build_url(), attribution=sat.attribution, name="Satellite", base=True,
+                                  max_native_zoom=19, max_zoom=22),
+                center=(F["lat"], F["lon"]), zoom=17, max_zoom=22, zoom_snap=0.25, zoom_delta=0.5,
+                scroll_wheel_zoom=True, double_click_zoom=False, panes=PANES, layout={"height": "680px"})
+        m.add(ImageOverlay(url=F["photo_url"], bounds=F["photo_bounds"], name="Drone photo + relief"))
+        groups = {}
+        for k, name in (("paths", "Flow paths"), ("passes", "Planter passes"), ("basins", "WASCOBs"),
+                        ("edge", "Field edge")):
+            groups[k] = LayerGroup(name=name)
+            m.add(groups[k])
+        m.add(LayersControl(position="topright", collapsed=True))
+        m.add(ScaleControl(position="bottomleft", imperial=True, metric=False))
+        m.on_interaction(on_map)
+        m.fit_bounds(ll_bounds(F, F["field"]))
+        MS.clear()
+        MS.update(map=m, groups=groups, draw=None)
+        return m
+
+    ORDER = ("paths", "passes", "basins", "edge")
+
+    def put(key, layers):
+        """Replace a layer group and re-add the groups drawn above it (Leaflet stacks by add order)."""
+        G = MS["groups"]
+        G[key].layers = layers
+        for k in ORDER[ORDER.index(key) + 1:]:
+            keep = list(G[k].layers)
+            if keep:
+                G[k].layers = []
+                G[k].layers = keep
+
+    def map_ready():
+        return map.widget is not None and FIELD.get() is not None and "groups" in MS
+
+    # flow paths that can take a basin, the main flow systems and their outlets
+    @reactive.effect
+    def _layer_paths():
+        if not map_ready():
+            return
+        F = FIELD.get()
+        T = F["T"]
         h, w = T["shape"]
         fp = (T["acc"].reshape(h, w) >= (input.snap_ac() or 0.5) * ag.M2_PER_AC) & T["field"]
-        ax.imshow(np.where(fp, 1.0, np.nan), extent=ext, origin="upper", cmap=matplotlib.colors.ListedColormap(
-            ["#9ecbff"]), alpha=0.7, interpolation="nearest")
-        ag.draw_systems(ax, T, F["systems"], lw=1.4)
-        # passes
-        P = T.get("passes")
+        layers = []
+        g = mask_geom(F, fp)
+        if g is not None:
+            layers.append(GeoJSON(data=fc([feat(g)]), name="Can take a basin",
+                                  style={"stroke": False, "fillColor": "#9ecbff", "fillOpacity": 0.65}))
+        lines, pins = [], []
+        for sy in F["systems"]:
+            for k, seg in enumerate(sy["segs"]):
+                x, y = ag.smooth_line(T, seg)
+                if len(x) > 1:
+                    lines.append(feat(to_ll(F, LineString(zip(x, y))), main=k == 0))
+            ex, ey = ag.cell_xy(T, sy["exit"])
+            lon, lat = F["to_ll"].transform(float(ex), float(ey))
+            pins.append(Marker(location=(lat, lon), draggable=False, pane="pz_edge", title=f"Outlet {sy['id']}",
+                               icon=DivIcon(html=f'<div class="sys-pin">{sy["id"]}</div>', icon_size=[20, 20],
+                                            icon_anchor=[10, 10])))
+        if lines:
+            layers.append(GeoJSON(data=fc(lines), name="Main flow paths",
+                                  style={"color": "#257de0", "weight": 2.5, "opacity": 0.95}))
+        put("paths", layers + pins)
+
+    # planter passes (they move with the planter width, bearing and field edge)
+    @reactive.effect
+    def _layer_passes():
+        if not map_ready():
+            return
+        designs()
+        F = FIELD.get()
+        P, field = F["T"].get("passes"), F["field"]
+        feats = []
         if P and input.show_passes():
             W = P["width"]
             big = (P["tmax"] - P["tmin"]) + 400
@@ -958,59 +1096,104 @@ def server(input, output, session):
                 a = (P["x0"] + o * P["normal"][0] + (P["tmin"] - 200) * P["dir"][0],
                      P["y0"] + o * P["normal"][1] + (P["tmin"] - 200) * P["dir"][1])
                 g = LineString([a, (a[0] + big * P["dir"][0], a[1] + big * P["dir"][1])]).intersection(field)
-                for gg in getattr(g, "geoms", [g]):
-                    if not gg.is_empty and gg.length > 0:
-                        ax.plot(*gg.xy, color="#191919" if k == 0 else "white", lw=1.6 if k == 0 else 0.5,
-                                alpha=0.9, zorder=4)
-        # basins
-        lay = np.zeros((h, w, 4), np.float32)
+                if not g.is_empty and g.length > 0:
+                    feats.append(feat(to_ll(F, g), first=k == 0))
+        layers = []
+        if feats:
+            layers.append(GeoJSON(data=fc([f for f in feats if not f["properties"]["first"]]),
+                                  name="Passes", style={"color": "#ffffff", "weight": 1, "opacity": 0.85}))
+            layers.append(GeoJSON(data=fc([f for f in feats if f["properties"]["first"]]),
+                                  name="First pass", style={"color": "#191919", "weight": 2.2, "opacity": 0.9}))
+        put("passes", layers)
+
+    # field edge (and the photo edge, dotted, once it has been changed)
+    @reactive.effect
+    def _layer_edge():
+        if not map_ready():
+            return
+        F = FIELD.get()
+        layers = [GeoJSON(data=fc([feat(to_ll(F, LineString(F["field"].exterior.coords)))]), name="Field edge",
+                          style={"color": "#ffffff", "weight": 2.5, "opacity": 1})]
+        if not F["field"].equals(F["field0"]):
+            layers.append(GeoJSON(data=fc([feat(to_ll(F, LineString(F["field0"].exterior.coords)))]),
+                                  name="Photo edge", style={"color": "#ffffff", "weight": 1.2, "dashArray": "4 4",
+                                                            "opacity": 0.8}))
+        put("edge", layers)
+
+    # basins: borrow, full pool, berm, ridge centerlines and labels
+    @reactive.effect
+    def _layer_basins():
+        if not map_ready():
+            return
+        F = FIELD.get()
+        D = designs()
+        sel = selected.get()
+        borrow, pool, berm, cls, labels = [], [], [], [], []
         for b in D:
             r, c = b["rows"], b["cols"]
-            sub = lay[r, c]
-            sub[b["borrow"]] = np.r_[BORROW, 0.45]
-            sub[b["pool"] & ~b["footprint"]] = np.r_[WATER, 0.6]
-            sub[b["footprint"]] = np.r_[BERM, 0.9]
-            lay[r, c] = sub
-        ax.imshow(lay, extent=ext, origin="upper", interpolation="nearest", zorder=5)
-        for b in D:
+            for lst, m in ((borrow, b["borrow"]), (pool, b["pool"] & ~b["footprint"]), (berm, b["footprint"])):
+                g = mask_geom(F, m, r.start, c.start)
+                if g is not None:
+                    lst.append(feat(g, id=b["id"]))
             (x0, y0), (x1, y1) = centerline(b)
-            sel = b["id"] == selected.get()
-            ax.plot([x0, x1], [y0, y1], color="#f2a600" if sel else "#191919", lw=3 if sel else 1.2, zorder=7)
-            ax.text(x1, y1, " " + b["id"], fontsize=9, fontweight="bold", zorder=8, va="center",
-                    bbox=dict(facecolor="#f2a600" if sel else "white", edgecolor="none", alpha=0.85, pad=0.5))
-        ax.plot(*field.exterior.xy, color="white", lw=1.6, zorder=6)
-        if not field.equals(F["field0"]):
-            ax.plot(*F["field0"].exterior.xy, color="white", lw=0.8, ls=":", alpha=0.8, zorder=6)
-        ep = edge_pts.get()
-        if ep:
-            xs, ys = zip(*(ep + [ep[0]] if len(ep) > 2 else ep))
-            ax.plot(xs, ys, color="#ff3fb4", lw=1.8, ls="--", marker="o", ms=5, zorder=9)
-        z = zoom.get()
-        if z:
-            x0, x1, y0, y1 = z
-        elif input.mode() == "edge":
-            x0, y0, x1, y1 = F["field0"].union(field).bounds
-            m = 0.35 * max(x1 - x0, y1 - y0)
-            x0, y0, x1, y1 = x0 - m, y0 - m, x1 + m, y1 + m
-        else:
-            x0, y0, x1, y1 = field.bounds
-            m = 0.06 * max(x1 - x0, y1 - y0)
-            x0, y0, x1, y1 = x0 - m, y0 - m, x1 + m, y1 + m
-        # grow the short side so the view matches the plot's shape (true scale, nothing clipped)
-        cx, cy, sx, sy = (x0 + x1) / 2, (y0 + y1) / 2, x1 - x0, y1 - y0
-        asp = cw / ch
-        if sx / sy < asp:
-            sx = sy * asp
-        else:
-            sy = sx / asp
-        ax.set_xlim(cx - sx / 2, cx + sx / 2)
-        ax.set_ylim(cy - sy / 2, cy + sy / 2)
-        ax.set_aspect("equal", adjustable="box")
-        # Shiny applies a tight layout: keep the layers (which reach far past the view) out of it,
-        # or the map shrinks into a corner when zoomed in
-        for a in ax.get_children():
-            a.set_in_layout(False)
-        return fig
+            cls.append(feat(to_ll(F, LineString([(x0, y0), (x1, y1)])), id=b["id"], sel=b["id"] == sel))
+            lon, lat = F["to_ll"].transform(x1, y1)
+            mk = Marker(location=(lat, lon), draggable=False, pane="pz_edge", keyboard=False,
+                        icon=DivIcon(html=f'<span class="b-label{" sel" if b["id"] == sel else ""}">{b["id"]}</span>',
+                                     icon_size=[34, 16], icon_anchor=[-4, 8]))
+            labels.append(mk)
+        layers = []
+        for data, name, st in ((borrow, "Borrow (cut)", {"stroke": False, "fillColor": "#f28c40", "fillOpacity": 0.45}),
+                               (pool, "Water, full", {"stroke": False, "fillColor": "#1f73d9", "fillOpacity": 0.55}),
+                               (berm, "Berm (fill)", {"stroke": False, "fillColor": "#99663a", "fillOpacity": 0.9})):
+            if data:
+                layers.append(GeoJSON(data=fc(data), name=name, style=st))
+        if cls:
+            layers.append(GeoJSON(data=fc([f for f in cls if not f["properties"]["sel"]]),
+                                  name="Ridges", style={"color": "#191919", "weight": 2, "opacity": 0.95}))
+            layers.append(GeoJSON(data=fc([f for f in cls if f["properties"]["sel"]]),
+                                  name="Selected ridge", style={"color": "#f2a600", "weight": 5, "opacity": 1}))
+        put("basins", layers + labels)
+
+    # field edge editing (Geoman draw control, only in Draw edge mode)
+    def on_draw(target, action=None, geo_json=None, **kw):
+        F = FIELD.get()
+        if F is None or action in (None, "vertexadded"):
+            return
+        feats = geo_json if isinstance(geo_json, list) else [geo_json]
+        polys = [shape(f["geometry"]) for f in feats if f and f.get("geometry", {}).get("type") == "Polygon"]
+        with reactive.isolate():
+            if action == "remove":
+                edge_draft.set(None)
+            elif polys:
+                g = shp_transform(F["from_ll"].transform, polys[-1])
+                edge_draft.set(g if g.is_valid else g.buffer(0))
+
+    @reactive.effect
+    def _edge_tool():
+        if not map_ready():
+            return
+        mode = input.mode()
+        edge_restart.get()
+        m = MS["map"]
+        with reactive.isolate():
+            F = FIELD.get()
+        dc = MS.get("draw")
+        if dc is not None:
+            m.remove(dc)
+            MS["draw"] = None
+        if mode == "edge":
+            dc = GeomanDrawControl(polyline={}, circlemarker={}, marker={}, rectangle={}, circle={}, text={},
+                                   cut=False, rotate=False, drag=False, edit=True, remove=True,
+                                   polygon={"pathOptions": {"color": "#ff3fb4", "weight": 3, "fillOpacity": 0.05}})
+            outline = F["field"].simplify(EDGE_SIMPLIFY_M, preserve_topology=True)   # fewer corners to drag
+            dc.data = [dict(feat(to_ll(F, outline)), properties={"style": {"color": "#ff3fb4", "weight": 3,
+                                                                              "fillOpacity": 0.05}})]
+            dc.on_draw(on_draw)
+            m.add(dc)
+            MS["draw"] = dc
+            fit(F["field0"].union(F["field"]).buffer(0.25 * math.sqrt(F["field"].area)))
+        MS["edge_tool_ver"] = MS.get("edge_tool_ver", 0) + 1
 
     @render.plot(alt="Sections through the selected basin")
     def sections():
@@ -1175,8 +1358,9 @@ def server(input, output, session):
 
     @render.text
     def edge_count():
-        n = len(edge_pts.get())
-        return f" · {n} point{'s' if n != 1 else ''}" if n else " · click the first corner"
+        g = edge_draft.get()
+        return f" · new outline {g.area / ag.M2_PER_AC:.2f} ac, not applied yet" if g is not None else \
+            " · drag the pink corners or draw a new outline"
 
     @render.ui
     def field_badge():
@@ -1191,9 +1375,10 @@ def server(input, output, session):
 
     @render.text
     def hover_info():
-        F, hv = FIELD.get(), input.map_hover()
+        F, hv = FIELD.get(), hover.get()
         if F is None or not hv:
             return " "
+        hv = {"x": hv[0], "y": hv[1]}
         T = F["T"]
         h, w = T["shape"]
         i, j = int((T["y1"] - hv["y"]) / T["cell"]), int((hv["x"] - T["x0"]) / T["cell"])
@@ -1262,30 +1447,35 @@ def server(input, output, session):
         _design_cache.clear()
         FIELD.set(G)
         save_edge(G)
-        edge_pts.set([])
-        zoom.set(None)
+        edge_draft.set(None)
+        ui.update_radio_buttons("mode", selected="add")
         ui.notification_show(f"{msg}: {G['field'].area / ag.M2_PER_AC:.2f} ac. {note}", duration=8,
                              type="warning" if note else "message")
 
     @reactive.effect
     @reactive.event(input.edge_finish)
     def _edge_finish():
-        pts = edge_pts.get()
-        if len(pts) < 3:
-            ui.notification_show("Click at least 3 corners on the map first (click mode: Draw field edge).",
-                                 type="warning")
+        g = edge_draft.get()
+        if g is None or g.is_empty or g.area < 100:
+            ui.notification_show("Change the pink outline on the map first: drag its corners, or draw a new "
+                                 "polygon with the tool at the top left.", type="warning")
             return
-        new_edge(Polygon(pts), "New field edge")
+        if g.geom_type != "Polygon":
+            g = max(getattr(g, "geoms", [g]), key=lambda q: q.area)
+        new_edge(Polygon(g.exterior), "New field edge")
 
     @reactive.effect
     @reactive.event(input.edge_undo)
     def _edge_undo():
-        edge_pts.set(edge_pts.get()[:-1])
+        # start over from the current edge: rebuild the draw control
+        edge_draft.set(None)
+        edge_restart.set(edge_restart.get() + 1)
 
     @reactive.effect
     @reactive.event(input.edge_cancel)
     def _edge_cancel():
-        edge_pts.set([])
+        edge_draft.set(None)
+        ui.update_radio_buttons("mode", selected="add")
 
     @reactive.effect
     @reactive.event(input.edge_reset)
@@ -1326,11 +1516,10 @@ def server(input, output, session):
         F = FIELD.get()
         if F is None:
             return ""
-        n = len(edge_pts.get())
         s = f"Field {F['field'].area / ag.M2_PER_AC:.2f} ac"
         if F["field"].equals(F["field0"]):
             s += " (photo edge)"
-        return s + (f"; drawing: {n} points" if n else "")
+        return s
 
 
 app = App(app_ui, server)
