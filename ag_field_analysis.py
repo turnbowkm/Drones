@@ -76,12 +76,36 @@ def find_input(directory, prefix, names):
     return next((p for p in paths if os.path.isfile(p)), paths[0])
 
 
+def is_elevation(path):
+    """True for a real elevation raster (one band of heights). False for a colored picture of one,
+    e.g. a DTM saved from the WebODM map as an RGB(A) image: its pixel values are colors, not heights."""
+    try:
+        with rasterio.open(path) as src:
+            ci = src.colorinterp
+            rgb = src.count >= 3 and {"red", "green", "blue"} <= {c.name for c in ci[:4]}
+            return not rgb and src.dtypes[0] not in ("uint8", "int8")
+    except Exception:
+        return False
+
+
+def find_dem(directory, prefix, names=("dtm.tif", "dsm.tif")):
+    """First {prefix}-{name} that is a real elevation raster (skips colored DTM/DSM pictures)."""
+    paths = [os.path.join(directory, f"{prefix}-{n}") for n in names]
+    found = [p for p in paths if os.path.isfile(p)]
+    for p in found:
+        if is_elevation(p):
+            return p
+        print(f"WARNING: {os.path.basename(p)} is a colored image, not elevations: skipped. Download the "
+              "elevation GeoTIFF (WebODM: Download Assets > Terrain / Surface Model GeoTIFF).", file=sys.stderr)
+    return found[0] if found else paths[0]
+
+
 DOWNLOADS_DIR = r"C:\Users\Kevin\Downloads"
 TASK_PREFIX = "Task-of-2026-07-06T050521206Z"
 FIELD_NAME = "Field 1"
 CROP_NAME = "Corn"
 ORTHO_PATH = find_input(DOWNLOADS_DIR, TASK_PREFIX, ["orthophoto.tif"])
-DEM_PATH = find_input(DOWNLOADS_DIR, TASK_PREFIX, ["dtm.tif", "dsm.tif"])   # dtm.tif if WebODM made one
+DEM_PATH = find_dem(DOWNLOADS_DIR, TASK_PREFIX)   # dtm.tif if WebODM made one
 FIELD_GEOJSON = None      # Field boundary (lon/lat GeoJSON, e.g. from FSA / the county GIS); None = whole mapped area
 OUT_DIR = os.path.join(DOWNLOADS_DIR, f"{TASK_PREFIX}-field")
 
@@ -145,6 +169,7 @@ WASCOB_MAX_AC = 40.0      # More than this to one basin: waterway recommended in
 SETTLEMENT = 0.10         # Fill is built 10% higher than the settled design
 SHRINK = 0.20             # Compacted fill needs 20% more cut
 BORROW_DEPTH_FT = 1.0     # Fill is borrowed from the basin floor, this deep
+BORROW_MAX_DEPTH_FT = 3.0 # ...or up to this deep when the floor is small (cut always supplies all the fill: no haul-in)
 SEDIMENT_YEARS = 10       # Basin also stores this many years of sediment
 SEDIMENT_DELIVERY = 0.3   # Share of eroded soil that reaches the basin
 DRAIN_HOURS = 24          # Tile outlet empties the basin in about this long
@@ -162,6 +187,9 @@ WW_MIN_TOP_FT = 10
 WW_MAX_TOP_FT = 100
 WW_REACH_M = 100          # Design reach length
 WW_TIE_M = 3.0            # Shaping blends into the field over this distance
+WW_SPREAD_MAX_FT = 0.5    # Extra cut is spread (or missing fill borrowed) in a band beside the waterway, at most this
+                          # thick, so cut and fill balance: nothing hauled in or out
+WW_SECTION_EVERY_FT = 100 # Waterway cross section spacing
 
 OUT_PDF = os.path.join(OUT_DIR, "field_report.pdf")
 
@@ -207,7 +235,18 @@ def cache(name):
 # ==========================================
 def read_ortho():
     """Orthophoto averaged to the analysis cell: bands (0-1), transform, crs, valid mask."""
-    with rasterio.open(ORTHO_PATH) as src:
+    with rasterio.open(ORTHO_PATH) as raw:
+        src = raw
+        if raw.crs is not None and raw.crs.is_geographic:
+            # Lat/lon orthophoto (e.g. re-exported in EPSG:4326): the analysis works in meters,
+            # so read it through its local UTM zone.
+            from rasterio.vrt import WarpedVRT
+            lon0, lat0 = rasterio.warp.transform(raw.crs, "EPSG:4326",
+                                                 [(raw.bounds.left + raw.bounds.right) / 2],
+                                                 [(raw.bounds.bottom + raw.bounds.top) / 2])
+            epsg = (32600 if lat0[0] >= 0 else 32700) + int((lon0[0] + 180) // 6) + 1
+            print(f"  orthophoto is in {raw.crs}; reprojecting to EPSG:{epsg} (UTM, meters)")
+            src = WarpedVRT(raw, crs=f"EPSG:{epsg}", resampling=Resampling.bilinear)
         cell = ANALYSIS_CELL_M
         area_px = (src.width * abs(src.transform.a)) * (src.height * abs(src.transform.e)) / cell ** 2
         if area_px > 9e6:                                  # keep memory reasonable on big fields
@@ -220,6 +259,8 @@ def read_ortho():
         scale = {"uint8": 255.0, "uint16": 65535.0}.get(src.dtypes[0], 1.0)
         crs = src.crs
         count = src.count
+        if src is not raw:
+            src.close()
     data /= scale
     if BANDS:
         b = {k: data[v - 1] for k, v in BANDS.items()}
@@ -273,6 +314,8 @@ def field_polygon(O):
     m = O["mask"][::f, ::f].astype(np.uint8)
     tr = O["tr"] * Affine.scale(f, f)
     polys = [shape(g) for g, v in rio_features.shapes(m, mask=m > 0, transform=tr) if v == 1]
+    if not polys:
+        sys.exit("ERROR: the orthophoto has no valid (non-black, non-transparent) pixels.")
     return max(polys, key=lambda p: p.area).buffer(-2).simplify(1.0).buffer(0)
 
 
@@ -932,20 +975,79 @@ def std_tile(d_in):
     return 36
 
 
+def allocate_borrow(need, d, pool_ok, other_ok, behind_ok, cell):
+    """Borrow depth per cell supplying exactly `need` m3 (bank volume). Basin floor first, nearest the
+    embankment; then the field just upstream of the pool; then the field behind the embankment. Each is dug
+    BORROW_DEPTH_FT deep, deeper (up to BORROW_MAX_DEPTH_FT) only when there isn't room. Whatever still can't be found
+    is left for the caller to flag."""
+    a = cell * cell
+    bd, bmax = BORROW_DEPTH_FT / M_TO_FT, BORROW_MAX_DEPTH_FT / M_TO_FT
+    borrow = np.zeros(d.shape)
+    rem = need
+    for mask in (pool_ok, other_ok, behind_ok):
+        ii, jj = np.nonzero(mask)
+        if rem <= 1e-6 or not len(ii):
+            continue
+        depth = min(bmax, max(bd, rem / (len(ii) * a)))  # deeper only where there's little room
+        order = np.argsort(np.abs(d[ii, jj]))             # nearest the embankment first
+        n = min(len(ii), int(rem // (depth * a)))
+        borrow[ii[order[:n]], jj[order[:n]]] = depth
+        rem -= n * depth * a
+        if rem > 1e-6 and n < len(ii):
+            k = order[n]
+            borrow[ii[k], jj[k]] = min(depth, rem / a)
+            rem -= borrow[ii[k], jj[k]] * a
+    return borrow
+
+
+def basin_axis(T, c, z0full):
+    """Site geometry at flow-path cell c: center x, y, flow direction u, embankment direction v, invert zc."""
+    cell = T["cell"]
+    w = T["shape"][1]
+    ci, cj = divmod(int(c), w)
+    cx, cy = cell_xy(T, c)
+    ux0, uy0 = cell_xy(T, chain(T, c, int(10 / cell) + 1, True)[-1])
+    ux1, uy1 = cell_xy(T, chain(T, c, int(10 / cell) + 1, False)[-1])
+    u = np.array([ux1 - ux0, uy1 - uy0])
+    u = u / (np.linalg.norm(u) or 1)
+    v = np.array([-u[1], u[0]])
+    zc = float(np.nanmin(z0full[max(0, ci - 1):ci + 2, max(0, cj - 1):cj + 2]))
+    return float(cx), float(cy), u, v, zc
+
+
+def tie_in(T, z0full, cx, cy, v, top, zc, lim=150.0):
+    """Walk out both ways along the embankment line until the ground reaches `top`.
+    Returns (tL, tR, status): status "ok", "open" (no high ground within lim m) or "crosses" (the line
+    drops into lower ground than the basin floor, i.e. another flow path: water would spill around)."""
+    cell = T["cell"]
+    res, status = [], "ok"
+    for sgn in (-1, 1):
+        tt, step = 0.0, cell / 2
+        while True:
+            tt += step
+            if tt >= lim:
+                status = "open" if status == "ok" else status
+                break
+            zz = sample(T, z0full, cx + sgn * tt * v[0], cy + sgn * tt * v[1])[0]
+            if not np.isfinite(zz):
+                status = "open" if status == "ok" else status
+                break
+            if zz >= top:
+                break
+            if tt > 3 * cell and zz < zc - 0.15:
+                status = "crosses"
+                break
+        res.append(sgn * tt)
+    return res[0], res[1], status
+
+
 def design_basin(T, c, area_m2, P10, sed_rate_tac, cut_existing=None, H_cap=None):
     """Design one WASCOB at flow-path cell c for `area_m2` of drainage. Returns a dict."""
     cell = T["cell"]
     h, w = T["shape"]
     z0full = fill_nearest(T["z"])
     ci, cj = divmod(int(c), w)
-    cx, cy = cell_xy(T, c)
-    up_ = chain(T, c, int(10 / cell) + 1, True)
-    dn_ = chain(T, c, int(10 / cell) + 1, False)
-    ux0, uy0 = cell_xy(T, up_[-1])
-    ux1, uy1 = cell_xy(T, dn_[-1])
-    u = np.array([ux1 - ux0, uy1 - uy0])
-    u = u / (np.linalg.norm(u) or 1)
-    v = np.array([-u[1], u[0]])
+    cx, cy, u, v, zc = basin_axis(T, c, z0full)
     # window: catchment bounding box, limited
     seeds = np.zeros(T["N"], bool)
     seeds[c] = True
@@ -964,7 +1066,6 @@ def design_basin(T, c, area_m2, P10, sed_rate_tac, cut_existing=None, H_cap=None
     XX, YY = np.meshgrid(X, Y)
     d = (XX - cx) * u[0] + (YY - cy) * u[1]
     t = (XX - cx) * v[0] + (YY - cy) * v[1]
-    zc = float(np.nanmin(z0full[max(0, ci - 1):ci + 2, max(0, cj - 1):cj + 2]))
     tw = WASCOB_TOP_WIDTH_FT / M_TO_FT
     fs, bs = WASCOB_FRONT_SLOPE, WASCOB_BACK_SLOPE
     fb = WASCOB_FREEBOARD_FT / M_TO_FT
@@ -973,27 +1074,20 @@ def design_basin(T, c, area_m2, P10, sed_rate_tac, cut_existing=None, H_cap=None
     up_rc = [(a, b_) for a, b_ in up_rc if 0 <= a < z0.shape[0] and 0 <= b_ < z0.shape[1]]
     flags = []
 
-    def ends(top):
-        res = []
-        for sgn in (-1, 1):
-            tt, step, lim = 0.0, cell / 2, 150.0
-            while tt < lim:
-                tt += step
-                zz = sample(T, z0full, cx + sgn * tt * v[0], cy + sgn * tt * v[1])[0]
-                if not np.isfinite(zz) or zz >= top:
-                    break
-            res.append(sgn * tt)
-        return res[0], res[1], tt >= lim
-
     def surface(H, borrow=None):
         WL = zc + H
         top = WL + fb
-        tL, tR, open_end = ends(top)
+        tL, tR, tie = tie_in(T, z0full, cx, cy, v, top, zc)
         tt = np.clip(t, tL, tR)
         dist = np.hypot(d, t - tt)
         sl = np.where(d < 0, fs, bs)
         zemb = top - np.maximum(0, dist - tw / 2) / sl
-        fill_s = np.maximum(0, zemb - z0)
+        # The side slopes end where they would on level ground at the embankment's height: where the ground
+        # falls away faster than the slope (into a gully below), they never meet it and the fill would run on.
+        reach = tw / 2 + np.where(d < 0, fs, bs) * max(top - zc, 0) + 2 * cell
+        fill_s = np.where(dist <= reach, np.maximum(0, zemb - z0), 0.0)
+        edge = (dist > reach - 1.5 * cell) & (dist <= reach)
+        toe_gap = float(fill_s[edge].max()) if edge.any() else 0.0
         des = z0 + fill_s
         if borrow is not None:
             des = des - borrow
@@ -1002,7 +1096,8 @@ def design_basin(T, c, area_m2, P10, sed_rate_tac, cut_existing=None, H_cap=None
         ids = {int(lab[a, b_]) for a, b_ in up_rc if lab[a, b_] > 0}
         pool = np.isin(lab, list(ids)) if ids else np.zeros_like(low)
         stor = float(np.sum((WL - des)[pool])) * cell * cell
-        return dict(WL=WL, top=top, tL=tL, tR=tR, open_end=open_end, fill_s=fill_s, pool=pool, storage=stor, des=des)
+        return dict(WL=WL, top=top, tL=tL, tR=tR, tie=tie, toe_gap=toe_gap, fill_s=fill_s, pool=pool, storage=stor,
+                    des=des)
 
     runoff = runoff_in(P10, CURVE_NUMBER)
     V_run = runoff / 12 / M_TO_FT * area_m2
@@ -1031,18 +1126,15 @@ def design_basin(T, c, area_m2, P10, sed_rate_tac, cut_existing=None, H_cap=None
         need = fill_v * (1 + SHRINK)
         # borrow from the basin floor nearest the embankment (stay clear of the toe)
         toe = tw / 2 + fs * float(fill_c.max()) + 3.0
-        cand = S["pool"] & (S["fill_s"] <= 0) & (d < -toe)
-        order = np.argsort(-d[cand])                      # nearest first (d closest to 0)
-        bd = BORROW_DEPTH_FT / M_TO_FT
-        borrow = np.zeros_like(z0)
-        ci_, cj_ = np.nonzero(cand)
-        n_full = int(need / (bd * cell * cell))
-        sel = order[:n_full + 1]
-        borrow[ci_[sel], cj_[sel]] = bd
-        if len(sel) > n_full and len(sel):
-            borrow[ci_[sel[-1]], cj_[sel[-1]]] = (need - n_full * bd * cell * cell) / (cell * cell)
+        free = (S["fill_s"] <= 0) & T["field"][rows, cols]
+        ok = free & (d < -toe)
+        behind = free & (d > tw / 2 + bs * float(fill_c.max()) + 3.0)
+        borrow = allocate_borrow(need, d, S["pool"] & ok, ok & ~S["pool"], behind, cell=cell)
     cut_v = float(borrow.sum()) * cell * cell
     imported = max(0.0, need - cut_v)
+    if imported > 1.0:
+        flags.append(f"only {cut_v / need:.0%} of the fill can be borrowed inside the field: "
+                     f"{imported * M3_TO_CY:,.0f} cy short")
     S = surface(H, borrow)
     fill_c = S["fill_s"] * (1 + SETTLEMENT)
     if S["storage"] < V_req * 0.98:
@@ -1053,8 +1145,13 @@ def design_basin(T, c, area_m2, P10, sed_rate_tac, cut_existing=None, H_cap=None
                 break
         flags.append(f"short of storage at the {WASCOB_MAX_FILL_FT:g} ft limit ({S['storage'] / V_req:.0%} of the design "
                      "runoff); " + (f"needs about {need_ft:.0f} ft" if need_ft else "needs over 15 ft"))
-    if S["open_end"]:
+    if S["tie"] == "open":
         flags.append("embankment doesn't tie into high ground within 150 m each side")
+    elif S["tie"] == "crosses":
+        flags.append("an end of the embankment runs down into another flow path: water would spill around it")
+    if S["toe_gap"] > 0.5 / M_TO_FT:
+        flags.append("ground drops away steeply below the embankment: its slopes don't reach the ground "
+                     f"({S['toe_gap'] * M_TO_FT:.1f} ft short)")
     if area_m2 / M2_PER_AC > WASCOB_MAX_AC:
         flags.append(f"{area_m2 / M2_PER_AC:.0f} ac drains here (over {WASCOB_MAX_AC:.0f} ac)")
     # outlet: orifice drains the pool in DRAIN_HOURS at average half head; tile carries the full-head flow
@@ -1070,10 +1167,44 @@ def design_basin(T, c, area_m2, P10, sed_rate_tac, cut_existing=None, H_cap=None
             "zc": zc, "WL": S["WL"], "top": S["top"], "top_c": zc + (S["top"] - zc) * (1 + SETTLEMENT),
             "tL": S["tL"], "tR": S["tR"], "pool": S["pool"], "dz": dz, "fill_m3": fill_v, "cut_m3": cut_v,
             "import_m3": imported, "storage": S["storage"], "V_req": V_req, "V_run": V_run, "V_sed": V_sed,
-            "area_m2": area_m2, "runoff_in": runoff, "height_ft": float(fill_c.max()) * M_TO_FT,
+            "area_m2": area_m2, "runoff_in": runoff,
+            "height_ft": (zc + (S["top"] - zc) * (1 + SETTLEMENT) - _centerline_min(T, z0full, cx, cy, v, S["tL"], S["tR"], zc)) * M_TO_FT,
             "orifice_in": max(1.0, round(d_or * 4) / 4), "tile_in": std_tile(max(d_tile, 4)), "q_max": q_max,
             "length_ft": (S["tR"] - S["tL"]) * M_TO_FT, "flags": flags,
             "footprint": fill_c > 0.01, "borrow": borrow > 0}
+
+
+def _centerline_min(T, z0full, cx, cy, v, tL, tR, zc):
+    tt = np.linspace(tL, tR, max(3, int((tR - tL) / (T["cell"] / 2))))
+    g = sample(T, z0full, cx + tt * v[0], cy + tt * v[1])
+    return float(np.nanmin(g)) if np.isfinite(g).any() else zc
+
+
+def pick_site(T, z0full, c, ok, H_top, look_m=30.0):
+    """Best embankment site at or up to look_m above flow-path cell c (cells where ok is True): the first one
+    whose embankment ties into high ground on both sides at the target height. Falls back to c."""
+    for x in chain(T, c, int(look_m / T["cell"]), True):
+        if not ok[x]:
+            continue
+        cx, cy, u, v, zc = basin_axis(T, x, z0full)
+        tL, tR, status = tie_in(T, z0full, cx, cy, v, zc + H_top, zc)
+        if status == "ok":
+            return x
+    return c
+
+
+def _downstream_basin(T, c, is_basin):
+    """Index cell of the first basin downstream of c (following the flow), or -1."""
+    rec = T["rec"]
+    x = int(rec[c])
+    for _ in range(100000):
+        if is_basin[x]:
+            return x
+        nx_ = int(rec[x])
+        if nx_ == x:
+            return -1
+        x = nx_
+    return -1
 
 
 def wascob_series(T, sysd, P10):
@@ -1095,12 +1226,15 @@ def wascob_series(T, sysd, P10):
             break
     if start is None:
         return [], "no flow path cell far enough inside the field"
+    z0full = fill_nearest(T["z"])
+    H_top = WASCOB_TARGET_FILL_FT / M_TO_FT / (1 + SETTLEMENT)
     covered = np.zeros(T["N"], bool)
     basins, queue, parent = [], [(start, -1)], []
     while queue and len(basins) < 25:
         c, par = queue.pop(0)
         if covered[c]:
             continue
+        c = pick_site(T, z0full, c, cand & ~covered, H_top)
         b = design_basin(T, c, acc[c], P10, sed_rate,
                          H_cap=WASCOB_TARGET_FILL_FT / M_TO_FT / (1 + SETTLEMENT) - WASCOB_FREEBOARD_FT / M_TO_FT)
         b["parent"] = par
@@ -1117,14 +1251,25 @@ def wascob_series(T, sysd, P10):
             if e2 is not None:
                 queue.append((e2, k))
         parent.append(par)
-    # pass 2: each basin only holds the runoff from its own (incremental) drainage area
+    # pass 2: each basin only holds the runoff from its own (incremental) drainage area. Which basin is
+    # upstream of which comes from the flow (not from whose pool a site was found next to). A basin with
+    # almost nothing of its own draining to it is dropped: the basins above it already hold that water.
+    cells = [b["cell"] for b in basins]
+    min_inc = 0.25 * WASCOB_MIN_AC * M2_PER_AC
+    while True:
+        is_b = np.zeros(T["N"], bool)
+        is_b[cells] = True
+        down = {c: _downstream_basin(T, c, is_b) for c in cells}
+        inc = {c: acc[c] - sum(acc[k] for k in cells if down[k] == c) for c in cells}
+        weak = [c for c in cells if inc[c] < min_inc and any(down[k] == c for k in cells)]
+        if not weak:
+            break
+        cells.remove(min(weak, key=lambda c: inc[c]))
     final = []
-    for k, b in enumerate(basins):
-        kids = [basins[j]["cell"] for j in range(len(basins)) if basins[j]["parent"] == k]
-        inc = acc[b["cell"]] - sum(acc[x] for x in kids)
-        nb = design_basin(T, b["cell"], max(inc, cell * cell), P10, sed_rate)
-        nb["parent"] = b["parent"]
-        nb["total_area_m2"] = acc[b["cell"]]
+    for c in cells:
+        nb = design_basin(T, c, max(inc[c], cell * cell), P10, sed_rate)
+        nb["parent"] = cells.index(down[c]) if down[c] in cells else -1
+        nb["total_area_m2"] = acc[c]
         final.append(nb)
     for k, b in enumerate(final):
         b["id"] = f"{sysd['id']}{k + 1}"
@@ -1247,12 +1392,36 @@ def waterway(T, sysd, depths):
         cur = design[r0:r1, c0:c1].ravel()
         design[r0:r1, c0:c1] = np.fmin(cur, zd).reshape(r1 - r0, c1 - c0)
         lines.append({"line": line, "st": st, "T": Tw, "D": Dd, "bot": bot, "thal": thal, "edge": edge})
-    dz = np.where(np.isfinite(design), design - zfull, 0.0)
-    area = np.isfinite(design).sum() * cell * cell
+    shaped = np.isfinite(design)
+    dz = np.where(shaped, design - zfull, 0.0)
+    area = shaped.sum() * cell * cell
+    # balance: extra cut is spread beside the waterway (or missing fill is borrowed there) in a thin band.
+    cut0 = float(-dz[dz < 0].sum()) * cell * cell
+    fill0 = float(dz[dz > 0].sum()) * cell * cell
+    spread = {"t_ft": 0.0, "width_ft": 0.0, "mask": np.zeros((h, w), bool)}
+    flags = sorted({r["flag"] for r in reaches if r["flag"]})
+    if reaches and abs(cut0 - fill0 * (1 + SHRINK)) > 1.0:
+        F = cut0 / (1 + SHRINK) - fill0                  # > 0: spread this much; < 0: borrow fill*(1+S) - cut
+        need = F if F > 0 else fill0 * (1 + SHRINK) - cut0
+        dist = ndi.distance_transform_edt(~shaped) * cell
+        room = T["field"] & T["valid"] & ~shaped
+        for Wb in np.arange(4.0, 80.1, 2.0):
+            band = room & (dist > 0) & (dist <= Wb)
+            # ramps up over the first quarter, full thickness, then a long feather over the outer half so the
+            # surface keeps draining toward the waterway (no ridge holding water back on the field side)
+            wt = np.where(band, np.clip(np.minimum(dist / (0.25 * Wb), (Wb - dist) / (0.5 * Wb)), 0, 1), 0.0)
+            tot = float(wt.sum()) * cell * cell
+            if tot > 0 and need / tot <= WW_SPREAD_MAX_FT / M_TO_FT:
+                break
+        t_m = need / tot if tot > 0 else 0.0
+        dz = dz + np.sign(F) * t_m * wt
+        spread = {"t_ft": float(np.sign(F) * t_m * M_TO_FT), "width_ft": float(Wb * M_TO_FT), "mask": band}
+        if t_m > WW_SPREAD_MAX_FT / M_TO_FT * 1.01:
+            flags.append(f"not enough room beside the waterway to balance the earthwork within "
+                         f"{WW_SPREAD_MAX_FT:g} ft ({t_m * M_TO_FT:.1f} ft needed)")
     return {"reaches": reaches, "lines": lines, "dz": dz, "cut_m3": float(-dz[dz < 0].sum()) * cell * cell,
             "fill_m3": float(dz[dz > 0].sum()) * cell * cell, "area_ac": area / M2_PER_AC,
-            "length_ft": sum(L["st"][-1] for L in lines) * M_TO_FT,
-            "flags": sorted({r["flag"] for r in reaches if r["flag"]})}
+            "length_ft": sum(L["st"][-1] for L in lines) * M_TO_FT, "spread": spread, "flags": flags}
 
 
 def recommend(sysd, W, B, berr):
@@ -1415,6 +1584,10 @@ def main():
     for p in (ORTHO_PATH, DEM_PATH):
         if not os.path.isfile(p):
             sys.exit(f"ERROR: input not found: {p}")
+    if not is_elevation(DEM_PATH):
+        sys.exit(f"ERROR: {DEM_PATH} is a colored image of the terrain (RGB pixels), not elevations, so gullies and "
+                 "flow paths would be computed from colors. Download the elevation GeoTIFF from WebODM "
+                 "(Download Assets > Terrain Model / Surface Model GeoTIFF) and point DEM_PATH at it.")
     os.makedirs(OUT_DIR, exist_ok=True)
     print("Reading the orthophoto...")
     O = read_ortho()
@@ -1713,6 +1886,15 @@ def main():
             f.write(f"{s['id']},waterway,total,,,{s['W']['length_ft']:.0f},,,{s['W']['fill_m3'] * M3_TO_CY:.0f},"
                     f"{s['W']['cut_m3'] * M3_TO_CY:.0f},,,,,,\n")
     outputs.append("earthwork.csv")
+    ww_sec = [(s, sec) for s in systems for sec in waterway_sections(T, s)]
+    if ww_sec:
+        with open(out("waterway_sections.csv"), "w") as f:
+            f.write("system,line,station_ft,offset_ft,existing_elev_ft,design_elev_ft,cut_fill_ft\n")
+            for s, sec in ww_sec:
+                for o, e, d_ in zip(sec["off_ft"], sec["ex_ft"], sec["de_ft"]):
+                    if np.isfinite(e) and np.isfinite(d_):
+                        f.write(f"{s['id']},{sec['line'] + 1},{sec['sta_ft']:.0f},{o:.1f},{e:.2f},{d_:.2f},{d_ - e:+.2f}\n")
+        outputs.append("waterway_sections.csv")
 
     # ---------- PDF ----------
     print("Writing the report...")
@@ -1733,6 +1915,7 @@ def main():
                 wascob_plan_page(pdf, T, s, wascob_dz, CTX)
             if s["W"]["reaches"]:
                 waterway_page(pdf, T, s, CTX)
+                waterway_sections_page(pdf, T, s)
         if systems:
             earthwork_page(pdf, systems)
     print(f"Done! Report: {OUT_PDF}")
@@ -2143,7 +2326,8 @@ def wascob_plan_page(pdf, T, s, wascob_dz, CTX):
     flags = [f"{b_['id']}: " + "; ".join(b_["flags"]) for b_ in B if b_["flags"]]
     txt = [f"Recommended for system {s['id']}: {'YES' if s['choice'] == 'wascob' else 'no'} - {s['why']}.",
            f"Fill = compacted embankment incl. {SETTLEMENT:.0%} settlement; cut = borrow from the basin floor "
-           f"({BORROW_DEPTH_FT:g} ft deep) incl. {SHRINK:.0%} shrink. Elevations are in the survey's datum (feet)."]
+           f"({BORROW_DEPTH_FT:g}-{BORROW_MAX_DEPTH_FT:g} ft deep, then just upstream of the pool) = fill + {SHRINK:.0%} "
+           "shrink, so the earthwork balances with no haul-in. Elevations are in the survey's datum (feet)."]
     txt += flags[:5]
     fig.text(0.05, 0.53 - hh - 0.02, "\n".join(textwrap.fill("• " + t_, 135, subsequent_indent="   ") for t_ in txt),
              fontsize=6.8, va="top", color="#222222", linespacing=1.4)
@@ -2187,7 +2371,10 @@ def waterway_page(pdf, T, s, CTX):
     table(tax, trows, ["Reach: station ft", "Drainage ac", "Q10 cfs", "Grade", "Top width ft", "Depth ft", "Velocity ft/s", "Check"],
           [0, 0, 1, 1], [0.17, 0.1, 0.08, 0.08, 0.1, 0.09, 0.1, 0.28], fs=6.8)
     txt = [f"Length {W['length_ft']:,.0f} ft, seeded area {W['area_ac']:.2f} ac. Earthwork: cut {W['cut_m3'] * M3_TO_CY:,.0f} cy, "
-           f"fill {W['fill_m3'] * M3_TO_CY:,.0f} cy (shaping; spread extra cut on the field).",
+           f"fill {W['fill_m3'] * M3_TO_CY:,.0f} cy: balanced (cut = fill + {SHRINK:.0%} shrink, no haul-in) by "
+           + (f"spreading the extra cut up to {W['spread']['t_ft']:.2f} ft thick" if W["spread"]["t_ft"] > 0 else
+              f"borrowing the missing fill up to {-W['spread']['t_ft']:.2f} ft deep")
+           + f" in a {W['spread']['width_ft']:.0f} ft band each side, feathered at both edges. Cross sections next page.",
            f"Recommended for system {s['id']}: {'YES' if s['choice'] == 'waterway' else 'no'} - {s['why']}.",
            "Seed a sod-forming grass and keep it out of the crop rotation; a stone or tile outlet may be needed where "
            "the waterway leaves the field. Long waterways with wet bottoms usually need tile under them."]
@@ -2195,6 +2382,75 @@ def waterway_page(pdf, T, s, CTX):
              fontsize=6.8, va="top", color="#222222", linespacing=1.4)
     pdf.savefig(fig, dpi=200)
     plt.close(fig)
+
+
+def waterway_sections(T, s):
+    """Cross sections across each waterway line every WW_SECTION_EVERY_FT (offsets: left of the flow is -)."""
+    W = s["W"]
+    if not W["reaches"]:
+        return []
+    zfull = fill_nearest(T["z"])
+    zdes = zfull + W["dz"]
+    secs = []
+    for li, L in enumerate(W["lines"]):
+        line, st = L["line"], L["st"]
+        span = WW_SECTION_EVERY_FT / M_TO_FT
+        stations = np.arange(span / 2, st[-1], span) if st[-1] > span else np.array([st[-1] / 2])
+        for sm in stations:
+            p0, p1 = line.interpolate(max(sm - 2, 0)), line.interpolate(min(sm + 2, st[-1]))
+            tx, ty = p1.x - p0.x, p1.y - p0.y
+            nn = math.hypot(tx, ty) or 1
+            nx_, ny_ = ty / nn, -tx / nn                       # right of the flow direction
+            pc = line.interpolate(sm)
+            Tm = float(np.interp(sm, st, L["T"]))
+            half = Tm / 2 + WW_TIE_M + W["spread"]["width_ft"] / M_TO_FT + 4
+            o = np.linspace(-half, half, 241)
+            xs, ys = pc.x + o * nx_, pc.y + o * ny_
+            secs.append({"line": li, "sta_ft": sm * M_TO_FT, "off_ft": o * M_TO_FT,
+                         "ex_ft": sample(T, zfull, xs, ys) * M_TO_FT, "de_ft": sample(T, zdes, xs, ys) * M_TO_FT,
+                         "T_ft": Tm * M_TO_FT, "D_ft": float(np.interp(sm, st, L["D"])) * M_TO_FT,
+                         "bot_ft": float(np.interp(sm, st, L["bot"])) * M_TO_FT})
+    return secs
+
+
+def waterway_sections_page(pdf, T, s):
+    secs = waterway_sections(T, s)
+    W = s["W"]
+    per = 8
+    for p0 in range(0, len(secs), per):
+        chunk = secs[p0:p0 + per]
+        fig = page(f"System {s['id']}: Grassed Waterway Cross Sections" + (f" ({p0 // per + 1})" if len(secs) > per else ""),
+                   f"Looking downstream, every {WW_SECTION_EVERY_FT:g} ft. Dashed = existing ground, black = design; "
+                   "brown = fill, orange = cut. The thin layer beside the channel is where the extra cut is spread "
+                   "(or fill borrowed) so the earthwork balances. waterway_sections.csv has every point for staking.")
+        for k, sec in enumerate(chunk):
+            r_, c_ = divmod(k, 2)
+            ax = fig.add_axes([0.08 + c_ * 0.47, 0.725 - r_ * 0.21, 0.40, 0.145])
+            o, ex_, de_ = sec["off_ft"], sec["ex_ft"], sec["de_ft"]
+            ax.fill_between(o, ex_, de_, where=de_ > ex_, color="#b08850", alpha=0.85, lw=0)
+            ax.fill_between(o, de_, ex_, where=de_ < ex_, color="#f18a59", alpha=0.7, lw=0)
+            ax.plot(o, ex_, color="#666666", lw=0.8, ls="--")
+            ax.plot(o, de_, color="#191919", lw=1.1)
+            ax.axvline(-sec["T_ft"] / 2, color=GREEN, lw=0.6, ls=":")
+            ax.axvline(sec["T_ft"] / 2, color=GREEN, lw=0.6, ls=":")
+            cut_a = float(np.trapezoid(np.clip(ex_ - de_, 0, None), o)) if hasattr(np, "trapezoid") else float(np.trapz(np.clip(ex_ - de_, 0, None), o))
+            fill_a = float(np.trapezoid(np.clip(de_ - ex_, 0, None), o)) if hasattr(np, "trapezoid") else float(np.trapz(np.clip(de_ - ex_, 0, None), o))
+            ax.set_title(f"Line {sec['line'] + 1}, sta {sec['sta_ft']:,.0f} ft   T {sec['T_ft']:.0f} ft, D {sec['D_ft']:.1f} ft, "
+                         f"bottom {sec['bot_ft']:.1f} ft", fontsize=6.8, loc="left", color=NAVY, fontweight="bold")
+            ax.text(0.99, 0.04, f"cut {cut_a:.1f} sf / fill {fill_a:.1f} sf", transform=ax.transAxes, ha="right",
+                    fontsize=6, color="#444444")
+            lo = np.nanmin(np.concatenate([ex_, de_]))
+            hi = np.nanmax(np.concatenate([ex_, de_]))
+            ax.set_ylim(lo - 0.5, max(hi + 0.5, lo + 3))
+            ax.tick_params(labelsize=5.5)
+            ax.set_xlabel("offset ft (left - / right +)", fontsize=5.8)
+            ax.set_ylabel("elev ft", fontsize=5.8)
+            for sp in ("top", "right"):
+                ax.spines[sp].set_visible(False)
+        foot(fig, f"Waterway earthwork: cut {W['cut_m3'] * M3_TO_CY:,.0f} cy, fill {W['fill_m3'] * M3_TO_CY:,.0f} cy "
+             f"(cut = fill + {SHRINK:.0%} shrink). Vertical scale exaggerated. Green dotted lines = waterway top width.")
+        pdf.savefig(fig, dpi=200)
+        plt.close(fig)
 
 
 def earthwork_page(pdf, systems):

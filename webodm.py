@@ -49,7 +49,7 @@ import requests
 # ----------------------------------------------------------------------
 # CONFIG
 # ----------------------------------------------------------------------
-WEBODM_URL = "http://localhost:8000"
+WEBODM_URL = os.environ.get("WEBODM_URL", "http://localhost:8000")   # WebODM desktop app: e.g. http://localhost:29800
 USERNAME = os.environ.get("WEBODM_USER", "admin")
 PASSWORD = os.environ.get("WEBODM_PASSWORD", "admin")
 
@@ -121,6 +121,11 @@ class WebODM:
     def __init__(self, url, username, password):
         self.url = url.rstrip("/")
         self.s = requests.Session()
+        self._creds = (username, password)
+        self._login()
+
+    def _login(self):
+        username, password = self._creds
         try:
             r = self.s.post(f"{self.url}/api/token-auth/",
                             data={"username": username, "password": password},
@@ -182,8 +187,27 @@ class WebODM:
         self._check(self.s.post(f"{base}/{task_id}/commit/"))
         return task_id
 
+    def _get(self, url, **kw):
+        """GET that survives a long job: logs in again when the token expires (WebODM
+        tokens last ~6 h) and retries brief network errors."""
+        timeout = kw.pop("timeout", 60)
+        for attempt in range(6):
+            try:
+                r = self.s.get(url, timeout=timeout, **kw)
+            except requests.exceptions.RequestException as e:
+                if attempt == 5:
+                    raise
+                print(f"  (network error, retrying: {e})")
+                time.sleep(10 * (attempt + 1))
+                continue
+            if r.status_code in (401, 403) and attempt < 5:
+                self._login()
+                continue
+            return r
+        return r
+
     def task_info(self, project_id, task_id):
-        r = self._check(self.s.get(f"{self.url}/api/projects/{project_id}/tasks/{task_id}/"))
+        r = self._check(self._get(f"{self.url}/api/projects/{project_id}/tasks/{task_id}/"))
         return r.json()
 
     def wait(self, project_id, task_id):
@@ -205,7 +229,7 @@ class WebODM:
 
     def download(self, project_id, task_id, asset, dest):
         url = f"{self.url}/api/projects/{project_id}/tasks/{task_id}/download/{asset}"
-        with self.s.get(url, stream=True) as r:
+        with self._get(url, stream=True, timeout=600) as r:
             if r.status_code == 404:
                 print(f"  (skipped {asset}: not produced by this task)")
                 return None
@@ -490,6 +514,9 @@ def parse_args():
     ap.add_argument("--ag", action="store_true", default=RUN_AG_ANALYSIS, help="run ag_field_analysis.py after")
     ap.add_argument("--field", default=AG_FIELD_NAME, help="field name for the ag report")
     ap.add_argument("--crop", default=AG_CROP_NAME, help="crop name for the ag report")
+    ap.add_argument("--task", help="resume: wait for / download an existing task id instead of uploading again "
+                                   "(use the same --project; --task-name sets the output file prefix)")
+    ap.add_argument("--task-name", help="with --task: output prefix, defaults to the task's name in WebODM")
     return ap.parse_args()
 
 
@@ -498,7 +525,7 @@ def run_ag(out_dir, task_name, field, crop):
     import ag_field_analysis as ag
     ag.DOWNLOADS_DIR, ag.TASK_PREFIX, ag.FIELD_NAME, ag.CROP_NAME = out_dir, task_name, field, crop
     ag.ORTHO_PATH = ag.find_input(out_dir, task_name, ["orthophoto.tif"])
-    ag.DEM_PATH = ag.find_input(out_dir, task_name, ["dtm.tif", "dsm.tif"])
+    ag.DEM_PATH = ag.find_dem(out_dir, task_name)
     ag.OUT_DIR = os.path.join(out_dir, f"{task_name}-field")
     ag.OUT_PDF = os.path.join(ag.OUT_DIR, "field_report.pdf")
     print("\n=== Ag field analysis ===")
@@ -531,8 +558,13 @@ def main():
     odm = WebODM(a.url, USERNAME, PASSWORD)
     project_id = odm.get_or_create_project(a.project)
 
-    print(f"Creating task '{task_name}' ({a.profile} profile) and uploading images...")
-    task_id = odm.create_task(project_id, images, options, task_name)
+    if a.task:
+        task_id = a.task
+        task_name = a.task_name or odm.task_info(project_id, task_id).get("name") or task_name
+        print(f"Resuming task '{task_name}' ({task_id})")
+    else:
+        print(f"Creating task '{task_name}' ({a.profile} profile) and uploading images...")
+        task_id = odm.create_task(project_id, images, options, task_name)
     print(f"Task id: {task_id}")
     print(f"Watch it in the browser: {a.url.rstrip('/')}/dashboard/")
 
