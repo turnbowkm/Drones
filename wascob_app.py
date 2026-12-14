@@ -314,25 +314,29 @@ def design_all(F, placements, P):
     return out
 
 
-def shifted_cell(T, b, dx, dy, min_m2):
-    """Flow-path cell where this basin's ridge line, shifted by (dx, dy) m, crosses a flow path.
+_STREAMS = {}
 
-    Along the ridge line the berm centres on the swale's low point (the cell draining the most)."""
-    h, w = T["shape"]
-    cell = T["cell"]
-    v = np.asarray(b["v"], float)
-    half = max(abs(b["tL"]), abs(b["tR"]), 15.0)
-    t = np.arange(-half, half + cell / 2, cell / 2)
-    xs, ys = b["x"] + dx + t * v[0], b["y"] + dy + t * v[1]
-    i = np.floor((T["y1"] - ys) / cell).astype(int)
-    j = np.floor((xs - T["x0"]) / cell).astype(int)
-    ok = (i >= 0) & (i < h) & (j >= 0) & (j < w)
-    if not ok.any():
+
+def stream_cells(F):
+    """Cells on the drawn flow paths (the concentrated-flow streamlines) and their x, y."""
+    key = id(F["systems"])
+    if key not in _STREAMS:
+        cells = sorted({int(c) for sy in F["systems"] for seg in sy["segs"] for c in seg})
+        cells = np.array(cells, dtype=np.int64)
+        xs, ys = ag.cell_xy(F["T"], cells) if len(cells) else (np.zeros(0), np.zeros(0))
+        _STREAMS.clear()
+        _STREAMS[key] = (cells, np.asarray(xs, float), np.asarray(ys, float))
+    return _STREAMS[key]
+
+
+def stream_hit(F, x, y, max_m):
+    """The streamline cell nearest (x, y), if it is within max_m."""
+    cells, xs, ys = stream_cells(F)
+    if not len(cells):
         return None
-    k = i[ok] * w + j[ok]
-    a = T["acc"][k]
-    best = int(np.argmax(a))
-    return int(k[best]) if a[best] >= min_m2 else None
+    d2 = (xs - x) ** 2 + (ys - y) ** 2
+    k = int(np.argmin(d2))
+    return int(cells[k]) if d2[k] <= max_m ** 2 else None
 
 
 def to_full(T, b, arr, fill=0):
@@ -358,25 +362,6 @@ def combined_dz(T, designs):
         w = comb[b["rows"], b["cols"]]
         comb[b["rows"], b["cols"]] = np.where(np.abs(b["dz"]) > np.abs(w), b["dz"], w)
     return comb
-
-
-def snap_cell(T, x, y, min_ac, radius_m=20.0):
-    """Nearest flow-path cell (draining at least min_ac) to a click."""
-    h, w = T["shape"]
-    cell = T["cell"]
-    ci, cj = int((T["y1"] - y) / cell), int((x - T["x0"]) / cell)
-    R = int(radius_m / cell)
-    r0, r1, c0, c1 = max(0, ci - R), min(h, ci + R + 1), max(0, cj - R), min(w, cj + R + 1)
-    if r0 >= r1 or c0 >= c1:
-        return None
-    acc = T["acc"].reshape(h, w)[r0:r1, c0:c1]
-    ok = acc >= min_ac * ag.M2_PER_AC
-    if not ok.any():
-        return None
-    ii, jj = np.nonzero(ok)
-    d2 = (ii + r0 - ci) ** 2 + (jj + c0 - cj) ** 2
-    k = int(np.argmin(d2 - 1e-9 * acc[ii, jj]))
-    return int((ii[k] + r0) * w + jj[k] + c0)
 
 
 def centerline(b):
@@ -611,8 +596,11 @@ table.table tr.sel-row td { background:var(--ag-sel-row); }
          box-shadow:0 1px 3px rgba(0,0,0,.4); }
 .e-pin.sel { width:20px; height:20px; background:#ff3fb4; border-color:#fff; }
 .e-pin.first { background:#ff3fb4; }
-.mvrow { display:flex; align-items:center; gap:4px; flex-wrap:nowrap; }
-.mvrow .btn.mv { padding:2px 8px; }
+.b-move { pointer-events:none; }
+.b-move svg { overflow:visible; }
+.b-move .rl { pointer-events:stroke; cursor:move; }
+.b-move .hd { pointer-events:all; cursor:move; }
+.b-move.drag .rl { stroke:#ffd166; }
 .e-pin, .e-mid { cursor:grab; touch-action:none; }
 .e-mid { width:12px; height:12px; border-radius:50%; background:rgba(255,255,255,.75); border:2px dashed #ff3fb4; }
 .e-pin.drag, .e-mid.drag { cursor:grabbing; background:#ff3fb4; }
@@ -635,16 +623,28 @@ table.table tr.sel-row td { background:var(--ag-sel-row); }
 .pop .ok { background:#e9f7ef; color:#1d6b3f; border-radius:6px; padding:3px 6px; margin-top:5px; font-size:11.5px; }
 """
 
-HINT_NORMAL = ("Click a light-blue flow line to place a WASCOB; click a basin to change, resize or delete it. "
-               "Scroll to zoom, drag to pan.")
-# Dragging the edge corners is done here, not by Leaflet's marker dragging: the page moves the handle while the
-# mouse is down and on release tells the server which corner moved and by how many screen pixels.
+HINT_NORMAL = ("Click on a blue flow path line to place a WASCOB. Click a basin to change, resize or delete it; "
+               "drag its dashed outline to move it (it snaps to the nearest flow path). Scroll to zoom, drag to pan.")
+# Dragging (field edge corners, and a selected basin's move outline) is done here, not by Leaflet's marker
+# dragging: the page moves the handle while the mouse is down and on release tells the server what moved and by how
+# many screen pixels. If the server leaves it where it is (say a basin dropped off the flow paths) it springs back.
 EDGE_DRAG_JS = """
 (function () {
   let st = null;
   const pt = e => (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]) || e;
+  const SEL = '.e-pin, .e-mid, .b-move';
+  function springBack(icon, ml, mt) {          // once the server is done, put a handle it did not replace back
+    const t0 = Date.now();
+    const tick = () => {
+      const busy = document.documentElement.classList.contains('shiny-busy');
+      if (!icon.isConnected) return;
+      if (busy || Date.now() - t0 < 700) { if (Date.now() - t0 < 60000) setTimeout(tick, 250); return; }
+      icon.style.marginLeft = ml; icon.style.marginTop = mt;
+    };
+    setTimeout(tick, 250);
+  }
   function down(e) {
-    const h = e.target.closest && e.target.closest('.e-pin, .e-mid');
+    const h = e.target.closest && e.target.closest(SEL);
     if (!h || (e.button !== undefined && e.button !== 0 && e.type === 'mousedown')) return;
     e.stopPropagation(); e.preventDefault();
     const icon = h.closest('.leaflet-marker-icon') || h, p = pt(e);
@@ -662,15 +662,22 @@ EDGE_DRAG_JS = """
   function up(e) {
     if (!st) return;
     e.stopPropagation(); e.preventDefault();
-    const p = pt(e), dx = p.clientX - st.x, dy = p.clientY - st.y, h = st.h;
+    const p = pt(e), dx = p.clientX - st.x, dy = p.clientY - st.y, h = st.h, s0 = st;
     h.classList.remove('drag');
     st = null;
     window.__edgeDragAt = Date.now();
+    if (h.classList.contains('b-move')) {
+      if (Math.hypot(dx, dy) >= 4)
+        Shiny.setInputValue('berm_drag', {id: h.dataset.id, dx: dx, dy: dy, t: Date.now()}, {priority: 'event'});
+      springBack(s0.icon, s0.ml, s0.mt);
+      return;
+    }
     Shiny.setInputValue('edge_drag', {kind: h.classList.contains('e-mid') ? 'mid' : 'pin', k: +h.dataset.k,
                         dx: dx, dy: dy, t: Date.now()}, {priority: 'event'});
+    springBack(s0.icon, s0.ml, s0.mt);
   }
   function click(e) {                       // the click that ends a drag must not reach the map
-    if ((e.target.closest && e.target.closest('.e-pin, .e-mid')) || Date.now() - (window.__edgeDragAt || 0) < 300) {
+    if ((e.target.closest && e.target.closest(SEL)) || Date.now() - (window.__edgeDragAt || 0) < 300) {
       e.stopPropagation(); e.preventDefault();
     }
   }
@@ -729,8 +736,6 @@ app_ui = ui.page_sidebar(
                     num("sed_deliv", "Delivery", ag.SEDIMENT_DELIVERY, 0.05, 0, 1,
                         tip="Share of the eroded soil (RUSLE) that reaches the basin."),
                     col_widths=(6, 6), gap="0.5rem"),
-                num("snap_ac", "Snap clicks to flow paths draining at least (ac)", 0.5, 0.1, 0.05,
-                    tip="Light-blue lines on the map: where a click can place a basin."),
                 icon=icon_svg("sliders"),
             ),
             ui.accordion_panel(
@@ -809,7 +814,6 @@ app_ui = ui.page_sidebar(
                 ui.div(ui.output_text("hover_info"), class_="hoverbar mt-1"),
                 ui.div(
                     ui.span(ui.span(class_="sw sw-line", style="background:#257de0"), "Main flow path", class_="chip"),
-                    ui.span(ui.span(class_="sw", style="background:#9ecbff"), "Can take a basin", class_="chip"),
                     ui.span(ui.span(class_="sw", style="background:#99663a"), "Berm (fill)", class_="chip"),
                     ui.span(ui.span(class_="sw", style="background:#1f73d9;opacity:.6"), "Water, full", class_="chip"),
                     ui.span(ui.span(class_="sw", style="background:#f28c40;opacity:.5"), "Borrow (cut)",
@@ -832,11 +836,7 @@ app_ui = ui.page_sidebar(
             ui.div(ibtn("up", "Upstream", "angles-up"), ibtn("dn", "Downstream", "angles-down"),
                    ui.div(class_="spacer"),
                    ibtn("del_sel", "Delete", "trash", cls="btn-outline-danger"), class_="toolbar mb-1"),
-            ui.div(ui.span("Move", class_="small fw-semibold me-1"),
-                   *[ui.input_action_button(i, None, icon=icon_svg(ic), class_="btn-sm btn-light mv", title=t)
-                     for i, ic, t in (("mv_w", "arrow-left", "West"), ("mv_n", "arrow-up", "North"),
-                                      ("mv_s", "arrow-down", "South"), ("mv_e", "arrow-right", "East"))],
-                   class_="mvrow mb-2"),
+            ui.div("Move a basin: drag its dashed outline on the map.", class_="small text-muted mb-2"),
             ui.navset_underline(
                 ui.nav_panel("Summary", ui.output_ui("sel_info")),
                 ui.nav_panel("Sections", ui.output_plot("sections", height="470px")),
@@ -907,6 +907,7 @@ def server(input, output, session):
     corners = reactive.value([])             # field edge corners being edited (UTM x, y)
     redraw = reactive.value(False)           # drawing a new outline corner by corner
     sel_corner = reactive.value(None)        # index of the corner picked to move
+    zoom_rv = reactive.value(None)           # map zoom (the move outline is drawn in screen pixels)
     hint = reactive.value("")
     pop_for = reactive.value(None)           # basin whose popup is open
     EH = {"hist": []}                        # undo history for the edge editor
@@ -1099,11 +1100,10 @@ def server(input, output, session):
             select(bid)
             hint.set("")
             return
-        c = snap_cell(F["T"], x, y, input.snap_ac() or 0.5)
-        if c is None:
+        c = stream_hit(F, x, y, max(2.0 * F["T"]["cell"], 8 * mpp_now(F)))
+        if c is None:                                # a click off the flow paths just clears the selection
             pop_for.set(None)
-            hint.set("No flow path there: click on or next to a light-blue line to place a WASCOB "
-                     "(or lower the snap threshold in Basin design).")
+            hint.set("")
             return
         hint.set("")
         if any(q["cell"] == c for q in placements.get()):
@@ -1123,8 +1123,6 @@ def server(input, output, session):
             return f"Shiny.setInputValue('pop',{{a:'{a}'{vv},t:Date.now()}},{{priority:'event'}})"
 
         cur = next((q["type"] for q in placements.get() if q["id"] == b["id"]), "default")
-        with reactive.isolate():
-            step = input.move_ft() or 10
         opts = "".join(f'<option value="{k}"{" selected" if k == cur else ""}>{v}</option>'
                        for k, v in {"default": "Use default", **TYPE_CHOICES}.items())
         kv = [("Length", f"{L:,.0f} ft"), ("Height", f"{b['height_ft']:.1f} ft"),
@@ -1144,11 +1142,7 @@ def server(input, output, session):
              f'{opts}</select></div>',
              f'<div class="row2"><span class="lbl">Flow</span><button onclick="{act("up")}">Upstream</button>'
              f'<button onclick="{act("down")}">Downstream</button></div>',
-             '<div class="row2"><span class="lbl">Move</span>'
-             + "".join(f'<button onclick="{act("nudge", repr(k))}" title="{t}">{g}</button>'
-                       for k, g, t in (("W", "◀ W", "West"), ("N", "▲ N", "North"), ("S", "▼ S", "South"),
-                                       ("E", "▶ E", "East")))
-             + f'<span class="step">{step:g} ft</span></div>',
+             '<div class="sub">Move it: drag its dashed outline on the map.</div>',
              f'<div class="row2"><button class="danger" onclick="{act("delete")}" style="margin-left:auto">'
              f'Delete basin</button></div>']
         h += [f'<div class="flag">{f}</div>' for f in flags[:3]] or ['<div class="ok">All checks pass</div>']
@@ -1207,8 +1201,6 @@ def server(input, output, session):
             ui.update_select("sel_type", selected=a.get("v", "default"))
         elif kind in ("up", "down"):
             move(kind == "up")
-        elif kind == "nudge":
-            nudge(a.get("v", ""))
 
 
     @reactive.effect
@@ -1241,55 +1233,6 @@ def server(input, output, session):
                 p = dict(p, cell=int(c))
             new.append(p)
         set_placements(new)
-
-    def nudge(d):
-        """Move the selected berm east/west/north/south by the move step.
-
-        The berm stays on a flow path: it goes to where its ridge line, shifted by the step, crosses one (centred on
-        the low point there). When that lands on the same spot (sliding along the ridge, or snapping back to the same
-        planter pass line) it keeps stepping, up to 8 steps."""
-        F = FIELD.get()
-        if F is None or d not in ("N", "S", "E", "W"):
-            return
-        T = F["T"]
-        bid = selected.get()
-        b = dmap().get(bid)
-        pl = placements.get()
-        p = next((q for q in pl if q["id"] == bid), None)
-        if b is None or p is None:
-            return
-        step = (input.move_ft() or 10) / FT
-        ux, uy = {"N": (0, 1), "S": (0, -1), "E": (1, 0), "W": (-1, 0)}[d]
-        P = params()
-        others = [q for q in pl if q["id"] != bid]
-        taken = {q["cell"] for q in others}
-        min_m2 = 0.05 * ag.M2_PER_AC
-        for k in range(1, 9):
-            c = shifted_cell(T, b, ux * step * k, uy * step * k, min_m2)
-            if c is None:
-                break
-            if c == p["cell"] or c in taken:
-                continue
-            q = dict(p, cell=int(c))
-            nb = design_all(F, others + [q], P)[-1]
-            moved = (nb["x"] - b["x"]) * ux + (nb["y"] - b["y"]) * uy
-            if moved > 0.5 * T["cell"]:
-                set_placements([q if r["id"] == bid else r for r in pl])
-                return
-        along = abs(ux * b["v"][0] + uy * b["v"][1]) > 0.7
-        ui.notification_show(
-            "The ridge can't slide along its length: it stays centred on the swale's low point and its ends are "
-            "set where it meets higher ground. Use the length buttons to change it." if along else
-            f"No spot to move it {dict(N='north', S='south', E='east', W='west')[d]} within "
-            f"{8 * step * FT:.0f} ft: it would leave the flow path or the field.", type="warning", duration=6)
-
-    for _d, _id in (("N", "mv_n"), ("S", "mv_s"), ("E", "mv_e"), ("W", "mv_w")):
-        def _mk(d=_d, iid=_id):
-            @reactive.effect
-            @reactive.event(input[iid])
-            def _nudge_btn():
-                nudge(d)
-        _mk()
 
     @reactive.effect
     @reactive.event(input.up)
@@ -1357,6 +1300,7 @@ def server(input, output, session):
         m.add(LayersControl(position="topright", collapsed=True))
         m.add(ScaleControl(position="bottomleft", imperial=True, metric=False))
         m.on_interaction(on_map)
+        m.observe(lambda ch: zoom_rv.set(ch["new"]), "zoom")
         m.fit_bounds(ll_bounds(F, F["field"]))
         MS.clear()
         MS.update(map=m, groups=groups, draw=None)
@@ -1384,13 +1328,7 @@ def server(input, output, session):
             return
         F = FIELD.get()
         T = F["T"]
-        h, w = T["shape"]
-        fp = (T["acc"].reshape(h, w) >= (input.snap_ac() or 0.5) * ag.M2_PER_AC) & T["field"]
         layers = []
-        g = mask_geom(F, fp)
-        if g is not None:
-            layers.append(GeoJSON(data=fc([feat(g)]), name="Can take a basin",
-                                  style={"stroke": False, "fillColor": "#9ecbff", "fillOpacity": 0.65}))
         lines, pins = [], []
         for sy in F["systems"]:
             for k, seg in enumerate(sy["segs"]):
@@ -1404,7 +1342,7 @@ def server(input, output, session):
                                             icon_anchor=[10, 10])))
         if lines:
             layers.append(GeoJSON(data=fc(lines), name="Main flow paths",
-                                  style={"color": "#257de0", "weight": 2.5, "opacity": 0.95}))
+                                  style={"color": "#257de0", "weight": 3, "opacity": 0.95}))
         put("paths", layers + pins)
 
     # planter passes (they move with the planter width, bearing and field edge)
@@ -1540,6 +1478,73 @@ def server(input, output, session):
             hint.set("Corner added.")
         else:
             hint.set("Click a corner to pick it, or click on the pink line to add a corner there.")
+
+    @reactive.effect
+    def _layer_move():
+        """Dashed outline of the selected basin's ridge with a centre handle: drag it to move the basin."""
+        if not map_ready():
+            return
+        F = FIELD.get()
+        G = MS["groups"]
+        if "move" not in G:
+            G["move"] = LayerGroup(name="Move handle")
+            MS["map"].add(G["move"])
+        zoom_rv.get()
+        b = dmap().get(selected.get()) if selected.get() else None
+        if b is None or edge_on.get():
+            G["move"].layers = []
+            return
+        mpp = mpp_now(F)
+        v = np.asarray(b["v"], float)
+        e0, e1 = b["tL"] * v / mpp, b["tR"] * v / mpp            # ends, screen pixels from the centre (y up)
+        hw = int(max(abs(e0[0]), abs(e1[0]), 14)) + 8
+        hh = int(max(abs(e0[1]), abs(e1[1]), 14)) + 8
+        X = lambda q: hw + q[0]
+        Y = lambda q: hh - q[1]
+        svg = (f'<svg width="{2 * hw}" height="{2 * hh}">'
+               f'<line class="rl" x1="{X(e0):.1f}" y1="{Y(e0):.1f}" x2="{X(e1):.1f}" y2="{Y(e1):.1f}" '
+               f'stroke="#ffffff" stroke-width="12" stroke-opacity="0.01"/>'
+               f'<line x1="{X(e0):.1f}" y1="{Y(e0):.1f}" x2="{X(e1):.1f}" y2="{Y(e1):.1f}" stroke="#ffd166" '
+               f'stroke-width="3" stroke-dasharray="7 5" style="pointer-events:none"/>'
+               f'<g class="hd" transform="translate({hw},{hh})"><circle r="11" fill="#ffd166" stroke="#5b4300" '
+               f'stroke-width="1.5"/><path d="M0,-8 L3,-4 L1,-4 L1,-1 L4,-1 L4,-3 L8,0 L4,3 L4,1 L1,1 L1,4 L3,4 '
+               f'L0,8 L-3,4 L-1,4 L-1,1 L-4,1 L-4,3 L-8,0 L-4,-3 L-4,-1 L-1,-1 L-1,-4 L-3,-4 Z" '
+               f'fill="#5b4300"/><title>Drag to move {b["id"]}</title></g></svg>')
+        lon, lat = F["to_ll"].transform(b["x"], b["y"])
+        G["move"].layers = [Marker(location=(lat, lon), draggable=False, keyboard=False, pane="pz_edge",
+                                   icon=DivIcon(html=f'<div class="b-move" data-id="{b["id"]}">{svg}</div>',
+                                                icon_size=[2 * hw, 2 * hh], icon_anchor=[hw, hh],
+                                                class_name="b-move-icon"))]
+
+    @reactive.effect
+    @reactive.event(input.berm_drag)
+    def _berm_drag():
+        """A basin dropped somewhere: it goes onto the nearest flow path (concentrated flow) to the drop point."""
+        F, d = FIELD.get(), input.berm_drag() or {}
+        if F is None:
+            return
+        bid = d.get("id")
+        b = dmap().get(bid)
+        pl = placements.get()
+        p = next((q for q in pl if q["id"] == bid), None)
+        if b is None or p is None:
+            return
+        mpp = mpp_now(F)
+        x, y = b["x"] + float(d.get("dx", 0)) * mpp, b["y"] - float(d.get("dy", 0)) * mpp
+        c = stream_hit(F, x, y, max(15.0, 30 * mpp))
+        if c is None:
+            ui.notification_show("Drop it on or next to a blue flow path line: a WASCOB has to sit across "
+                                 "concentrated flow.", type="warning", duration=5)
+            zoom_rv.set((zoom_rv.get() or 0) + 1e-9)           # redraw the handle where it was
+            return
+        if c == p["cell"]:
+            zoom_rv.set((zoom_rv.get() or 0) + 1e-9)
+            return
+        if any(q["cell"] == c for q in pl if q["id"] != bid):
+            ui.notification_show("Another basin is already there.", type="warning")
+            zoom_rv.set((zoom_rv.get() or 0) + 1e-9)
+            return
+        set_placements([dict(q, cell=int(c)) if q["id"] == bid else q for q in pl])
 
     @reactive.effect
     @reactive.event(input.edge_drag)

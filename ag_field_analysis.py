@@ -139,6 +139,8 @@ WEED_MIN_COVER = 0.01     # A spray cell is sprayed when this share of it is gre
 
 # ---- TERRAIN / HYDROLOGY ----
 USE_USGS_LIDAR = True     # Bare ground under a crop, and the land around the field (US only, free)
+BASIN_WINDOW_PADS_M = (40.0, 160.0, 400.0)   # margin around a basin's catchment it is designed in; widened
+                                             # when its pool reaches the window edge
 WATERSHED_BUFFER_M = 300  # Land around the field included for drainage areas (needs USGS lidar)
 HYDRO_CELL_M = None       # Terrain grid; None = 1 m, coarser for very big areas
 TALL_OBJECT_M = 1.0       # DSM: things this much taller than their surroundings (trees, buildings) are removed
@@ -1208,7 +1210,20 @@ def wascob_type_checks(btype):
 
 
 def design_basin(T, c, area_m2, P10, sed_rate_tac, cut_existing=None, H_cap=None, btype="broad"):
-    """Design one WASCOB at flow-path cell c for `area_m2` of drainage. Returns a dict."""
+    """Design one WASCOB at flow-path cell c for `area_m2` of drainage. Returns a dict.
+
+    It is worked out in a window around the basin's catchment. When the water backs up to the window's edge the
+    pool would be cut off there in a straight line (and its storage counted short), so the basin is designed
+    again in a wider window."""
+    for pad_m in BASIN_WINDOW_PADS_M:
+        b = _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_cap, btype, pad_m)
+        pm = b["pool"]
+        if not (pm[0, :].any() or pm[-1, :].any() or pm[:, 0].any() or pm[:, -1].any()):
+            break
+    return b
+
+
+def _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_cap, btype, pad_m):
     cell = T["cell"]
     h, w = T["shape"]
     z0full = fill_nearest(T["z"])
@@ -1219,8 +1234,8 @@ def design_basin(T, c, area_m2, P10, sed_rate_tac, cut_existing=None, H_cap=None
     seeds[c] = True
     ws = catchment(T["rec"], seeds).reshape(h, w)
     ii, jj = np.nonzero(ws)
-    R = int(400 / cell)
-    pad = int(40 / cell)
+    R = int(max(400, pad_m) / cell)
+    pad = int(pad_m / cell)
     r0, r1 = max(0, min(ii.min(), ci) - pad, ci - R), min(h, max(ii.max(), ci) + pad + 1, ci + R)
     c0, c1 = max(0, min(jj.min(), cj) - pad, cj - R), min(w, max(jj.max(), cj) + pad + 1, cj + R)
     rows, cols = slice(r0, r1), slice(c0, c1)
