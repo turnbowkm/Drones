@@ -33,6 +33,9 @@ def main():
     files = {}
     for name in APP_FILES:
         files[name] = {"checksum": md5(os.path.join(HERE, name))}
+    for name in sorted(os.listdir(os.path.join(HERE, "demo"))) if os.path.isdir(os.path.join(HERE, "demo")) else []:
+        if name.lower().endswith((".tif", ".tiff")):      # the made-up demo field (make_demo_field.py)
+            files[f"demo/{name}"] = {"checksum": md5(os.path.join(HERE, "demo", name))}
     data = os.path.join(HERE, "data")
     if os.path.isdir(data):
         for root, _, names in os.walk(data):

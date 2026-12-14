@@ -26,7 +26,17 @@ files one of these ways:
    `python write_manifest.py`. `data/` is in `.gitignore`, so use this with `rsconnect deploy manifest`, not a
    git-backed deployment. Mind the server's bundle size limit (the cache alone is ~150 MB).
 
-Users can also type another folder and prefix in the app's *Field* panel.
+Users can also type another folder and prefix in the app's *Field* panel, or **upload** their own field: the
+WebODM *All assets* zip, or the orthophoto and DTM/DSM GeoTIFFs (the *Upload zip / tif* button). Uploads are
+saved under `WASCOB_UPLOAD_DIR` if set, else an `uploads` folder in the data folder, else the server's temp
+folder. If the app finds no field files when it starts, it asks for them.
+
+## Demo mode
+
+**Try the demo field** (in the *Field* panel, and in the dialog that asks for files) loads a made-up field that
+ships with the app in `demo/` (3 MB; `python make_demo_field.py` regenerates it). It is not a real place: it
+loads without downloading anything (no USGS lidar, no NOAA rainfall; 4.6 in 10-yr 24-hr rain is assumed), so it
+works on a server with no internet access.
 
 ## Deploy
 
