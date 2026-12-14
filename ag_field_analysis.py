@@ -251,7 +251,7 @@ COST_SEED_USD_AC = 650.0       # Seedbed, seed and mulch: grassed WASCOB slopes 
 COST_MOBILIZATION_USD = 1500.0 # Equipment to the field and back, once per system
 
 # ---- GRASSED WATERWAY (NRCS 412) ----
-WW_START_AC = 2.0         # Waterway starts where this much drains to the flow path
+WW_START_AC = 1.0         # Waterway starts where this much drains to the flow path
 WW_PERMISSIBLE_V = 5.0    # ft/s for a good sod on erosion-resistant soil (4.0 on easily eroded soil)
 WW_RETARD_STABILITY = "D"  # Grass retardance class for the velocity check (short, just mowed / early spring)
 WW_RETARD_CAPACITY = "C"   # ...and for the depth check (tall grass): Manning n from the class and V x R
@@ -260,12 +260,19 @@ WW_RETARD_CI = {"A": 10.0, "B": 7.643, "C": 5.601, "D": 4.436, "E": 2.876}   # r
 WW_FREEBOARD_FT = 0.3
 WW_MIN_TOP_FT = 10
 WW_MAX_TOP_FT = 100
+WW_SHAPE = "parabolic"    # Channel shape: "parabolic" or "trapezoid"
+WW_SIDE_SLOPE = 8.0       # Channel sides no steeper than this, H:V: a trapezoid's side slopes, or a parabola's slope at
+                          # its edge (its steepest). Wide and flat spreads the flow out: shallow, slow, no gully, and
+                          # equipment can cross (NRCS 412: 2:1 or flatter; 4:1 or flatter to cross)
+WW_MIN_BOTTOM_FT = 4      # Trapezoid: narrowest bottom width tried
 WW_REACH_M = 100          # Design reach length
 WW_TIE_M = 3.0            # Shaping blends into the field over at least this distance...
 WW_TIE_SLOPE = 10.0       # ...and wide enough that the blend is no steeper than this (H:V), eased at both ends
-WW_SPREAD_MAX_FT = 0.5    # Extra cut is spread (or missing fill borrowed) in a band beside the waterway, at most this
+WW_SPREAD_MAX_FT = 0.3    # Extra cut is spread (or missing fill borrowed) in a band beside the waterway, at most this
                           # thick, so cut and fill balance: nothing hauled in or out
 WW_SECTION_EVERY_FT = 100 # Waterway cross section spacing
+WW_LINE_SMOOTH_M = 6.0    # Waterway centerline smoothing (Gaussian sigma): long, easy bends
+WW_JUNCTION_BLEND_M = 40.0  # A branch's bottom eases down to the channel it joins over this distance
 
 OUT_PDF = os.path.join(OUT_DIR, "field_report.pdf")
 
@@ -2240,6 +2247,30 @@ def parabola(T_ft, D_ft):
     return A, A / P
 
 
+def trapezoid(B_ft, D_ft, z=None):
+    z = WW_SIDE_SLOPE if z is None else z
+    A = (B_ft + z * D_ft) * D_ft
+    P = B_ft + 2.0 * D_ft * math.sqrt(1.0 + z * z)
+    return A, A / P
+
+
+def xsec(W_ft, D_ft):
+    """Flow area and hydraulic radius of the waterway at depth D_ft. W_ft is the width the design varies: the top
+    width of a parabolic channel, the bottom width of a trapezoid (WW_SHAPE)."""
+    return trapezoid(W_ft, D_ft) if WW_SHAPE == "trapezoid" else parabola(W_ft, D_ft)
+
+
+def top_width(W_ft, D_ft):
+    """Top width (ft) at depth D_ft of the channel whose design width is W_ft."""
+    return W_ft + 2.0 * WW_SIDE_SLOPE * D_ft if WW_SHAPE == "trapezoid" else W_ft
+
+
+def flat_enough(W_ft, D_ft):
+    """Parabola: its edge (steepest) slope, T / 4D, is no steeper than WW_SIDE_SLOPE:1. A trapezoid's sides are
+    built at that slope."""
+    return WW_SHAPE == "trapezoid" or W_ft >= 4.0 * WW_SIDE_SLOPE * D_ft - 1e-6
+
+
 def retardance_n(VR, cls):
     """Manning n of a grass lining from its retardance class and V x R (ft2/s): Temple et al. (1987)."""
     ci = WW_RETARD_CI[cls] if isinstance(cls, str) else float(cls)
@@ -2248,8 +2279,8 @@ def retardance_n(VR, cls):
 
 
 def flow_at(T_ft, D_ft, s, n_or_cls):
-    """Discharge (cfs) and Manning n of a parabolic channel at this depth; a retardance class sets n from V x R."""
-    A, R = parabola(T_ft, D_ft)
+    """Discharge (cfs) and Manning n of the channel at this depth; a retardance class sets n from V x R."""
+    A, R = xsec(T_ft, D_ft)
     if not isinstance(n_or_cls, str):
         return 1.486 / n_or_cls * A * R ** (2 / 3) * math.sqrt(s), float(n_or_cls)
     n = 0.03
@@ -2263,7 +2294,7 @@ def flow_at(T_ft, D_ft, s, n_or_cls):
 
 
 def depth_for(Q, T_ft, n, s):
-    """Flow depth (ft) carrying Q in a parabolic channel T_ft wide at the top; n is a Manning n or a
+    """Flow depth (ft) carrying Q in the channel of design width T_ft (see xsec); n is a Manning n or a
     retardance class."""
     lo, hi = 0.01, 15.0
     for _ in range(50):
@@ -2283,20 +2314,34 @@ def size_waterway(Q, s):
 
 
 def size_waterway_full(Q, s):
+    """Narrowest channel that keeps the velocity under the limit in short grass, then the depth that carries the
+    flow in tall grass + freeboard. Parabolic: the top width is varied; trapezoid: the bottom width (side slopes
+    WW_SIDE_SLOPE). T = top width at the design depth, B = bottom width (0 for a parabola)."""
     s = max(s, 0.002)
     flag = ""
-    for T_ft in np.arange(WW_MIN_TOP_FT, WW_MAX_TOP_FT + 0.1, 1.0):
-        Ds = depth_for(Q, T_ft, WW_RETARD_STABILITY, s)
-        V = Q / parabola(T_ft, Ds)[0]
-        if V <= WW_PERMISSIBLE_V:
+    trap = WW_SHAPE == "trapezoid"
+    w0 = WW_MIN_BOTTOM_FT if trap else WW_MIN_TOP_FT
+    for W_ft in np.arange(w0, WW_MAX_TOP_FT + 0.1, 1.0):
+        Ds = depth_for(Q, W_ft, WW_RETARD_STABILITY, s)
+        V = Q / xsec(W_ft, Ds)[0]
+        if V > WW_PERMISSIBLE_V or (trap and top_width(W_ft, Ds) < WW_MIN_TOP_FT):
+            continue
+        Dc = depth_for(Q, W_ft, WW_RETARD_CAPACITY, s)
+        if flat_enough(W_ft, Dc + WW_FREEBOARD_FT):
             break
     else:
-        flag = f"{V:.1f} ft/s even at {WW_MAX_TOP_FT} ft wide: too steep for grass alone"
-    Dc = depth_for(Q, T_ft, WW_RETARD_CAPACITY, s)
-    Vc = Q / parabola(T_ft, Dc)[0]
-    return {"T": float(T_ft), "D": Dc + WW_FREEBOARD_FT, "V": float(V), "flag": flag, "Ds": Ds, "Dc": Dc,
-            "Vc": float(Vc), "n_s": flow_at(T_ft, Ds, s, WW_RETARD_STABILITY)[1],
-            "n_c": flow_at(T_ft, Dc, s, WW_RETARD_CAPACITY)[1]}
+        flag = (f"{V:.1f} ft/s even at {WW_MAX_TOP_FT} ft wide: too steep for grass alone" if V > WW_PERMISSIBLE_V else
+                f"needs more than {WW_MAX_TOP_FT} ft of top width to keep the sides {WW_SIDE_SLOPE:g}:1 or flatter")
+    Dc = depth_for(Q, W_ft, WW_RETARD_CAPACITY, s)
+    Vc = Q / xsec(W_ft, Dc)[0]
+    D = Dc + WW_FREEBOARD_FT
+    T_ft = top_width(W_ft, D)
+    if trap and T_ft > WW_MAX_TOP_FT + 0.5 and not flag:
+        flag = f"{T_ft:.0f} ft wide at the top: over the {WW_MAX_TOP_FT:g} ft limit"
+    return {"T": float(T_ft), "B": float(W_ft) if trap else 0.0, "D": D, "V": float(V), "flag": flag, "Ds": Ds,
+            "Dc": Dc, "Vc": float(Vc), "n_s": flow_at(W_ft, Ds, s, WW_RETARD_STABILITY)[1],
+            "n_c": flow_at(W_ft, Dc, s, WW_RETARD_CAPACITY)[1], "shape": WW_SHAPE,
+            "z": WW_SIDE_SLOPE if trap else None}
 
 
 def peak_q10(T, c, depths):
@@ -2319,6 +2364,27 @@ def smooth_line(T, seg):
     return x, y
 
 
+def ww_centerline(T, cells):
+    """Waterway centerline along these flow-path cells, smoothed into long easy bends. The ends stay put (a branch
+    still meets the channel it joins)."""
+    x, y = cell_xy(T, cells)
+    sg = WW_LINE_SMOOTH_M / T["cell"]
+    if len(cells) > 4 and sg > 0:
+        xs, ys = ndi.gaussian_filter1d(x, sg, mode="nearest"), ndi.gaussian_filter1d(y, sg, mode="nearest")
+        k = np.arange(len(x))
+        pin = np.exp(-np.minimum(k, k[::-1]) / max(sg, 1.0))     # 1 at the ends, fading inward
+        x, y = xs + (x - xs) * pin, ys + (y - ys) * pin
+    return x, y
+
+
+def ease_along(v, st, span_m):
+    """Smooth a per-station value along the line (no sudden width or depth change between reaches)."""
+    if len(v) < 3:
+        return v
+    ds = max(float(np.median(np.diff(st))), 1e-6)
+    return ndi.uniform_filter1d(v, max(3, int(span_m / ds)), mode="nearest")
+
+
 def waterway(T, sysd, depths, lines_only=None):
     """Grassed waterway along every flow path of a system (or only the lines numbered in lines_only, 0 = main
     stem); returns reaches and the shaped surface."""
@@ -2334,11 +2400,12 @@ def waterway(T, sysd, depths, lines_only=None):
         s_cells = [c for c in seg if acc[c] >= WW_START_AC * M2_PER_AC]
         if len(s_cells) < 5:
             continue
-        x, y = smooth_line(T, s_cells)
+        x, y = ww_centerline(T, s_cells)
         line = LineString(np.column_stack((x, y)))
         st = np.concatenate([[0], np.cumsum(np.hypot(np.diff(x), np.diff(y)))])
         thal = ndi.uniform_filter1d(np.array([zfull.ravel()[c] for c in s_cells]), max(3, int(15 / cell)), mode="nearest")
         Tw = np.zeros(len(s_cells))
+        Bw = np.zeros(len(s_cells))
         Dd = np.zeros(len(s_cells))
         nre = max(1, int(math.ceil(st[-1] / WW_REACH_M)))
         edges = np.linspace(0, st[-1], nre + 1)
@@ -2350,11 +2417,15 @@ def waterway(T, sysd, depths, lines_only=None):
             sl = max((thal[k_[0]] - thal[k_[-1]]) / max(st[k_[-1]] - st[k_[0]], 1), 0.002)
             z_ = size_waterway_full(Q, sl)
             Tf, Df, V, flag = z_["T"], z_["D"], z_["V"], z_["flag"]
-            Tw[m], Dd[m] = Tf / M_TO_FT, Df / M_TO_FT
+            Tw[m], Dd[m], Bw[m] = Tf / M_TO_FT, Df / M_TO_FT, z_["B"] / M_TO_FT
             reaches.append({"seg": si, "sta0": edges[r] * M_TO_FT, "sta1": edges[r + 1] * M_TO_FT,
                             "area_ac": acc[c_dn] / M2_PER_AC, "Q": Q, "tc": tc, "slope": sl, "T": Tf, "D": Df,
                             "V": V, "flag": flag, "Dc": z_["Dc"], "Vc": z_["Vc"], "n_s": z_["n_s"],
-                            "n_c": z_["n_c"]})
+                            "n_c": z_["n_c"], "B": z_["B"], "shape": z_["shape"], "z": z_["z"]})
+        # widths and depths change gradually, and the channel never gets narrower or shallower downstream
+        Tw = np.maximum.accumulate(ease_along(Tw, st, 30.0))
+        Bw = np.maximum.accumulate(ease_along(Bw, st, 30.0))
+        Dd = np.maximum.accumulate(ease_along(Dd, st, 30.0))
         # bottom: natural ground at the waterway edges minus the depth, smoothed, always downhill
         dx, dy = np.gradient(x), np.gradient(y)
         nrm = np.hypot(dx, dy) + 1e-9
@@ -2364,6 +2435,19 @@ def waterway(T, sysd, depths, lines_only=None):
         edge = np.where(np.isfinite(eL + eR), (eL + eR) / 2, thal)
         bot = ndi.uniform_filter1d(edge - Dd, max(3, int(15 / cell)), mode="nearest")
         bot = np.minimum.accumulate(bot)
+        # a branch: its bottom meets the bottom of the channel it joins, easing down to it (no drop, no step up)
+        if lines:
+            pe = Point(x[-1], y[-1])
+            near = min(lines, key=lambda L_: L_["line"].distance(pe))
+            if near["line"].distance(pe) <= 3 * cell + Tw[-1] / 2:
+                tgt = float(np.interp(near["line"].project(pe), near["st"], near["bot"]))
+                gap = tgt - bot[-1]
+                if gap < 0:
+                    fr = np.clip(1 - (st[-1] - st) / WW_JUNCTION_BLEND_M, 0, 1)
+                    bot = bot + gap * fr * fr * (3 - 2 * fr)
+                else:
+                    bot = np.maximum(bot, tgt)
+                bot = np.minimum.accumulate(bot)
         top_e = bot + Dd
         # shape the cells near the line
         # tie-in width per station: at least WW_TIE_M, and enough that the blend is no steeper than WW_TIE_SLOPE
@@ -2381,7 +2465,11 @@ def waterway(T, sysd, depths, lines_only=None):
         b_i, te_i, D_i = np.interp(pos, st, bot), np.interp(pos, st, top_e), np.interp(pos, st, Dd)
         ex = zfull[r0:r1, c0:c1].ravel()
         xr = dist / np.maximum(Ti / 2, 1e-6)
-        zd = np.where(xr <= 1, b_i + D_i * xr ** 2, np.nan)
+        if WW_SHAPE == "trapezoid":                        # flat bottom, straight side slopes up to the top width
+            B_i = np.interp(pos, st, Bw)
+            zd = np.where(xr <= 1, b_i + np.clip((dist - B_i / 2) / WW_SIDE_SLOPE, 0, D_i), np.nan)
+        else:
+            zd = np.where(xr <= 1, b_i + D_i * xr ** 2, np.nan)
         tw_i = np.interp(pos, st, tieW)
         tie = (xr > 1) & (dist <= Ti / 2 + tw_i)
         fr = np.clip((dist - Ti / 2) / tw_i, 0, 1)
@@ -2389,7 +2477,8 @@ def waterway(T, sysd, depths, lines_only=None):
         zd = np.where(tie, te_i + (ex - te_i) * ease, zd)
         cur = design[r0:r1, c0:c1].ravel()
         design[r0:r1, c0:c1] = np.fmin(cur, zd).reshape(r1 - r0, c1 - c0)
-        lines.append({"line": line, "st": st, "T": Tw, "D": Dd, "bot": bot, "thal": thal, "edge": edge, "seg": si})
+        lines.append({"line": line, "st": st, "T": Tw, "B": Bw, "D": Dd, "bot": bot, "thal": thal, "edge": edge,
+                      "seg": si})
     shaped = np.isfinite(design)
     dz = np.where(shaped, design - zfull, 0.0)
     area = shaped.sum() * cell * cell
@@ -3958,7 +4047,7 @@ def wascob_plan_page(pdf, T, s, wascob_dz, CTX):
 def waterway_page(pdf, T, s, CTX):
     W = s["W"]
     fig = page(f"System {s['id']}: Grassed Waterway",
-               f"Parabolic waterway sized for the 10-year peak flow (rational method, C = {RUNOFF_C:g}): width keeps the "
+               f"{ww_shape_text()} waterway sized for the 10-year peak flow (rational method, C = {RUNOFF_C:g}): width keeps the "
                f"velocity under {WW_PERMISSIBLE_V:g} ft/s in short grass (retardance {WW_RETARD_STABILITY}), depth "
                f"carries the flow in tall grass (retardance {WW_RETARD_CAPACITY}) + {WW_FREEBOARD_FT:g} ft. Manning n "
                f"from V x R (Temple et al. 1987). Shaped bottom follows the ground at the waterway edges.")
@@ -3985,11 +4074,14 @@ def waterway_page(pdf, T, s, CTX):
     for sp in ("top", "right"):
         pax.spines[sp].set_visible(False)
     trows = [[f"{r['seg'] + 1}: {r['sta0']:,.0f}-{r['sta1']:,.0f}", f"{r['area_ac']:.1f}", f"{r['Q']:.0f}", f"{r['slope']:.1%}",
-              f"{r['T']:.0f}", f"{r['D']:.1f}", f"{r['V']:.1f}", r["flag"] or "OK"] for r in W["reaches"]][:14]
+              f"{r['T']:.0f}" + (f" / {r['B']:.0f}" if r.get("B") else ""), f"{r['D']:.1f}", f"{r['V']:.1f}",
+              r["flag"] or "OK"] for r in W["reaches"]][:14]
     hh = 0.02 * (len(trows) + 1.5)
     tax = fig.add_axes([0.05, 0.31 - hh, 0.90, hh])
     tax.axis("off")
-    table(tax, trows, ["Reach: station ft", "Drainage ac", "Q10 cfs", "Grade", "Top width ft", "Depth ft", "Velocity ft/s", "Check"],
+    table(tax, trows, ["Reach: station ft", "Drainage ac", "Q10 cfs", "Grade",
+                       "Top / bottom ft" if WW_SHAPE == "trapezoid" else "Top width ft", "Depth ft", "Velocity ft/s",
+                       "Check"],
           [0, 0, 1, 1], [0.17, 0.1, 0.08, 0.08, 0.1, 0.09, 0.1, 0.28], fs=6.8)
     txt = [f"Length {W['length_ft']:,.0f} ft, seeded area {W['area_ac']:.2f} ac. Earthwork: cut {W['cut_m3'] * M3_TO_CY:,.0f} cy, "
            f"fill {W['fill_m3'] * M3_TO_CY:,.0f} cy: balanced (cut = fill + {SHRINK:.0%} shrink, no haul-in) by "
@@ -4007,6 +4099,10 @@ def waterway_page(pdf, T, s, CTX):
              fontsize=6.8, va="top", color="#222222", linespacing=1.4)
     pdf.savefig(fig, dpi=200)
     plt.close(fig)
+
+
+def ww_shape_text():
+    return (f"Trapezoidal ({WW_SIDE_SLOPE:g}:1 side slopes)" if WW_SHAPE == "trapezoid" else "Parabolic")
 
 
 def waterway_sections(T, s):
@@ -4034,6 +4130,7 @@ def waterway_sections(T, s):
             secs.append({"line": li, "sta_ft": sm * M_TO_FT, "off_ft": o * M_TO_FT,
                          "ex_ft": sample(T, zfull, xs, ys) * M_TO_FT, "de_ft": sample(T, zdes, xs, ys) * M_TO_FT,
                          "T_ft": Tm * M_TO_FT, "D_ft": float(np.interp(sm, st, L["D"])) * M_TO_FT,
+                         "B_ft": float(np.interp(sm, st, L["B"])) * M_TO_FT if "B" in L else 0.0,
                          "bot_ft": float(np.interp(sm, st, L["bot"])) * M_TO_FT})
     return secs
 
@@ -4060,7 +4157,8 @@ def waterway_sections_page(pdf, T, s):
             ax.axvline(sec["T_ft"] / 2, color=GREEN, lw=0.6, ls=":")
             cut_a = float(np.trapezoid(np.clip(ex_ - de_, 0, None), o)) if hasattr(np, "trapezoid") else float(np.trapz(np.clip(ex_ - de_, 0, None), o))
             fill_a = float(np.trapezoid(np.clip(de_ - ex_, 0, None), o)) if hasattr(np, "trapezoid") else float(np.trapz(np.clip(de_ - ex_, 0, None), o))
-            ax.set_title(f"Line {sec['line'] + 1}, sta {sec['sta_ft']:,.0f} ft   T {sec['T_ft']:.0f} ft, D {sec['D_ft']:.1f} ft, "
+            ax.set_title(f"Line {sec['line'] + 1}, sta {sec['sta_ft']:,.0f} ft   T {sec['T_ft']:.0f} ft, "
+                         + (f"B {sec['B_ft']:.0f} ft, " if sec.get("B_ft") else "") + f"D {sec['D_ft']:.1f} ft, "
                          f"bottom {sec['bot_ft']:.1f} ft", fontsize=6.8, loc="left", color=NAVY, fontweight="bold")
             ax.text(0.99, 0.04, f"cut {cut_a:.1f} sf / fill {fill_a:.1f} sf", transform=ax.transAxes, ha="right",
                     fontsize=6, color="#444444")
