@@ -1317,6 +1317,8 @@ def tile_network(T, B):
         s = np.linspace(0, 1, n)                      # 0 = upper end
         g = sample(T, g2, U["x"] + (D_["x"] - U["x"]) * s, U["y"] + (D_["y"] - U["y"]) * s)
         iv = U["inv"] + (D_["inv"] - U["inv"]) * s
+        # the trench is dug from the existing ground before the berms go on top (they only add cover)
+        g0 = sample(T, T["_z0full"], U["x"] + (D_["x"] - U["x"]) * s, U["y"] + (D_["y"] - U["y"]) * s)
         dist_out = (1 - s) * L if D_["kind"] == "outlet" else np.full(n, np.inf)
         cov = (g - iv)[dist_out > pipe_m] if (dist_out > pipe_m).any() else g[:1] - iv[:1]
         qq = e["q"]
@@ -1324,7 +1326,8 @@ def tile_network(T, B):
         reaches.append({"u": e["u"], "d": e["d"], "xy": [(U["x"], U["y"]), (D_["x"], D_["y"])],
                         "basins": sorted(e["basins"], key=ids.index), "q_cfs": qq, "size_in": std_tile(max(d_in, 4)),
                         "len_m": L, "len_ft": L * M_TO_FT, "grade_min": e["slope"], "inv0": U["inv"],
-                        "inv1": D_["inv"], "depth_max_ft": float(np.max(g - iv)) * M_TO_FT,
+                        "inv1": D_["inv"], "depth_max_ft": float(np.nanmax(np.fmax(g0, g) - iv)) * M_TO_FT,
+                        "trench_max_ft": float(np.nanmax(g0 - iv)) * M_TO_FT,
                         "cover_min_ft": float(np.min(cov)) * M_TO_FT,
                         "from": U["id"] if U["kind"] == "riser" else "junction",
                         "to": D_["id"] if D_["kind"] != "junction" else "junction",
@@ -1338,9 +1341,9 @@ def tile_network(T, B):
         a_ft2 = math.pi * (r_["size_in"] / 12) ** 2 / 4
         r_["v_fps"] = r_["q_cfs"] / a_ft2
         r_["label"] = f"{r_['size_in']} in @ {r_['grade_min'] * 100:.2f}%"
-        if r_["depth_max_ft"] > TILE_MAX_DEPTH_FT:
-            for bid in r_["basins"]:
-                flags.setdefault(bid, []).append(f"tile: up to {r_['depth_max_ft']:.0f} ft deep")
+        if r_["trench_max_ft"] > TILE_MAX_DEPTH_FT:         # on the basin whose own run it is
+            flags.setdefault(r_["from"], []).append(f"tile: trench up to {r_['trench_max_ft']:.0f} ft deep (from "
+                                                    "the existing ground)")
     reaches.sort(key=lambda r_: -r_["inv0"])
     for r in risers:
         r["inv"] = float(nodes[r["node"]]["inv"])
@@ -1356,8 +1359,8 @@ def tile_network(T, B):
     elif not stable:
         msg = (f"tile outlet: the drone terrain ends {o_ext * M_TO_FT:.0f} ft past the field edge: confirm a stable "
                "outlet there (a ditch or channel below the pipe, with riprap) or fly further downstream")
-    if msg:
-        for bid in ids:
+    if msg:                                    # on the basin(s) whose tile runs to the outlet
+        for bid in {r_["from"] for r_ in reaches if nodes[r_["d"]]["kind"] == "outlet"} or ids:
             flags.setdefault(bid, []).append(msg)
     return {"reaches": reaches, "risers": risers, "outlets": [outlet], "nodes": nodes, "g2": g2, "flags": flags}
 
@@ -1918,6 +1921,8 @@ def _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_ca
         # borrow from the basin floor nearest the embankment (stay clear of the toe)
         toe = tw / 2 + fs * float(fill_c.max()) + 3.0
         free = (S["fill_s"] <= 0) & T["field"][rows, cols]
+        if T.get("borrow_keepout") is not None:          # other basins' berms: no borrow under them
+            free &= ~T["borrow_keepout"][rows, cols]
         ok = free & (d < -toe)
         behind = free & (d > tw / 2 + bs * float(fill_c.max()) + 3.0)
         dseg = np.hypot(d, t - np.clip(t, S["tL"], S["tR"]))      # distance to the embankment itself
@@ -2115,12 +2120,15 @@ def wascob_series(T, sysd, P10):
         k = len(basins)
         basins.append(b)
         m = np.zeros(T["shape"], bool)
-        m[b["rows"], b["cols"]] = b["pool"] | b["footprint"]
+        m[b["rows"], b["cols"]] = b["pool"] | b["footprint"] | (b["borrow"] > 0)
         covered |= m.ravel()
-        # next sites: flow-path cells just above this pool, moved up 10 m
+        # next sites: flow-path cells above this pool, far enough up that the next ridge's back slope (at the
+        # target height) ends before this pool's edge, so the ridges and borrow areas don't overlap
+        bt_ = WASCOB_TYPES[WASCOB_TYPE_ORDER[0] if WASCOB_TYPE == "auto" else WASCOB_TYPE]
+        back_m = bt_["back"] * (H_top + WASCOB_FREEBOARD_FT / M_TO_FT) * (1 + SETTLEMENT) + bt_["top_ft"] / M_TO_FT / 2
         ent = np.flatnonzero(net & ~covered & m.ravel()[T["rec"]])
         for e in ent.tolist():
-            ch = chain(T, e, int(10 / cell), True)
+            ch = chain(T, e, int((10 + back_m) / cell), True)
             e2 = next((x for x in reversed(ch) if net[x] and cand[x] and not covered[x]), None)
             if e2 is not None:
                 queue.append((e2, k))
@@ -2158,6 +2166,38 @@ def wascob_series(T, sysd, P10):
     return final, ""
 
 
+def basin_mask(T, b, key):
+    """A basin's footprint / borrow / pool as a full-grid mask."""
+    m = np.zeros(T["shape"], bool)
+    m[b["rows"], b["cols"]] = b[key]
+    return m
+
+
+def berms_in_borrow(T, designs):
+    """For each basin whose borrow area runs under another basin's berm: (index, the other berms, widened 2
+    cells, as a full-grid mask) - it should be designed again with no borrow there."""
+    fps = [ndi.binary_dilation(basin_mask(T, b, "footprint"), iterations=2) for b in designs]
+    out_ = []
+    for k, b in enumerate(designs):
+        others = np.zeros(T["shape"], bool)
+        for j, f in enumerate(fps):
+            if j != k:
+                others |= f
+        if (basin_mask(T, b, "borrow") & others).any():
+            out_.append((k, others))
+    return out_
+
+
+def design_with_keepout(T, keepout, fn):
+    """fn() with borrow kept off the keepout mask."""
+    old = T.get("borrow_keepout")
+    T["borrow_keepout"] = keepout
+    try:
+        return fn()
+    finally:
+        T["borrow_keepout"] = old
+
+
 def _series_designs(T, cells, P10, sed_rate):
     """Design basins at these cells as one series: each holds only the runoff from its own (incremental)
     drainage area. Which basin is upstream of which comes from the flow. A basin with almost nothing of its own
@@ -2175,11 +2215,17 @@ def _series_designs(T, cells, P10, sed_rate):
             break
         cells.remove(min(weak, key=lambda c: inc[c]))
     final = []
-    for c in cells:
+
+    def one(c):
         nb = design_basin_typed(T, c, max(inc[c], T["cell"] ** 2), P10, sed_rate)
         nb["parent"] = cells.index(down[c]) if down[c] in cells else -1
         nb["total_area_m2"] = acc[c]
-        final.append(nb)
+        return nb
+    for c in cells:
+        final.append(one(c))
+    # a basin's borrow can't be dug where the next basin's berm goes: design those again without it
+    for k, ko in berms_in_borrow(T, final):
+        final[k] = design_with_keepout(T, ko, lambda: one(cells[k]))
     return cells, final
 
 

@@ -271,6 +271,24 @@ def set_field_edge(F, poly):
     return G, note
 
 
+def layout_cells(T, saved):
+    """Placements from a saved layout on this terrain grid: by their map coordinates when saved with them (so a
+    rebuilt grid doesn't move them), else by cell number; anything off the grid is dropped."""
+    h, w = T["shape"]
+    out_ = []
+    for p in saved:
+        p = {k: v for k, v in p.items() if k not in ("x", "y")} | ({"_xy": (p["x"], p["y"])} if "x" in p else {})
+        if "_xy" in p:
+            x_, y_ = p.pop("_xy")
+            i, j = int((T["y1"] - y_) // T["cell"]), int((x_ - T["x0"]) // T["cell"])
+            if not (0 <= i < h and 0 <= j < w):
+                continue
+            p["cell"] = i * w + j
+        if 0 <= int(p["cell"]) < T["N"]:
+            out_.append(p)
+    return out_
+
+
 def edge_file(F):
     return os.path.join(F["out_dir"], "wascob_app_field.geojson")
 
@@ -412,7 +430,7 @@ def design_all(F, placements, P):
     P10 = F["depths"][1440]
     sed = float(np.nanmean(T["soil_loss"][T["field"]]))
     pkey = json.dumps(P, sort_keys=True) + f"|edge{F.get('edge_ver', 0)}"
-    out = []
+    out, meta = [], []
     for p in placements:
         c = p["cell"]                               # the flow-path cell the berm drains
         inc = max(float(acc[c] - sum(acc[k] for k in cells if down[k] == c)), cell * cell)
@@ -434,6 +452,7 @@ def design_all(F, placements, P):
                 b2["type_why"] = "ridge length set for this basin"
                 _design_cache[key2] = b2
             b = _design_cache[key2]
+        meta.append((key, c, inc, bt, bool(p.get("length_ft")), p["type"]))
         b = dict(b)
         b["id"], b["placed_type"] = p["id"], p["type"]
         b["total_area_m2"] = float(acc[c])
@@ -443,6 +462,24 @@ def design_all(F, placements, P):
         out.append(b)
     if len(_design_cache) > 400:
         _design_cache.clear()
+    # a basin's borrow can't be dug where another basin's berm goes: design it again without borrow there
+    for k, ko in ag.berms_in_borrow(T, out):
+        key, c, inc, bt, set_len, ptype = meta[k]
+        if set_len:
+            continue
+        key3 = key + ("keepout", hash(np.flatnonzero(ko).tobytes()))
+        if key3 not in _design_cache:
+            ag.WASCOB_TYPE = bt
+            b = ag.design_with_keepout(T, ko, lambda: ag.design_basin_typed(T, c, inc, P10, sed))
+            if b.get("type_why") == "set by WASCOB_TYPE":
+                b["type_why"] = "type set for this basin" if ptype != "default" else "default type"
+            _design_cache[key3] = b
+        keep = {q: out[k][q] for q in ("id", "placed_type", "total_area_m2", "down", "flags") if q in out[k]}
+        b = dict(_design_cache[key3])
+        b.update({q: v for q, v in keep.items() if q != "flags"})
+        if "outside the field edge" in keep.get("flags", []):
+            b["flags"] = list(b["flags"]) + ["outside the field edge"]
+        out[k] = b
     # ridges that cross more than one branch of the flow path (they could be split into one basin per branch)
     net = stream_net(F)
     for b in out:
@@ -1405,10 +1442,15 @@ def server(input, output, session):
 
     def save_layout(pl):
         p = layout_path()
-        if p:
+        F = FIELD.get()
+        if p and F is not None:
             os.makedirs(os.path.dirname(p), exist_ok=True)
+            out_ = []
+            for q in pl:                # map coordinates too, so the layout survives a rebuilt terrain grid
+                x_, y_ = ag.cell_xy(F["T"], int(q["cell"]))
+                out_.append({**q, "x": round(float(x_), 2), "y": round(float(y_), 2)})
             with open(p, "w") as fh:
-                json.dump(pl, fh, indent=1)
+                json.dump(out_, fh, indent=1)
 
     def set_placements(pl, undoable=True):
         if undoable:
@@ -1516,13 +1558,17 @@ def server(input, output, session):
                 ag.USE_USGS_LIDAR, ag.OFFLINE, ag.RAIN_10YR_24HR_IN = saved
         show_field(F)
         if demo:
-            ui.notification_show("Demo field: made-up terrain and imagery, not a real place. Click a blue flow "
-                                 "path to place a WASCOB, or Auto-place.", duration=10)
+            ui.notification_show("Demo field: made-up terrain and imagery, not a real place. Planter direction is "
+                                 "set to automatic. Click a blue flow path to place a WASCOB, or Auto-place.",
+                                 duration=10)
 
     def load_demo():
         ui.modal_remove()
         ui.update_text("folder", value=DEMO_DIR)
         ui.update_text("prefix", value=DEMO_PREFIX)
+        # the demo's drainageways run north-south: let the app pick the planter direction (across the flow), so
+        # the ridges lie across it rather than along a fixed bearing set for another field
+        ui.update_switch("auto_dir", value=True)
         load_from(DEMO_DIR, DEMO_PREFIX)
 
     @reactive.effect
@@ -1610,7 +1656,7 @@ def server(input, output, session):
         if lp and os.path.isfile(lp):
             try:
                 with open(lp) as fh:
-                    pl = [p for p in json.load(fh) if 0 <= p["cell"] < F["T"]["N"]]
+                    pl = layout_cells(F["T"], json.load(fh))
             except (ValueError, KeyError):
                 pl = []
         counter["n"] = max([int(p["id"][1:]) for p in pl if p["id"][1:].isdigit()] + [0])
