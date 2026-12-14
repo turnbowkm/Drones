@@ -372,12 +372,20 @@ def to_full(T, b, arr, fill=0):
     return full
 
 
-def basin_3d_fig(F, D, b, show_all=False, ve=3.0, view="proposed", dark=False, max_n=340, xray=False):
+V3_LAYERS = {"photo": "Aerial photo", "earthwork": "Berm and borrow", "water": "Water", "tile": "Tile and risers",
+             "labels": "Labels", "xray": "See-through ground"}
+
+
+def basin_3d_fig(F, D, b, show_all=False, ve=3.0, view="proposed", dark=False, max_n=340, xray=False,
+                 layers=None):
     """Interactive 3D (plotly) of the ground around basin b (or every basin): the drone photo draped on the
     proposed surface, the berm brown, the borrow orange, the basin full of water at the design storm (shaded by
-    depth), and the tile as straight runs at its real depth with the risers (xray: see-through ground)."""
+    depth), and the tile as straight runs at its real depth with the risers (xray: see-through ground).
+    layers: which of V3_LAYERS to draw (all when None)."""
     import plotly.graph_objects as go
     T = F["T"]
+    L_ = set(V3_LAYERS) if layers is None else set(layers)
+    xray = xray or "xray" in L_
     B = D if show_all else [b]
     h, w = T["shape"]
     m = np.zeros(T["shape"], bool)
@@ -405,10 +413,17 @@ def basin_3d_fig(F, D, b, show_all=False, ve=3.0, view="proposed", dark=False, m
     if st > 1:
         win_rgb = ag.ndi.uniform_filter(win_rgb, size=(st, st, 1), mode="nearest")
     col = win_rgb[::st, ::st].astype(float)[:zz.shape[0], :zz.shape[1]].copy()
-    fill_a = np.clip(d_ / 0.15, 0, 1)[..., None]
-    cut_a = np.clip(-d_ / 0.15, 0, 1)[..., None] * 0.6
-    col = col * (1 - fill_a) + BERM * fill_a
-    col = col * (1 - cut_a) + BORROW * cut_a
+    if "photo" not in L_:                         # plain ground, shaded by elevation (low dark, high light)
+        e = (zz - np.nanmin(zz)) / max(float(np.nanmax(zz) - np.nanmin(zz)), 1e-6)
+        base = np.array([0.60, 0.66, 0.56]) if not dark else np.array([0.44, 0.49, 0.42])
+        col = base[None, None, :] * (0.7 + 0.5 * e[..., None])
+        hs = np.gradient(zz)                      # a little hillshade so the relief reads
+        col = col * np.clip(1 + 0.8 * (hs[1] - hs[0])[..., None] / max(st * T["cell"], 1e-6), 0.6, 1.3)
+    if "earthwork" in L_:
+        fill_a = np.clip(d_ / 0.15, 0, 1)[..., None]
+        cut_a = np.clip(-d_ / 0.15, 0, 1)[..., None] * 0.6
+        col = col * (1 - fill_a) + BERM * fill_a
+        col = col * (1 - cut_a) + BORROW * cut_a
     col[~has_z] = 0.55
     ny, nx = zz.shape
     X = (np.arange(nx) * st * T["cell"]) * FT
@@ -425,7 +440,7 @@ def basin_3d_fig(F, D, b, show_all=False, ve=3.0, view="proposed", dark=False, m
                       lighting=dict(ambient=0.92, diffuse=0.22, specular=0.0, roughness=1.0, fresnel=0.0),
                       lightposition=dict(x=-1e4, y=1e4, z=5e4), hoverinfo="skip", name="ground",
                       opacity=0.6 if (xray and view == "proposed") else 1.0)]
-    if view == "proposed":
+    if view == "proposed" and "water" in L_:
         W = wl[R, C]
         wet = np.isfinite(W) & (W > zz + 0.01)
         if wet.any():
@@ -442,7 +457,7 @@ def basin_3d_fig(F, D, b, show_all=False, ve=3.0, view="proposed", dark=False, m
                                   opacity=0.88, hoverinfo="skip", name="water", flatshading=False,
                                   lighting=dict(ambient=0.55, diffuse=0.45, specular=0.15, roughness=0.5)))
     net = D[0].get("net") if D else None
-    if net and view == "proposed":                 # tile (buried: drawn just above the ground) and risers
+    if net and view == "proposed" and "tile" in L_:    # tile at its invert, and risers
         xo, yo = T["x0"] + c0 * T["cell"], T["y1"] - (r0 + (ny - 1) * st) * T["cell"]
         tc = "#f2f2f2" if dark else "#111111"
         tx, ty, tz = [], [], []
@@ -472,7 +487,7 @@ def basin_3d_fig(F, D, b, show_all=False, ve=3.0, view="proposed", dark=False, m
                                          mode="markers", marker=dict(symbol="diamond", size=5, color="#ffd166"),
                                          hoverinfo="text", showlegend=False,
                                          text=f"Tile outlet: invert {o['inv'] * FT:.1f} ft"))
-    for q in B:                                   # labels at each ridge top
+    for q in (B if "labels" in L_ else []):          # labels at each ridge top
         x_ = (q["x"] - (T["x0"] + c0 * T["cell"])) * FT
         y_ = (q["y"] - (T["y1"] - (r0 + (ny - 1) * st) * T["cell"])) * FT
         data.append(go.Scatter3d(x=[x_], y=[y_], z=[(q["top_c"] * FT - zmin) * ve + 2], mode="text", text=[q["id"]],
@@ -849,6 +864,10 @@ table.table tr.sel-row td { background:var(--ag-sel-row); }
 [data-bs-theme=dark] .leaflet-control-attribution a { color:var(--ag-green); }
 .leaflet-marker-icon:has(.b-label), .leaflet-marker-icon:has(.sys-pin) { pointer-events:none !important; }
 .v3-bar { padding:6px 8px; gap:10px; flex-wrap:wrap; }
+.v3-layers { display:flex; align-items:center; gap:10px; padding:0 8px 6px; flex-wrap:wrap; font-size:.85rem; }
+.v3-layers .v3-lab { font-weight:600; white-space:nowrap; }
+.v3-layers .shiny-input-container { margin-bottom:0 !important; width:auto; }
+.v3-layers .form-check-inline { margin-right:.9rem; }
 .v3-bar .form-group, .v3-bar .shiny-input-container { margin-bottom:0 !important; width:auto; }
 #main_view .shiny-options-group { display:flex; }
 .riser { width:12px; height:12px; border-radius:50%; background:#fff; border:3px solid #141414; box-sizing:border-box;
@@ -1127,8 +1146,11 @@ app_ui = ui.page_sidebar(
                            ui.input_select("v3_ve", None, {"1": "1x height", "2": "2x height", "3": "3x height",
                                                            "5": "5x height"}, selected="3"),
                            ui.input_switch("v3_all", "All basins", True),
-                           ui.input_switch("v3_xray", "See-through ground (shows the tile)", True),
                            class_="toolbar v3-bar"),
+                    ui.div(ui.span(icon_svg("layer-group"), " Layers", class_="v3-lab"),
+                           ui.input_checkbox_group("v3_layers", None, V3_LAYERS, selected=list(V3_LAYERS),
+                                                   inline=True),
+                           class_="v3-layers"),
                     output_widget("basin3d", height="620px"),
                     ui.div("Drag to turn, scroll to zoom, right-drag to pan. Brown = berm, orange = borrow, blue = "
                            "water filling the basin at the design storm, dark lines = tile and risers.",
@@ -2164,7 +2186,8 @@ def server(input, output, session):
                               paper_bgcolor="#1d2127" if dark else "#ffffff", plot_bgcolor="rgba(0,0,0,0)")
             return go.FigureWidget(fig)
         return go.FigureWidget(basin_3d_fig(F, D, b, show_all=show_all, ve=float(input.v3_ve() or 3),
-                                            view=input.v3_view() or "proposed", dark=dark, xray=input.v3_xray()))
+                                            view=input.v3_view() or "proposed", dark=dark,
+                                            layers=input.v3_layers() or []))
 
     @render.plot(alt="Sections through the selected basin")
     def sections():

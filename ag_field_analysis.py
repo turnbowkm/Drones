@@ -3489,21 +3489,25 @@ def wascob_3d_page(pdf, T, s, wascob_dz):
             net = s["B"][0]["net"]
             x00 = (cols.start + 0.5) * T["cell"] * M_TO_FT
             y00 = (rows.stop - 0.5) * T["cell"] * M_TO_FT
+            # the tile is buried and laid in straight runs: one straight line per run at its invert (drawn over
+            # the ground, as if it were see-through), clipped to the window
             for _r in net["reaches"]:
-                _, txs, tys, _, gz = reach_samples(T, net, _r)
+                _, txs, tys, tiv, _ = reach_samples(T, net, _r)
                 ci = np.floor((txs - T["x0"]) / T["cell"]).astype(int)
                 ri = np.floor((T["y1"] - tys) / T["cell"]).astype(int)
-                kk = (ri >= rows.start) & (ri < rows.stop) & (ci >= cols.start) & (ci < cols.stop)
-                if kk.sum() > 1:
-                    ax.plot((txs[kk] - T["x0"]) * M_TO_FT - x00, (tys[kk] - T["y1"]) * M_TO_FT + y00,
-                            gz[kk] * M_TO_FT - zmin + 0.3, color=TILE_COLOR, lw=1.1, ls=(0, (4, 2)), zorder=15)
+                kk = np.flatnonzero((ri >= rows.start) & (ri < rows.stop) & (ci >= cols.start) & (ci < cols.stop))
+                if len(kk) > 1:
+                    e = [kk[0], kk[-1]]
+                    ax.plot((txs[e] - T["x0"]) * M_TO_FT - x00, (tys[e] - T["y1"]) * M_TO_FT + y00,
+                            tiv[e] * M_TO_FT - zmin, color="white", lw=2.4, zorder=14)
+                    ax.plot((txs[e] - T["x0"]) * M_TO_FT - x00, (tys[e] - T["y1"]) * M_TO_FT + y00,
+                            tiv[e] * M_TO_FT - zmin, color=TILE_COLOR, lw=1.3, zorder=15)
             for r in net["risers"]:
                 rx, ry = (r["x"] - T["x0"]) * M_TO_FT - x00, (r["y"] - T["y1"]) * M_TO_FT + y00
                 if 0 <= rx <= np.ptp(X) and 0 <= ry <= np.ptp(Y):
-                    ax.plot([rx, rx], [ry, ry], [r["ground"] * M_TO_FT - zmin, r["top"] * M_TO_FT - zmin + 1.5],
-                            color="white", lw=2.6, zorder=16)
-                    ax.plot([rx, rx], [ry, ry], [r["ground"] * M_TO_FT - zmin, r["top"] * M_TO_FT - zmin + 1.5],
-                            color=TILE_COLOR, lw=1.4, zorder=17)
+                    zr = [r["inv"] * M_TO_FT - zmin, r["top"] * M_TO_FT - zmin + 1.5]
+                    ax.plot([rx, rx], [ry, ry], zr, color="white", lw=2.8, zorder=16)
+                    ax.plot([rx, rx], [ry, ry], zr, color=TILE_COLOR, lw=1.6, zorder=17)
         if k_ == 1:
             for bsn in s["B"]:
                 xx = (bsn["x"] - T["x0"]) * M_TO_FT - (cols.start + 0.5) * T["cell"] * M_TO_FT
@@ -3518,7 +3522,8 @@ def wascob_3d_page(pdf, T, s, wascob_dz):
     fig.legend(handles=[Patch(facecolor=(0.55, 0.6, 0.45), label="Existing ground (aerial image)"),
                         Patch(facecolor=BERM_RGB, label="Proposed berm (compacted fill)"),
                         Patch(facecolor=WATER_RGB, label="Water at full level (10-yr 24-hr storm + sediment)"),
-                        Line2D([0], [0], color=TILE_COLOR, lw=1.1, ls=(0, (4, 2)), label="Outlet tile (buried) and risers")],
+                        Line2D([0], [0], color=TILE_COLOR, lw=1.3,
+                               label="Outlet tile at its depth (straight runs) and risers")],
                loc="lower center", bbox_to_anchor=(0.5, 0.025), ncol=2, fontsize=8, frameon=False)
     pdf.savefig(fig, dpi=200)
     plt.close(fig)
