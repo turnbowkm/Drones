@@ -18,13 +18,18 @@ flowchart TD
     E -->|orthophoto.tif| G
     F -->|measurements.geojson| G["7 · Report<br/><b>Rooftopreport.py</b>"]
     G --> H["roof_estimate_pro_report.pdf<br/>+ takeoff / edges / cut-list CSVs"]
+    E -->|LAZ + orthophoto| S["8 · Solar (optional, standalone)<br/><b>solar_estimate.py</b>"]
+    F -.->|measurements.geojson<br/>or auto faces| S
+    S --> SO["solar_estimate_report.pdf<br/>roof layout + best ground site"]
+    E -->|orthophoto + DSM/DTM| AG["9 · Farm field (optional, standalone)<br/><b>ag_field_analysis.py</b>"]
+    AG --> AGO["field_report.pdf<br/>health, Rx maps, WASCOB / waterway designs"]
 
     classDef tool fill:#e8f1ff,stroke:#3b6fd8,color:#111;
     classDef field fill:#fff4e0,stroke:#d9901a,color:#111;
     classDef out fill:#e9f8ec,stroke:#2f9e44,color:#111;
-    class A,D,E,F,G tool;
+    class A,D,E,F,G,S,AG tool;
     class B,C field;
-    class H out;
+    class H,SO,AGO out;
 ```
 
 Blue steps run on your computer, orange steps happen on the drone and its
@@ -39,6 +44,8 @@ controller, and green is the final output.
 | 5 | WebODM (UI or `webodm.py`) | JPEGs | `orthophoto.tif`, `dsm.tif`, `georeferenced_model.laz` |
 | 6 | WebODM map, measure tool | Processed task | `measurements.geojson` (one polygon per roof face) |
 | 7 | `Rooftopreport.py` | GeoJSON + LAZ + orthophoto | PDF report + CSVs |
+| 8 | `solar_estimate.py` (optional, runs on its own) | LAZ (+ GeoJSON, orthophoto) | Solar PDF + panel / ground-site CSVs |
+| 9 | `ag_field_analysis.py` (optional, runs on its own) | Orthophoto + DSM or DTM | Field PDF, prescription shapefiles, design surfaces, cut/fill CSV |
 
 ---
 
@@ -231,6 +238,28 @@ The script uploads the images, waits for processing, and downloads
 At the end it prints the `DOWNLOADS_DIR` / `TASK_PREFIX` values for
 `Rooftopreport.py`. The task also shows up in the WebODM website, ready for step 6.
 
+**Accuracy / survey work (farm fields, earthwork) with ground control points:**
+```bash
+pip install requests pyproj rasterio pillow
+```
+```bash
+python webodm.py --images "I:/drone/Hay_Nov 2025/100_0048" --gcp "I:/drone/Hay_Nov_2025 GCP.csv" --profile survey --project Hay --ag --field Hay --crop Hay
+```
+`--profile survey` turns on the bare-ground model (`dtm.tif`), full-resolution features and
+more tie points (slower). `--gcp` takes either:
+
+- a WebODM `gcp_list.txt` (targets tagged in the photos): uploaded with the photos, so the model is
+  tied to your survey.
+- a CSV of surveyed points (`name, lat, lon, elevation` or a surveyor's `P,N,E,Z,D` file; add
+  `--gcp-crs EPSG:xxxx` for northing/easting). The points aren't tagged in the photos, so they
+  can't steer the processing: they become **check points**. `<task>-check_points.csv` gives the
+  elevation error at each one, and the DSM / DTM are shifted to the survey's elevations (the
+  originals are kept as `*_raw.tif`). To tie the model to them fully, tag the targets in WebODM's
+  GCP Interface or GCP Editor Pro using `<task>-gcp_points.txt`, then rerun with the saved
+  `gcp_list.txt`.
+
+`--ag` runs `ag_field_analysis.py` (step 9) on the results.
+
 `odm.py` is an older version that skips the WebODM website and sends images
 straight to NodeODM (`docker run -p 3000:3000 opendronemap/nodeodm`). Tasks
 it runs don't appear in the WebODM website, so you can't trace roof faces on them there.
@@ -383,6 +412,156 @@ Outputs, all written to `DOWNLOADS_DIR`:
 - `roof_edges.csv`, `roof_edges.geojson` (ridges, hips and valleys; opens in QGIS)
 
 ---
+
+## 8. Solar estimate (optional): `solar_estimate.py`
+
+```bash
+pip install numpy pandas "laspy[lazrs]" rasterio shapely pyproj matplotlib scipy pvlib
+```
+```bash
+python solar_estimate.py
+```
+
+It runs on its own: it doesn't need `Rooftopreport.py` or its report. Set these at the top
+of `solar_estimate.py`:
+```python
+DOWNLOADS_DIR = r"C:\Users\Kevin\Downloads"
+TASK_PREFIX   = "Task-of-2026-07-06T050521206Z"
+FACET_SOURCE  = "geojson"   # traced roof faces, or "auto" to find them in the point cloud
+```
+It needs the point cloud (`<TASK_PREFIX>-georeferenced_model.laz`), plus the traced roof faces
+(`<TASK_PREFIX>-measurements.geojson`) unless `FACET_SOURCE = "auto"`. The orthophoto is
+optional; it's the background of the maps. In auto mode, leaf-green faces (tree crowns) are
+skipped. On a busy lot, a rough `ROOF_ROI_GEOJSON` polygon around the house keeps neighbors out.
+
+The PDF (`solar_estimate_report.pdf`) has:
+
+1. **Options compared:** roof vs. the best ground sites: size, panels, kWh per year, share
+   of the household's use, net cost, payback, 25-year savings and cost per kWh.
+2. **Roof layout:** panels packed on every face (portrait or landscape, whichever fits more)
+   with a border along every edge, skipping vents, chimneys and overhanging branches. Each
+   panel is colored by its yearly production **including shade** from trees, the house itself
+   and neighbors, simulated from the point cloud. Faces that produce too little (north
+   faces, heavy shade) are left off.
+3. **Ground-mount site search:** the **whole** point cloud becomes a terrain model. Land is
+   ruled out if it has trees, buildings, shrubs, cars or fences, is steeper than 15%, is
+   grey pavement or gravel, is near the edge of the drone data, or is inside a keep-out area.
+   Sun and shade are simulated across the rest. The best spots for a south-facing array
+   (rows spaced so they don't shade each other in winter) are ranked by 25-year value minus
+   the trench back to the house. Sites A, B and C are shown with their racks and trench line.
+4. **Monthly production** chart and table.
+
+CSV files: `solar_roof_panels.csv` (every panel with its production and shade loss) and
+`solar_ground_sites.csv` (each site with its size, cost, payback and center coordinates).
+
+Settings at the top of `solar_estimate.py` (all prices and rates are placeholders):
+
+| Setting | What it does |
+|---|---|
+| `ANNUAL_USAGE_KWH` | The customer's yearly use, from 12 months of bills. Systems are sized to cover it (`TARGET_OFFSET`). `None` fills the good roof area, and the ground array matches the roof size (or `GROUND_ARRAY_KW`). |
+| `PROPERTY_GEOJSON` | Parcel outline (lon/lat GeoJSON, for example from the county GIS). Without it, the search uses the whole mapped area: check property lines yourself. |
+| `EXCLUDE_GEOJSON` | Areas to avoid: septic field, well, garden, planned buildings, a driveway the color check missed. |
+| `SERVICE_POINT` | `(lon, lat)` of the electric meter. The trench is measured to it instead of the nearest wall of the house. |
+| `ELECTRIC_RATE`, `ROOF_COST_PER_W`, `GROUND_COST_PER_W`, `TRENCH_COST_PER_M`, `INCENTIVE_PCT` | Money. The US residential tax credit (25D) ended for systems installed after 2025, so `INCENTIVE_PCT` starts at 0: enter current state or utility incentives. |
+| `PANEL_WATTS`, `PANEL_W_M`, `PANEL_L_M` | The module you install |
+| `ROOF_SETBACK_M`, `GROUND_MAX_SLOPE_PCT`, `GROUND_SETBACK_M`, `PROPERTY_SETBACK_M` | Code and site limits |
+
+**Weather:** the first run downloads a typical weather year for the location from
+[PVGIS](https://re.jrc.ec.europa.eu/pvg_tools/en/) (free, no account) and saves it as
+`<TASK_PREFIX>-pvgis_tmy.csv`, so later runs work offline. If the download fails it uses a
+clear-sky model reduced by `CLEAR_SKY_FACTOR` and says so on page 1. Treat those numbers as
+rough. To use a weather file you already have (PVGIS / NSRDB `.csv`, PVGIS `.json` or `.epw`),
+set `WEATHER = "file"` and `WEATHER_FILE`.
+
+**Limits:** trees count as solid all year, so winter shade from leafless trees is overstated.
+Shade comes only from objects inside the drone-mapped area (up to 120 m away); PVGIS adds
+distant hills. The terrain model assumes buildings and trees are narrower than 25 m.
+Nothing checks roof structure, electrical service capacity, utility interconnection, zoning
+or buried utilities (call 811 before trenching).
+
+### Compare with public data: `solar_compare.py`
+
+Checks the drone solar analysis against public aerial and satellite data for the same house
+and puts the numbers side by side in `solar_comparison_report.pdf` (plus
+`solar_comparison.csv`). **Nothing to download by hand, no API keys, no sign-ups:** the
+script fetches free public data itself and saves it in `<TASK_PREFIX>-compare_cache/`, so
+later runs of the same site work offline (`OFFLINE = True` forces that).
+
+| Source | What it gives |
+|---|---|
+| **USGS 3DEP lidar** (airborne laser scan, free on AWS; most of the US) | The newest scan covering the house: pitch, direction and area of each roof face, peak height, shade, and a change map of everything taller or lower today |
+| **Microsoft building footprints** (traced from satellite / aerial imagery) | Footprint area, how well it matches the drone roof outline, implied eave overhang |
+| **PVGIS** (NSRDB satellite in the Americas, SARAH elsewhere, plus ERA5) and **NASA POWER** | Production from each source's weather, averaged over `WEATHER_YEARS` (2016-2020) |
+
+```bash
+python solar_compare.py
+```
+It uses the files set in `solar_estimate.py` and runs that analysis first. The first run
+needs internet and can take a minute or two (the USGS index is about 9 MB, plus the lidar
+tiles around the site). Any source that can't be fetched is skipped, and the report says so.
+
+The PDF has up to four pages:
+1. **Headline numbers:** data dates, points per m² on the roof, sloped roof area, average
+   pitch, peak height, building outline, and yearly roof production under today's shade vs
+   the lidar's shade and under each weather source. Drone and public data are side by side
+   with the differences, plus plain-language reasons for them (age of the lidar, leaf-off
+   trees, lidar density, overhang).
+2. **Roof:** the orthophoto with the drone faces, the lidar points on the roof and the
+   footprint outline. A per-face table compares pitch, direction, sloped area and the lidar
+   point count and fit.
+3. **What changed, and shade:** height today minus height in the lidar (red = taller now,
+   blue = lower now), and shade at the drone's panel spots with each surface.
+4. **Weather:** production per orientation and for the roof system with each weather
+   source, and a monthly chart. Only the weather changes; the panels and shade stay the same.
+
+The lidar and the drone survey use different height datums, so the lidar is first lined up
+on the ground around the house, then fine-tuned on the roof. If the lidar roof doesn't match
+the drone roof (built, rebuilt or added to since the scan), the roof comparison is skipped
+and the report says so. The change map and the ground-site shade still apply. USGS lidar is
+usually flown leaf-off, so it can understate summer tree shade. Set `LIDAR_PROJECT` to use
+a specific USGS project instead of the newest one.
+
+## 9. Farm field analysis (optional): `ag_field_analysis.py`
+
+For an ag field flown with the usual grid. It runs on its own from the WebODM orthophoto and
+elevation model (`dtm.tif` if you have one, otherwise `dsm.tif`):
+
+    pip install numpy scipy rasterio shapely pyproj matplotlib requests "laspy[lazrs]"
+    python ag_field_analysis.py
+
+Set `DOWNLOADS_DIR`, `TASK_PREFIX` and `FIELD_NAME` at the top. The field boundary is the
+mapped area, or set `FIELD_GEOJSON` to a boundary polygon (draw it in WebODM like a roof face).
+`CROP_STATE = "auto"` decides crop on / off from the green cover; set `"on"` or `"off"` to force it.
+
+**Crop on:** plant health map (VARI from a normal camera; set `BANDS` for NDVI / NDRE from a
+multispectral camera), scouting points at the weakest patches (`scouting_points.gpx` / `.csv`),
+management zones and a variable-rate prescription (`rx_*.shp`, rate in the `RATE` column).
+
+**Crop off:** soil-color zones with a seeding prescription, and a weed / volunteer spot-spray map
+(`rx_spot_spray.shp`).
+
+**Both:** flow paths, gullies (measured from the 3D surface), RUSLE erosion, wet spots and
+conservation practice recommendations with NRCS codes. For every gully or concentrated-flow
+path it designs both:
+
+- a **WASCOB** series (NRCS 638): embankment location, height, length, storage, riser orifice and
+  tile size, a 3D before / after model, sections and a cut / fill table
+- a **grassed waterway** (NRCS 412): width, depth and velocity per reach, profile, cut / fill
+
+The designs are also saved as GeoTIFF surfaces and cut/fill grids, LandXML (for GPS machine
+control), a 3D mesh (`system_X_wascob_3d.ply`, opens in Windows 3D Viewer / Blender),
+`bmp_plan.geojson` and `earthwork.csv`.
+
+With a crop on, the drone only sees the top of the crop, so the bare ground comes from USGS
+lidar (free, fetched automatically for most of the US, no key). The lidar also covers
+`WATERSHED_BUFFER_M` around the field, so drainage areas include water from the neighbors.
+10-year rainfall comes from NOAA Atlas 14 automatically, or set `RAIN_10YR_24HR_IN`. Set the RUSLE
+factors (`RUSLE_K` from the soil survey, `RUSLE_C` for your rotation) and `CURVE_NUMBER` for
+better numbers. Downloads are cached in `<TASK_PREFIX>-field/cache`.
+
+For accurate designs, fly bare ground (after harvest) with ground control points and turn on the
+DTM in WebODM. **The designs are preliminary**: have NRCS or a licensed engineer check and stake
+them before building or applying for cost share, and call 811 before digging.
 
 ## Other scripts
 
