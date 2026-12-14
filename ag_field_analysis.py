@@ -158,9 +158,33 @@ RUSLE_P = 1.0             # Support practice (up/down hill 1.0, contour ~0.6)
 SOIL_LOSS_T = 5.0         # Tolerable soil loss, tons/ac/yr
 
 # ---- WASCOB (NRCS 638) - check your state's 638 standard ----
-WASCOB_TOP_WIDTH_FT = 4.0
-WASCOB_FRONT_SLOPE = 6.0  # H:V, upstream side (farmable at 5:1 or flatter)
-WASCOB_BACK_SLOPE = 6.0   # H:V, downstream side (2:1 minimum if seeded instead of farmed)
+# Basin (ridge) types, as in the Illinois NRCS basin design tool (ILSS01):
+#   broad     - broad base: front and back slopes farmable, the whole ridge is cropped over. No land out of
+#               production, but the most fill, and a long, steeper downhill slope (watch sheet/rill erosion there).
+#   grassback - farmable front slope, steep grassed back slope: less fill, a strip of grass behind the ridge.
+#   narrow    - narrow base: both slopes steep and grassed (mowed, not farmed): least fill and footprint, the
+#               ridge is taken out of production.
+# Slopes are H:V. NRCS 638: front + back together at least WASCOB_MIN_COMBINED_SLOPE, neither steeper than
+# WASCOB_STEEPEST_SLOPE, and farmed slopes no steeper than WASCOB_FARMABLE_SLOPE. Check your state's 638 standard.
+WASCOB_TYPES = {
+    "broad":     {"label": "Broad base",  "front": 6.0, "back": 6.0, "top_ft": 3.0, "grass": "none"},
+    "grassback": {"label": "Grass back",  "front": 6.0, "back": 2.5, "top_ft": 3.0, "grass": "back"},
+    "narrow":    {"label": "Narrow base", "front": 2.5, "back": 2.5, "top_ft": 4.0, "grass": "all"},
+}
+WASCOB_TYPE = "auto"      # "broad", "grassback", "narrow", or "auto": the first in WASCOB_TYPE_ORDER that fits the site
+WASCOB_TYPE_ORDER = ("broad", "grassback", "narrow")   # (balanced earthwork, full storage, slopes reach the ground)
+WASCOB_MIN_COMBINED_SLOPE = 5.0
+WASCOB_STEEPEST_SLOPE = 2.0
+WASCOB_FARMABLE_SLOPE = 5.0
+
+# ---- PLANTER PASSES ----
+# Passes are PLANTER_WIDTH_FT wide, parallel to a field edge, and the outer edge of the first pass is that field
+# edge. WASCOB ridges are laid parallel to the passes with their centerline on a pass center (the planter
+# straddles the ridge) or on a pass boundary (one pass half on the front slope, the next half on the back slope).
+PLANTER_WIDTH_FT = 30.0       # e.g. 12 rows x 30 in
+PASS_DIRECTION_DEG = None     # bearing of the passes, degrees clockwise from north; None = auto (see below)
+ALIGN_WASCOBS_TO_PASSES = True
+PASS_EDGE_MAX_ANGLE = 35.0    # auto: use the long straight field edge closest to across-the-flow within this angle
 WASCOB_FREEBOARD_FT = 1.0
 WASCOB_MAX_FILL_FT = 8.0  # Taller than this is flagged (638 allows up to 15 ft)
 WASCOB_TARGET_FILL_FT = 5.0  # Basins are spaced so embankments are about this tall
@@ -1026,8 +1050,117 @@ def basin_axis(T, c, z0full):
     u = np.array([ux1 - ux0, uy1 - uy0])
     u = u / (np.linalg.norm(u) or 1)
     v = np.array([-u[1], u[0]])
+    P = T.get("passes")
+    if P is not None and ALIGN_WASCOBS_TO_PASSES:
+        # ridge parallel to the planter passes, downstream side kept downstream
+        uf = u
+        v = P["dir"] if np.dot(P["dir"], v) >= 0 else -P["dir"]
+        u = np.array([v[1], -v[0]])
+        if np.dot(u, uf) < 0:
+            u, v = -u, -v
+        # centerline on the nearest pass center or boundary, where the flow path crosses it
+        s_ = pass_snap(P, cx, cy)
+        up_ = chain(T, c, 40, True)
+        pts = up_[::-1] + chain(T, c, 40, False)[1:]
+        xs, ys = cell_xy(T, pts)
+        o = pass_offset(P, xs, ys) - s_
+        k = np.flatnonzero(np.sign(o[:-1]) != np.sign(o[1:]))
+        if len(k):
+            k = int(k[np.argmin(np.abs(k - (len(up_) - 1)))])
+            f = o[k] / (o[k] - o[k + 1])
+            cx, cy = xs[k] + f * (xs[k + 1] - xs[k]), ys[k] + f * (ys[k + 1] - ys[k])
+        else:
+            o0 = pass_offset(P, cx, cy) - s_
+            cx, cy = cx - o0 * P["normal"][0], cy - o0 * P["normal"][1]
+        ci = int((T["y1"] - cy) / cell)
+        cj = int((cx - T["x0"]) / cell)
     zc = float(np.nanmin(z0full[max(0, ci - 1):ci + 2, max(0, cj - 1):cj + 2]))
     return float(cx), float(cy), u, v, zc
+
+
+def pass_offset(P, x, y):
+    """Distance from the reference field edge, measured into the field (m)."""
+    return (np.asarray(x) - P["x0"]) * P["normal"][0] + (np.asarray(y) - P["y0"]) * P["normal"][1]
+
+
+def pass_snap(P, x, y):
+    half = P["width"] / 2
+    return float(round(pass_offset(P, x, y) / half) * half)
+
+
+def pass_position(P, x, y):
+    """Where a ridge centerline through (x, y) falls on the passes: (text, offset error in ft)."""
+    o = float(pass_offset(P, x, y))
+    W = P["width"]
+    k = o / W
+    err = (o - pass_snap(P, x, y)) * M_TO_FT
+    if abs(k - round(k)) < 0.25:
+        n = int(round(k))
+        return (f"boundary of passes {n} / {n + 1}" if n > 0 else "field edge"), err
+    return f"center of pass {int(math.floor(k)) + 1}", err
+
+
+def planter_passes(field, T, systems, crs):
+    """Planter pass layout: direction, reference field edge (outer edge of the first pass) and width."""
+    W = PLANTER_WIDTH_FT / M_TO_FT
+    # direction the ridges want: across the main flow paths (axial average, weighted by drainage)
+    sx = sy = 0.0
+    for sy_ in systems:
+        seg = sy_["segs"][0]
+        x0_, y0_ = cell_xy(T, seg[0])
+        x1_, y1_ = cell_xy(T, seg[-1])
+        ang = math.atan2(y1_ - y0_, x1_ - x0_) + math.pi / 2
+        sx += sy_["area_ac"] * math.cos(2 * ang)
+        sy += sy_["area_ac"] * math.sin(2 * ang)
+    want = 0.5 * math.atan2(sy, sx) if (sx or sy) else 0.0
+    poly = max(field.geoms, key=lambda g: g.area) if hasattr(field, "geoms") else field
+    ring = list(poly.simplify(2.0).exterior.coords)
+    edges = []
+    for (ax, ay), (bx, by) in zip(ring[:-1], ring[1:]):
+        L = math.hypot(bx - ax, by - ay)
+        if L >= max(3 * W, 30.0):
+            edges.append((L, math.atan2(by - ay, bx - ax), (ax, ay), (bx, by)))
+
+    def adiff(a, b):
+        d_ = abs((a - b) % math.pi)
+        return min(d_, math.pi - d_)
+
+    how, ref = "", None
+    if PASS_DIRECTION_DEG is not None:
+        th = math.radians(90 - PASS_DIRECTION_DEG)
+        how = f"set by PASS_DIRECTION_DEG = {PASS_DIRECTION_DEG:g}"
+        near = [e for e in edges if adiff(e[1], th) < math.radians(5)]
+        if near:
+            ref = max(near)
+    else:
+        ok = [e for e in edges if adiff(e[1], want) <= math.radians(PASS_EDGE_MAX_ANGLE)]
+        if ok:
+            ref = min(ok, key=lambda e: (adiff(e[1], want), -e[0]))
+            th = ref[1]
+            how = (f"parallel to the {ref[0] * M_TO_FT:,.0f} ft straight field edge closest to across-the-flow "
+                   f"({math.degrees(adiff(th, want)):.0f} deg off)")
+        else:
+            th = want
+            how = "across the main flow (no straight field edge within " f"{PASS_EDGE_MAX_ANGLE:g} deg of it)"
+    d_ = np.array([math.cos(th), math.sin(th)])
+    n_ = np.array([-d_[1], d_[0]])
+    bx_, by_ = np.array(poly.exterior.coords).T
+    if ref is not None:
+        x0_, y0_ = ref[2]
+        if np.median((bx_ - x0_) * n_[0] + (by_ - y0_) * n_[1]) < 0:
+            n_ = -n_
+    else:                                                 # reference = the field's outermost point on that side
+        k_ = int(np.argmin(bx_ * n_[0] + by_ * n_[1]))
+        x0_, y0_ = bx_[k_], by_[k_]
+    o = (bx_ - x0_) * n_[0] + (by_ - y0_) * n_[1]
+    t_ = (bx_ - x0_) * d_[0] + (by_ - y0_) * d_[1]
+    bearing = (90 - math.degrees(math.atan2(d_[1], d_[0]))) % 180
+    to_ll = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+    a_ll = to_ll.transform(x0_ + t_.min() * d_[0], y0_ + t_.min() * d_[1])
+    b_ll = to_ll.transform(x0_ + t_.max() * d_[0], y0_ + t_.max() * d_[1])
+    return {"dir": d_, "normal": n_, "x0": float(x0_), "y0": float(y0_), "width": W, "how": how,
+            "bearing": bearing, "tmin": float(t_.min()), "tmax": float(t_.max()), "omax": float(o.max()),
+            "n_passes": int(math.ceil(o.max() / W)), "ab": (a_ll, b_ll)}
 
 
 def tie_in(T, z0full, cx, cy, v, top, zc, lim=150.0):
@@ -1056,7 +1189,22 @@ def tie_in(T, z0full, cx, cy, v, top, zc, lim=150.0):
     return res[0], res[1], status
 
 
-def design_basin(T, c, area_m2, P10, sed_rate_tac, cut_existing=None, H_cap=None):
+def wascob_type_checks(btype):
+    """NRCS 638 side slope checks for a basin type. Returns a list of problems (empty = OK)."""
+    t = WASCOB_TYPES[btype]
+    out_ = []
+    if t["front"] + t["back"] < WASCOB_MIN_COMBINED_SLOPE:
+        out_.append(f"front + back slopes {t['front']:g}:1 + {t['back']:g}:1 are under {WASCOB_MIN_COMBINED_SLOPE:g}:1 combined")
+    for side in ("front", "back"):
+        if t[side] < WASCOB_STEEPEST_SLOPE:
+            out_.append(f"{side} slope {t[side]:g}:1 is steeper than {WASCOB_STEEPEST_SLOPE:g}:1")
+        farmed = t["grass"] == "none" or (t["grass"] == "back" and side == "front")
+        if farmed and t[side] < WASCOB_FARMABLE_SLOPE:
+            out_.append(f"farmed {side} slope {t[side]:g}:1 is steeper than {WASCOB_FARMABLE_SLOPE:g}:1")
+    return out_
+
+
+def design_basin(T, c, area_m2, P10, sed_rate_tac, cut_existing=None, H_cap=None, btype="broad"):
     """Design one WASCOB at flow-path cell c for `area_m2` of drainage. Returns a dict."""
     cell = T["cell"]
     h, w = T["shape"]
@@ -1081,8 +1229,9 @@ def design_basin(T, c, area_m2, P10, sed_rate_tac, cut_existing=None, H_cap=None
     XX, YY = np.meshgrid(X, Y)
     d = (XX - cx) * u[0] + (YY - cy) * u[1]
     t = (XX - cx) * v[0] + (YY - cy) * v[1]
-    tw = WASCOB_TOP_WIDTH_FT / M_TO_FT
-    fs, bs = WASCOB_FRONT_SLOPE, WASCOB_BACK_SLOPE
+    bt = WASCOB_TYPES[btype]
+    tw = bt["top_ft"] / M_TO_FT
+    fs, bs = bt["front"], bt["back"]
     fb = WASCOB_FREEBOARD_FT / M_TO_FT
     up_cells = chain(T, c, int(80 / cell), True)[2:]
     up_rc = [(k // w - r0, k % w - c0) for k in up_cells]
@@ -1172,6 +1321,7 @@ def design_basin(T, c, area_m2, P10, sed_rate_tac, cut_existing=None, H_cap=None
                 break
         flags.append(f"short of storage at the {WASCOB_MAX_FILL_FT:g} ft limit ({S['storage'] / V_req:.0%} of the design "
                      "runoff); " + (f"needs about {need_ft:.0f} ft" if need_ft else "needs over 15 ft"))
+    flags += [f"{bt['label']}: {m}" for m in wascob_type_checks(btype)]
     if S["tie"] == "open":
         flags.append("embankment doesn't tie into high ground within 150 m each side")
     elif S["tie"] == "crosses":
@@ -1198,7 +1348,11 @@ def design_basin(T, c, area_m2, P10, sed_rate_tac, cut_existing=None, H_cap=None
             "height_ft": (zc + (S["top"] - zc) * (1 + SETTLEMENT) - _centerline_min(T, z0full, cx, cy, v, S["tL"], S["tR"], zc)) * M_TO_FT,
             "orifice_in": max(1.0, round(d_or * 4) / 4), "tile_in": std_tile(max(d_tile, 4)), "q_max": q_max,
             "length_ft": (S["tR"] - S["tL"]) * M_TO_FT, "flags": flags,
-            "footprint": fill_c > 0.01, "borrow": borrow > 0}
+            "footprint": fill_c > 0.01, "borrow": borrow > 0, "type": btype,
+            "pass_pos": pass_position(T["passes"], cx, cy) if T.get("passes") else ("", 0.0),
+            "base_ft": (tw + (fs + bs) * max(zc + (S["top"] - zc) * (1 + SETTLEMENT) - zc, 0)) * M_TO_FT,
+            "grass_ac": float((fill_c > 0.01)[{"none": np.zeros_like(d, bool), "back": d > 0,
+                                                "all": np.ones_like(d, bool)}[bt["grass"]]].sum()) * cell * cell / M2_PER_AC}
 
 
 def _centerline_min(T, z0full, cx, cy, v, tL, tR, zc):
@@ -1234,6 +1388,33 @@ def _downstream_basin(T, c, is_basin):
     return -1
 
 
+_FIT_PROBLEMS = ("lowered", "cy short", "short of storage", "don't reach the ground")
+
+
+def design_basin_typed(T, c, area_m2, P10, sed_rate):
+    """Design the basin as WASCOB_TYPE, or with "auto" as the first type in WASCOB_TYPE_ORDER that fits:
+    all its fill borrowed in the field at full height, full design storage, and slopes that reach the ground.
+    If none fits, the type that stores the most (then needs the least fill)."""
+    if WASCOB_TYPE != "auto":
+        b = design_basin(T, c, area_m2, P10, sed_rate, btype=WASCOB_TYPE)
+        b["type_why"] = "set by WASCOB_TYPE"
+        return b
+    tried = []
+    for bt in WASCOB_TYPE_ORDER:
+        b = design_basin(T, c, area_m2, P10, sed_rate, btype=bt)
+        probs = [f for f in b["flags"] if any(k in f for k in _FIT_PROBLEMS)]
+        if not probs:
+            b["type_why"] = ("fits" if not tried else
+                             "; ".join(f"{WASCOB_TYPES[x[0]]['label'].lower()} doesn't fit ({x[1]})" for x in tried))
+            return b
+        tried.append((bt, probs[0]))
+        b["_score"] = (min(b["storage"] / max(b["V_req"], 1e-9), 1.0), -b["fill_m3"])
+        tried[-1] = (bt, probs[0], b)
+    best = max(tried, key=lambda x: x[2]["_score"])[2]
+    best["type_why"] = "no type fits fully; this one stores the most"
+    return best
+
+
 def wascob_series(T, sysd, P10):
     """Place and design WASCOBs along a flow system, downstream first."""
     cell = T["cell"]
@@ -1262,7 +1443,7 @@ def wascob_series(T, sysd, P10):
         if covered[c]:
             continue
         c = pick_site(T, z0full, c, cand & ~covered, H_top)
-        b = design_basin(T, c, acc[c], P10, sed_rate,
+        b = design_basin(T, c, acc[c], P10, sed_rate, btype=WASCOB_TYPE_ORDER[0] if WASCOB_TYPE == "auto" else WASCOB_TYPE,
                          H_cap=WASCOB_TARGET_FILL_FT / M_TO_FT / (1 + SETTLEMENT) - WASCOB_FREEBOARD_FT / M_TO_FT)
         b["parent"] = par
         k = len(basins)
@@ -1294,7 +1475,7 @@ def wascob_series(T, sysd, P10):
         cells.remove(min(weak, key=lambda c: inc[c]))
     final = []
     for c in cells:
-        nb = design_basin(T, c, max(inc[c], cell * cell), P10, sed_rate)
+        nb = design_basin_typed(T, c, max(inc[c], cell * cell), P10, sed_rate)
         nb["parent"] = cells.index(down[c]) if down[c] in cells else -1
         nb["total_area_m2"] = acc[c]
         final.append(nb)
@@ -1755,6 +1936,10 @@ def main():
 
     print("Finding gullies and concentrated flow...")
     systems = flow_systems(T)
+    T["passes"] = planter_passes(field, T, systems, crs) if systems else None
+    if T["passes"]:
+        Pp = T["passes"]
+        print(f"Planter passes: {PLANTER_WIDTH_FT:g} ft, bearing {Pp['bearing']:.1f} deg, {Pp['how']}")
     wascob_dz = np.zeros(T["shape"])
     ww_dz = np.zeros(T["shape"])
     for s in systems:
@@ -1850,6 +2035,22 @@ def main():
     with open(out("bmp_plan.geojson"), "w") as f:
         json.dump({"type": "FeatureCollection", "features": feats}, f)
     outputs.append("bmp_plan.geojson")
+    if T.get("passes"):
+        P = T["passes"]
+        big = (P["tmax"] - P["tmin"]) + 400
+        pf = []
+        for k in range(P["n_passes"] + 1):
+            o = k * P["width"]
+            a = (P["x0"] + o * P["normal"][0] + (P["tmin"] - 200) * P["dir"][0],
+                 P["y0"] + o * P["normal"][1] + (P["tmin"] - 200) * P["dir"][1])
+            g = LineString([a, (a[0] + big * P["dir"][0], a[1] + big * P["dir"][1])]).intersection(field)
+            if not g.is_empty:
+                pf.append({"type": "Feature", "properties": {"boundary": k, "note": "field edge / AB line" if k == 0 else
+                                                             f"between pass {k} and {k + 1}"},
+                           "geometry": mapping(shp_transform(tf, g))})
+        with open(out("planter_passes.geojson"), "w") as f:
+            json.dump({"type": "FeatureCollection", "features": pf}, f)
+        outputs.append("planter_passes.geojson")
 
     # ---------- other BMP recommendations ----------
     sl = T["soil_loss"][T["field"]]
@@ -1904,18 +2105,22 @@ def main():
 
     # earthwork CSV
     with open(out("earthwork.csv"), "w") as f:
-        f.write("system,alternative,item,drainage_ac,height_ft,length_ft,top_elev_ft,storage_acft,fill_cy,cut_cy,"
-                "orifice_in,tile_in,top_width_ft,depth_ft,velocity_fps,notes\n")
+        f.write("system,alternative,item,basin_type,front_slope,back_slope,grass_ac,ridge_base_ft,planter_pass,"
+                "drainage_ac,height_ft,length_ft,"
+                "top_elev_ft,storage_acft,fill_cy,cut_cy,orifice_in,tile_in,top_width_ft,depth_ft,velocity_fps,notes\n")
         for s in systems:
             for bsn in s["B"]:
-                f.write(f"{s['id']},WASCOB,{bsn['id']},{bsn['area_m2'] / M2_PER_AC:.2f},{bsn['height_ft']:.2f},"
+                bt_ = WASCOB_TYPES[bsn["type"]]
+                f.write(f"{s['id']},WASCOB,{bsn['id']},{bt_['label']},{bt_['front']:g}:1,{bt_['back']:g}:1,"
+                        f"{bsn['grass_ac']:.2f},{bsn['base_ft']:.0f},{bsn['pass_pos'][0]},"
+                        f"{bsn['area_m2'] / M2_PER_AC:.2f},{bsn['height_ft']:.2f},"
                         f"{bsn['length_ft']:.0f},{bsn['top_c'] * M_TO_FT:.2f},{bsn['storage'] / M3_PER_ACFT:.3f},"
                         f"{bsn['fill_m3'] * M3_TO_CY:.0f},{bsn['cut_m3'] * M3_TO_CY:.0f},{bsn['orifice_in']},"
-                        f"{bsn['tile_in']},,,,\"{'; '.join(bsn['flags'])}\"\n")
+                        f"{bsn['tile_in']},{bt_['top_ft']:g},,,\"{'; '.join(bsn['flags'] + [x for x in [bsn.get('type_why', '')] if x not in ('', 'fits')])}\"\n")
             for r in s["W"]["reaches"]:
-                f.write(f"{s['id']},waterway,reach {r['seg'] + 1}:{r['sta0']:.0f}-{r['sta1']:.0f} ft,{r['area_ac']:.2f},,"
+                f.write(f"{s['id']},waterway,reach {r['seg'] + 1}:{r['sta0']:.0f}-{r['sta1']:.0f} ft,,,,,,,{r['area_ac']:.2f},,"
                         f"{r['sta1'] - r['sta0']:.0f},,,,,,,{r['T']:.0f},{r['D']:.2f},{r['V']:.2f},\"{r['flag']}\"\n")
-            f.write(f"{s['id']},waterway,total,,,{s['W']['length_ft']:.0f},,,{s['W']['fill_m3'] * M3_TO_CY:.0f},"
+            f.write(f"{s['id']},waterway,total,,,,,,,,,{s['W']['length_ft']:.0f},,,{s['W']['fill_m3'] * M3_TO_CY:.0f},"
                     f"{s['W']['cut_m3'] * M3_TO_CY:.0f},,,,,,\n")
     outputs.append("earthwork.csv")
     ww_sec = [(s, sec) for s in systems for sec in waterway_sections(T, s)]
@@ -1941,6 +2146,8 @@ def main():
         terrain_page(pdf, T, CTX, systems)
         erosion_page(pdf, R, T, CTX)
         plan_page(pdf, T, CTX, systems)
+        if T.get("passes") and any(s_["B"] for s_ in systems):
+            pass_page(pdf, T, CTX, systems)
         for s in systems:
             if s["B"]:
                 wascob_3d_page(pdf, T, s, wascob_dz)
@@ -2208,6 +2415,75 @@ def erosion_page(pdf, R, T, CTX):
     plt.close(fig)
 
 
+def pass_page(pdf, T, CTX, systems):
+    """Planter pass map: every pass, every WASCOB ridge (centerline and footprint) on them."""
+    P = T["passes"]
+    W = P["width"]
+    fig = page("Planter Passes and WASCOB Ridges",
+               f"{PLANTER_WIDTH_FT:g} ft passes, bearing {P['bearing']:.1f} deg ({P['how']}). The outer edge of pass 1 is "
+               "the field edge (heavy line). Each ridge runs with the passes, its centerline (orange) on a pass center "
+               "(the planter straddles the ridge) or on a pass boundary (half a pass on the front slope, the next on "
+               "the back slope). Brown = ridge footprint, front to back toe.")
+    ax = mapax(fig, [0.06, 0.40, 0.88, 0.475], CTX, alpha=0.55)
+    field = CTX["field"]
+    big = max(P["tmax"] - P["tmin"], 1) + 400
+    for k in range(0, P["n_passes"] + 1):
+        o = k * W
+        a = (P["x0"] + o * P["normal"][0] + (P["tmin"] - 200) * P["dir"][0],
+             P["y0"] + o * P["normal"][1] + (P["tmin"] - 200) * P["dir"][1])
+        b = (a[0] + big * P["dir"][0], a[1] + big * P["dir"][1])
+        seg = LineString([a, b]).intersection(field)
+        for g in (seg.geoms if hasattr(seg, "geoms") else [seg]):
+            if not g.is_empty and g.length > 0:
+                ax.plot(*g.xy, color="#191919" if k == 0 else "#ffffff", lw=1.8 if k == 0 else 0.5, alpha=0.95, zorder=4)
+        if k < P["n_passes"] and k % (1 if P["n_passes"] <= 40 else 5) == 0:
+            mid = LineString([(a[0] + W / 2 * P["normal"][0], a[1] + W / 2 * P["normal"][1]),
+                              (b[0] + W / 2 * P["normal"][0], b[1] + W / 2 * P["normal"][1])]).intersection(field)
+            if not mid.is_empty:
+                pt = (mid.geoms[0] if hasattr(mid, "geoms") else mid).interpolate(6)
+                ax.text(pt.x, pt.y, str(k + 1), fontsize=5, ha="center", va="center", color="#191919", zorder=6,
+                        bbox=dict(boxstyle="round,pad=0.1", facecolor="white", edgecolor="none", alpha=0.8))
+    ext = grid_ext(T)
+    rows = []
+    for s in systems:
+        for L in s["W"]["lines"]:
+            ax.plot(*L["line"].xy, color=GREEN, lw=1.0, ls="--", zorder=5)
+        for bsn in s["B"]:
+            fp = np.zeros(T["shape"], bool)
+            fp[bsn["rows"], bsn["cols"]] = bsn["footprint"]
+            ax.imshow(np.where(fp, 1.0, np.nan), extent=ext, origin="upper", cmap=ListedColormap(["#b08850"]),
+                      alpha=0.75, zorder=3, interpolation="nearest")
+            p0 = (bsn["x"] + bsn["tL"] * bsn["v"][0], bsn["y"] + bsn["tL"] * bsn["v"][1])
+            p1 = (bsn["x"] + bsn["tR"] * bsn["v"][0], bsn["y"] + bsn["tR"] * bsn["v"][1])
+            ax.plot([p0[0], p1[0]], [p0[1], p1[1]], color=ORANGE, lw=2.0, zorder=7, solid_capstyle="round")
+            ax.text(p1[0], p1[1], " " + bsn["id"], fontsize=6.5, fontweight="bold", zorder=8, va="center",
+                    bbox=dict(facecolor="white", edgecolor="none", alpha=0.75, pad=0.4))
+            pos, err = bsn["pass_pos"]
+            n_cov = bsn["base_ft"] / PLANTER_WIDTH_FT
+            rows.append([bsn["id"], WASCOB_TYPES[bsn["type"]]["label"], pos, f"{err:+.1f}", f"{bsn['base_ft']:.0f}",
+                         f"{n_cov:.1f}", f"{bsn['length_ft']:.0f}"])
+    legend(ax, [Line2D([0], [0], color="#191919", lw=1.8, label="Reference field edge (pass 1 outside)"),
+                Line2D([0], [0], color="#888888", lw=0.6, label=f"Pass boundary ({PLANTER_WIDTH_FT:g} ft)"),
+                Line2D([0], [0], color=ORANGE, lw=2, label="Ridge centerline"),
+                Patch(facecolor="#b08850", alpha=0.75, label="Ridge footprint"),
+                Line2D([0], [0], color=GREEN, lw=1, ls="--", label="Waterway (alternative)")])
+    hh = 0.022 * (len(rows) + 1.6)
+    tax = fig.add_axes([0.06, 0.37 - hh, 0.88, hh])
+    tax.axis("off")
+    table(tax, rows, ["Basin", "Type", "Centerline on", "Off by ft", "Base width ft", "Passes wide", "Length ft"],
+          [0, 0, 1, 1], [0.08, 0.14, 0.30, 0.1, 0.13, 0.12, 0.13], fs=7)
+    (alo, ala), (blo, bla) = P["ab"]
+    fig.text(0.06, 0.37 - hh - 0.03, "\n".join(textwrap.fill("• " + t_, 135, subsequent_indent="   ") for t_ in [
+        f"Guidance AB line (the reference field edge = outside of pass 1): A {ala:.7f}, {alo:.7f}  ->  "
+        f"B {bla:.7f}, {blo:.7f}. Shift {PLANTER_WIDTH_FT:g} ft per pass into the field. planter_passes.geojson has "
+        "every pass boundary.",
+        "Off by = how far the designed centerline is from its pass line (0 = exactly on it; small values come from the "
+        "1 m terrain grid). Base width = toe to toe across the ridge incl. settlement; Passes wide = base / planter width."]),
+        fontsize=6.8, va="top", color="#222222", linespacing=1.4)
+    pdf.savefig(fig, dpi=200)
+    plt.close(fig)
+
+
 def plan_page(pdf, T, CTX, systems):
     fig = page("Conservation Practice Plan",
                "Recommended practice for each flow system: orange = WASCOB embankments with their pools (blue), green = "
@@ -2293,8 +2569,9 @@ def wascob_3d_page(pdf, T, s, wascob_dz):
 def wascob_plan_page(pdf, T, s, wascob_dz, CTX):
     B = s["B"]
     fig = page(f"System {s['id']}: WASCOB Layout, Sections and Quantities",
-               f"{WASCOB_TOP_WIDTH_FT:g} ft top, {WASCOB_FRONT_SLOPE:g}:1 / {WASCOB_BACK_SLOPE:g}:1 slopes, "
-               f"{WASCOB_FREEBOARD_FT:g} ft freeboard, +{SETTLEMENT:.0%} for settlement. Stores the 10-yr 24-hr runoff "
+               "; ".join(f"{t['label']}: {t['top_ft']:g} ft top, {t['front']:g}:1 front / {t['back']:g}:1 back"
+                         for k, t in WASCOB_TYPES.items() if any(b_["type"] == k for b_ in B))
+               + f". {WASCOB_FREEBOARD_FT:g} ft freeboard, +{SETTLEMENT:.0%} for settlement. Stores the 10-yr 24-hr runoff "
                f"(CN {CURVE_NUMBER}) + {SEDIMENT_YEARS} yr of sediment; tile riser drains it in ~{DRAIN_HOURS} h.")
     rows, cols = s["win"]
     ext = [T["x0"] + cols.start * T["cell"], T["x0"] + cols.stop * T["cell"], T["y1"] - rows.stop * T["cell"],
@@ -2342,20 +2619,22 @@ def wascob_plan_page(pdf, T, s, wascob_dz, CTX):
     # table
     trows = []
     for bsn in B:
-        trows.append([bsn["id"], f"{bsn['area_m2'] / M2_PER_AC:.1f}", f"{bsn['V_req'] / M3_PER_ACFT:.2f} / {bsn['storage'] / M3_PER_ACFT:.2f}",
+        trows.append([bsn["id"], WASCOB_TYPES[bsn["type"]]["label"], f"{bsn['area_m2'] / M2_PER_AC:.1f}", f"{bsn['V_req'] / M3_PER_ACFT:.2f} / {bsn['storage'] / M3_PER_ACFT:.2f}",
                       f"{bsn['height_ft']:.1f}", f"{bsn['top_c'] * M_TO_FT:.1f}", f"{bsn['length_ft']:.0f}",
                       f"{bsn['fill_m3'] * M3_TO_CY:,.0f}", f"{bsn['cut_m3'] * M3_TO_CY:,.0f}" + (f" (+{bsn['import_m3'] * M3_TO_CY:,.0f})" if bsn["import_m3"] > 1 else ""),
                       f"{bsn['orifice_in']:g}", f"{bsn['tile_in']}"])
     tf_ = sum(b_["fill_m3"] for b_ in B) * M3_TO_CY
     tc_ = sum(b_["cut_m3"] for b_ in B) * M3_TO_CY
-    trows.append(["Total", f"{s['area_ac']:.1f}", "", "", "", f"{sum(b_['length_ft'] for b_ in B):,.0f}", f"{tf_:,.0f}", f"{tc_:,.0f}", "", ""])
+    trows.append(["Total", "", f"{s['area_ac']:.1f}", "", "", "", f"{sum(b_['length_ft'] for b_ in B):,.0f}", f"{tf_:,.0f}", f"{tc_:,.0f}", "", ""])
     hh = min(0.36, 0.022 * (len(trows) + 1.6))
     tax = fig.add_axes([0.04, 0.53 - hh, 0.92, hh])
     tax.axis("off")
-    table(tax, trows, ["Basin", "Drainage\nac", "Storage ac-ft\nneed / built", "Fill\nheight ft", "Top elev\nft (built)",
+    table(tax, trows, ["Basin", "Type", "Drainage\nac", "Storage ac-ft\nneed / built", "Fill\nheight ft", "Top elev\nft (built)",
                        "Length\nft", "Fill\ncy", "Cut cy\n(import)", "Orifice\nin", "Tile\nin"], [0, 0, 1, 1],
-          [0.08, 0.09, 0.14, 0.09, 0.11, 0.08, 0.1, 0.13, 0.09, 0.09], fs=6.8)
-    flags = [f"{b_['id']}: " + "; ".join(b_["flags"]) for b_ in B if b_["flags"]]
+          [0.06, 0.10, 0.07, 0.13, 0.08, 0.09, 0.07, 0.09, 0.11, 0.10, 0.10], fs=6.6)
+    flags = [f"{b_['id']} ({WASCOB_TYPES[b_['type']]['label'].lower()}" + (f", {b_['grass_ac']:.2f} ac grassed" if b_["grass_ac"] > 0.005 else "")
+             + f"): " + "; ".join(b_["flags"] + ([b_["type_why"]] if b_.get("type_why") not in (None, "", "fits") else []))
+             for b_ in B if b_["flags"] or b_.get("type_why") not in (None, "", "fits") or b_["grass_ac"] > 0.005]
     txt = [f"Recommended for system {s['id']}: {'YES' if s['choice'] == 'wascob' else 'no'} - {s['why']}.",
            f"Fill = compacted embankment incl. {SETTLEMENT:.0%} settlement; cut = borrow from the basin floor "
            f"(smooth dish up to {BORROW_DEPTH_FT:g}-{BORROW_MAX_DEPTH_FT:g} ft deep, edges at {BORROW_SIDE_SLOPE:g}:1; "
@@ -2492,7 +2771,8 @@ def earthwork_page(pdf, systems):
     rows = []
     for s in systems:
         if s["B"]:
-            rows.append([s["id"], "WASCOBs (638)" + (" *" if s["choice"] == "wascob" else ""), f"{len(s['B'])} basins",
+            rows.append([s["id"], "WASCOBs (638)" + (" *" if s["choice"] == "wascob" else ""), f"{len(s['B'])} basins\n" + "\n".join(f"{sum(1 for b_ in s['B'] if b_['type'] == k)} {WASCOB_TYPES[k]['label'].split()[0].lower()}"
+                                                     for k in WASCOB_TYPES if any(b_['type'] == k for b_ in s['B'])),
                          f"{sum(b_['fill_m3'] for b_ in s['B']) * M3_TO_CY:,.0f}", f"{sum(b_['cut_m3'] for b_ in s['B']) * M3_TO_CY:,.0f}",
                          f"{sum(b_['length_ft'] for b_ in s['B']):,.0f} ft of embankment",
                          textwrap.fill("; ".join(sorted({f for b_ in s["B"] for f in b_["flags"]})) or "OK", 40)])
