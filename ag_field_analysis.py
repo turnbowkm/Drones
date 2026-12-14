@@ -160,6 +160,7 @@ CONCENTRATED_MIN_AC = 5.0 # Flow paths draining this much get a practice even wi
 
 # ---- RAINFALL / RUNOFF ----
 RAIN_10YR_24HR_IN = None  # None = NOAA Atlas 14 for the field (automatic); or e.g. 4.6
+OFFLINE = os.environ.get("WASCOB_OFFLINE") == "1"   # True: no downloads (USGS lidar, NOAA rainfall)
 CURVE_NUMBER = 81         # Runoff curve number: row crop, hydrologic soil group B ~78, C ~85, D ~89
 RUNOFF_C = 0.40           # Rational-method runoff coefficient (waterway peak flow)
 
@@ -627,7 +628,7 @@ def rain_depths(lat, lon):
     if os.path.isfile(p):
         with open(p) as f:
             d = {int(k): v for k, v in json.load(f).items()}
-    else:
+    elif not OFFLINE:
         try:
             print("Downloading 10-year rainfall from NOAA Atlas 14...")
             txt = get_bytes(NOAA_PFDS.format(lat=lat, lon=lon), 60).decode("utf-8", "ignore")
@@ -727,7 +728,7 @@ def build_terrain(field, O, state, lat, lon):
         drone[~np.isfinite(drone)] = np.nan
 
     usgs, usgs_name = None, None
-    if USE_USGS_LIDAR:
+    if USE_USGS_LIDAR and not OFFLINE:
         bnd = (b[0], b[1], b[0] + nx * cell, b[3])
         xyz, info = usgs_ground(bnd, O["crs"], lat, lon)
         if xyz is None:
@@ -1254,7 +1255,9 @@ def tile_network(T, B):
             if n == c or not (fieldf[n] or has_z[n]):
                 break
             j = owner.get(n)
-            if j is not None and j != k:
+            # only to a riser lower than this one: tile drains downhill, and two basins whose water reaches each
+            # other's pools can't then point their tile at each other (a loop no outlet drains)
+            if j is not None and j != k and (risers[j]["ground"], j) < (r["ground"], k):
                 tgt = risers[j]["node"]
                 break
             c = n
@@ -1845,6 +1848,12 @@ def _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_ca
     up_rc = [(a, b_) for a, b_ in up_rc if 0 <= a < z0.shape[0] and 0 <= b_ < z0.shape[1]]
     dn_rc = [(k // w - r0, k % w - c0) for k in chain(T, c, int(80 / cell), False)[1:]]
     dn_rc = [(a, b_) for a, b_ in dn_rc if 0 <= a < z0.shape[0] and 0 <= b_ < z0.shape[1]]
+    # the ground whose water drains across the ridge line (not just through its center cell: on a flat valley
+    # floor water runs in parallel lines that join below it); water beyond it has gone over a divide
+    line_ = (np.abs(d) <= tw / 2 + 1.5 * cell) & (np.abs(t) <= 75.0)
+    seeds_l = np.zeros((h, w), bool)
+    seeds_l[rows, cols] = line_
+    held = ndi.binary_dilation(catchment(T["rec"], seeds_l.ravel()).reshape(h, w)[rows, cols], iterations=3)
     flags = []
 
     def surface(H, borrow=None):
@@ -1881,6 +1890,12 @@ def _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_ca
         pool = np.isin(lab, list(ids)) if ids else np.zeros_like(low)
         # It spills when that water reaches the flow path below the embankment (around an end of the ridge).
         spill = any(pool[a, b_] and fill_s[a, b_] <= 0 and d[a, b_] > 0 for a, b_ in dn_rc)
+        # ...or over a divide out of the basin's own drainage area (e.g. around an end of the ridge into another
+        # channel): that water isn't held, so it doesn't count as storage either
+        mine = held | ((d <= tw / 2) & (dist < reach + 10.0))
+        if (pool & ~mine).sum() > 4:
+            spill = True
+        pool = pool & mine
         # the water reaches the end of the drone terrain: it may spread (or spill) beyond what was flown
         off_map = bool((pool & ndi.binary_dilation(~has_z)).any())
         stor = float(np.sum((WL - des)[pool])) * cell * cell
@@ -1977,14 +1992,19 @@ def _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_ca
                      f"({S['toe_gap'] * M_TO_FT:.1f} ft short)")
     if area_m2 / M2_PER_AC > WASCOB_MAX_AC:
         flags.append(f"{area_m2 / M2_PER_AC:.0f} ac drains here (over {WASCOB_MAX_AC:.0f} ac)")
-    # outlet: orifice drains the pool in DRAIN_HOURS at average half head; tile carries the full-head flow
-    Hd = max(S["WL"] - zc, 0.05) * M_TO_FT
+    des_c = z0 + fill_c - borrow
+    # outlet: orifice drains the pool in DRAIN_HOURS at average half head; tile carries the full-head flow. The
+    # head is from the pool's lowest finished ground (where the water drains to and the riser goes), not the
+    # centerline: on a side slope that can be above the water level, which would give a huge orifice
+    wet_g = des_c[S["pool"]] if S["pool"].any() else np.array([zc])
+    wet_g = wet_g[np.isfinite(wet_g)]
+    z_low = float(np.min(wet_g)) if wet_g.size else zc
+    Hd = max(S["WL"] - min(z_low, zc), 0.15) * M_TO_FT
     q_avg = S["storage"] * FT3_PER_M3 / (DRAIN_HOURS * 3600)
     a_or = q_avg / (0.6 * math.sqrt(2 * 32.2 * Hd / 2))
     d_or = math.sqrt(4 * a_or / math.pi) * 12
     q_max = 0.6 * a_or * math.sqrt(2 * 32.2 * Hd)
     d_tile = (q_max * TILE_N / (0.463 * math.sqrt(TILE_GRADE))) ** 0.375 * 12
-    des_c = z0 + fill_c - borrow
     dz = des_c - z0full[rows, cols]
     return {"cell": int(c), "x": float(cx), "y": float(cy), "u": u, "v": v, "rows": rows, "cols": cols,
             "zc": zc, "WL": S["WL"], "top": S["top"], "top_c": zc + (S["top"] - zc) * (1 + SETTLEMENT),

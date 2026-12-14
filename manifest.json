@@ -15,13 +15,19 @@
   },
   "files": {
     "wascob_app.py": {
-      "checksum": "8fa21d18539cb8e655f3a9d303d8f9f0"
+      "checksum": "de610ba948c071de173e92275bff04bb"
     },
     "ag_field_analysis.py": {
-      "checksum": "ba44f6276908685eeab86b92dd86609b"
+      "checksum": "dddb5958cf4c49e4b452146ec3c4bd72"
     },
     "requirements.txt": {
-      "checksum": "a2e72bafa0ce178f4a70eca73c2e0358"
+      "checksum": "786a88fed9d229bdc7b1da4c28ec5c68"
+    },
+    "demo/Demo-Field-dtm.tif": {
+      "checksum": "4d5dbe29c874022e9b336a79f7cee6b0"
+    },
+    "demo/Demo-Field-orthophoto.tif": {
+      "checksum": "9148ec6b1a21e86f8d0dc9f90536da75"
     }
   }
 }

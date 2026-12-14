@@ -19,8 +19,12 @@ import json
 import math
 import os
 import pickle
+import re
+import shutil
 import sys
+import tempfile
 import time
+import zipfile
 
 import matplotlib
 
@@ -117,6 +121,126 @@ def load_field(folder, prefix, progress=None):
         pickle.dump(F, fh)
     F["out_dir"] = ag.OUT_DIR
     return F
+
+
+# ==========================================
+# UPLOADED FILES (a WebODM zip, or the orthophoto / DTM / DSM GeoTIFFs)
+# ==========================================
+def upload_root():
+    """A writable folder for uploaded fields: WASCOB_UPLOAD_DIR, else 'uploads' in the data folder, else temp."""
+    for d in (os.environ.get("WASCOB_UPLOAD_DIR"), os.path.join(ag.DOWNLOADS_DIR, "uploads"),
+              os.path.join(tempfile.gettempdir(), "wascob_uploads")):
+        if not d:
+            continue
+        try:
+            os.makedirs(d, exist_ok=True)
+            probe = os.path.join(d, ".write_test")
+            with open(probe, "w") as fh:
+                fh.write("ok")
+            os.remove(probe)
+            return d
+        except OSError:
+            continue
+    raise OSError("no writable folder for uploads (set WASCOB_UPLOAD_DIR)")
+
+
+def safe_prefix(name):
+    """A file prefix from an uploaded file's name: WebODM suffixes dropped, only safe characters kept."""
+    stem = os.path.splitext(os.path.basename(name))[0]
+    stem = re.sub(r"(?i)[-_ ]?(orthophoto|odm_orthophoto|dtm|dsm|all|assets|all[-_ ]assets)$", "", stem)
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", stem).strip("-._")
+    return stem or f"upload-{time.strftime('%Y%m%d-%H%M%S')}"
+
+
+def tif_kind(path, name):
+    """'ortho', 'dtm', 'dsm' or None (a colored picture of a DEM, or not a raster) for a GeoTIFF."""
+    low = name.lower()
+    if ag.is_elevation(path):
+        return "dsm" if "dsm" in low else "dtm"
+    try:
+        with ag.rasterio.open(path) as src:
+            bands = src.count
+    except Exception:                                           # noqa: BLE001
+        return None
+    if ("dtm" in low or "dsm" in low) and "ortho" not in low:
+        return None                                             # a colored DEM image: no heights in it
+    return "ortho" if bands >= 3 else None
+
+
+def take_uploads(files, folder, prefix):
+    """Put uploaded files in folder as {prefix}-orthophoto.tif / -dtm.tif / -dsm.tif. A zip is searched for
+    GeoTIFFs (WebODM 'All assets': odm_orthophoto/odm_orthophoto.tif, odm_dem/dtm.tif, dsm.tif). Returns
+    (kinds found, notes)."""
+    os.makedirs(folder, exist_ok=True)
+    found, notes = [], []
+    tmp = tempfile.mkdtemp(prefix="wascob_up_")
+    try:
+        cands = []                                              # (path, original name)
+        for f in files:
+            name, src = f["name"], f["datapath"]
+            if name.lower().endswith(".zip"):
+                try:
+                    with zipfile.ZipFile(src) as z:
+                        tifs = [m for m in z.infolist() if not m.is_dir()
+                                and m.filename.lower().endswith((".tif", ".tiff"))]
+                        if not tifs:
+                            notes.append(f"{name}: no GeoTIFF inside")
+                        for k, m in enumerate(tifs):
+                            # by its base name only (never the zip's own paths), so nothing lands outside tmp
+                            dst = os.path.join(tmp, f"{k}_{os.path.basename(m.filename)}")
+                            with z.open(m) as a, open(dst, "wb") as b:
+                                shutil.copyfileobj(a, b, 1 << 20)
+                            cands.append((dst, m.filename))
+                except zipfile.BadZipFile:
+                    notes.append(f"{name}: not a zip file")
+            elif name.lower().endswith((".tif", ".tiff")):
+                cands.append((src, name))
+            else:
+                notes.append(f"{name}: not a .zip or .tif (skipped)")
+        # the best file for each kind: WebODM's main products before 'original' / preview copies
+        best = {}
+        for path, name in cands:
+            k = tif_kind(path, name)
+            if k is None:
+                notes.append(f"{os.path.basename(name)}: not an orthophoto or an elevation GeoTIFF (skipped)")
+                continue
+            rank = (("original" in name.lower()) or ("preview" in name.lower()), len(name))
+            if k not in best or rank < best[k][0]:
+                best[k] = (rank, path)
+        for k, (_, path) in best.items():
+            dst = os.path.join(folder, f"{prefix}-{'orthophoto' if k == 'ortho' else k}.tif")
+            shutil.copyfile(path, dst)
+            found.append(k)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return found, notes
+
+
+def field_files(folder, prefix):
+    """Which of the inputs are present: (orthophoto ok, elevation ok, colored DEM picture found)."""
+    o = os.path.isfile(os.path.join(folder, f"{prefix}-orthophoto.tif"))
+    dems = [os.path.join(folder, f"{prefix}-{n}") for n in ("dtm.tif", "dsm.tif")]
+    real = any(os.path.isfile(p) and ag.is_elevation(p) for p in dems)
+    colored = any(os.path.isfile(p) for p in dems) and not real
+    return o, real, colored
+
+
+DEMO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo")
+DEMO_PREFIX = "Demo-Field"
+DEMO_RAIN_IN = 4.6          # 10-yr 24-hr rainfall for the made-up demo field (central Illinois)
+
+
+def is_demo(folder, prefix):
+    return prefix == DEMO_PREFIX and os.path.normcase(os.path.abspath(folder or ".")) == os.path.normcase(DEMO_DIR)
+
+
+UPLOAD_HELP = ("The WebODM 'All assets' zip, or the GeoTIFFs: the orthophoto and the terrain model (DTM) or "
+               "surface model (DSM). Pick several files at once if you like.")
+
+
+def upload_input(id_, label="Upload zip / tif"):
+    return ui.input_file(id_, None, accept=[".zip", ".tif", ".tiff"], multiple=True, button_label=label,
+                         placeholder="WebODM zip or GeoTIFFs")
 
 
 # ==========================================
@@ -1005,6 +1129,12 @@ app_ui = ui.page_sidebar(
                 ui.input_text("folder", "Data folder", ag.DOWNLOADS_DIR),
                 ui.input_text("prefix", "WebODM file prefix", ag.TASK_PREFIX),
                 ui.input_action_button("load", "Load field", icon=icon_svg("folder-open"), class_="btn-primary w-100"),
+                ui.div(ui.span("or upload a field", class_="hint"), class_="mt-3 mb-1"),
+                upload_input("upload"),
+                ui.div(UPLOAD_HELP, class_="hint", style="margin-top:-0.6rem"),
+                ui.input_action_button("demo", "Try the demo field", icon=icon_svg("seedling"),
+                                       class_="btn-outline-secondary w-100 mt-2"),
+                ui.div("A made-up field (no real place) to try the app without your own data.", class_="hint"),
                 ui.div(ui.output_text("edge_info"), class_="hint mt-2"),
                 icon=icon_svg("map"),
             ),
@@ -1342,16 +1472,120 @@ def server(input, output, session):
         return f"B{counter['n']}"
 
     # ---- load ----
-    @reactive.effect
-    @reactive.event(input.load, ignore_none=False)
-    def _load():
+    up_state = {"folder": None, "prefix": None}
+
+    def ask_for_files(folder, prefix, have_o, have_d, colored, notes=()):
+        """A dialog asking for the missing file(s), with an upload button."""
+        need = []
+        if not have_o:
+            need.append("the orthophoto GeoTIFF")
+        if not have_d:
+            need.append("the terrain (DTM) or surface (DSM) elevation GeoTIFF")
+        lines = [ui.p(f"No {' or '.join(need)} found" + (f" for '{prefix}' in {folder}." if folder else ".")),
+                 ui.p("The DTM/DSM there is a colored picture, not elevations: download the elevation GeoTIFF "
+                      "(WebODM: Download Assets > Terrain / Surface Model GeoTIFF).", class_="text-warning")
+                 if colored else None,
+                 ui.p("Select " + " and ".join(need) + ", or the WebODM 'All assets' zip:"),
+                 upload_input("upload_modal", "Select files"),
+                 ui.div(UPLOAD_HELP, class_="hint"),
+                 ui.hr(),
+                 ui.p("No data to hand? Try the app on a made-up field:"),
+                 ui.input_action_button("demo_modal", "Use the demo field", icon=icon_svg("seedling"),
+                                        class_="btn-outline-secondary")]
+        lines += [ui.div(n_, class_="hint text-warning") for n_ in notes]
+        ui.modal_show(ui.modal(*lines, title="Select the field files", easy_close=True,
+                               footer=ui.modal_button("Cancel")))
+
+    def load_from(folder, prefix):
+        have_o, have_d, colored = field_files(folder, prefix) if os.path.isdir(folder) else (False, False, False)
+        if not (have_o and have_d):
+            ask_for_files(folder, prefix, have_o, have_d, colored)
+            return
+        demo = is_demo(folder, prefix)
+        saved = (ag.USE_USGS_LIDAR, ag.OFFLINE, ag.RAIN_10YR_24HR_IN)
+        if demo:                                    # made-up place: nothing to download for it
+            ag.USE_USGS_LIDAR, ag.OFFLINE, ag.RAIN_10YR_24HR_IN = False, True, DEMO_RAIN_IN
         with ui.Progress(min=0, max=4) as prog:
-            prog.set(0, message="Loading the field...")
+            prog.set(0, message="Loading the demo field..." if demo else "Loading the field...")
             try:
-                F = load_field(input.folder().strip().strip('"'), input.prefix().strip(), prog)
+                F = load_field(folder, prefix, prog)
             except Exception as e:                                  # noqa: BLE001
                 ui.notification_show(f"Couldn't load the field: {e}", type="error", duration=12)
                 return
+            finally:
+                ag.USE_USGS_LIDAR, ag.OFFLINE, ag.RAIN_10YR_24HR_IN = saved
+        show_field(F)
+        if demo:
+            ui.notification_show("Demo field: made-up terrain and imagery, not a real place. Click a blue flow "
+                                 "path to place a WASCOB, or Auto-place.", duration=10)
+
+    def load_demo():
+        ui.modal_remove()
+        ui.update_text("folder", value=DEMO_DIR)
+        ui.update_text("prefix", value=DEMO_PREFIX)
+        load_from(DEMO_DIR, DEMO_PREFIX)
+
+    @reactive.effect
+    @reactive.event(input.demo)
+    def _demo():
+        load_demo()
+
+    @reactive.effect
+    @reactive.event(input.demo_modal)
+    def _demo_modal():
+        load_demo()
+
+    @reactive.effect
+    @reactive.event(input.load, ignore_none=False)
+    def _load():
+        load_from(input.folder().strip().strip('"'), input.prefix().strip())
+
+    def handle_upload(files):
+        if not files:
+            return
+        # files added one at a time (orthophoto now, DTM next) go to the same field
+        if up_state["folder"] is None or any(f["name"].lower().endswith(".zip") for f in files):
+            prefix = safe_prefix(next((f["name"] for f in files if f["name"].lower().endswith(".zip")),
+                                      files[0]["name"]))
+            try:
+                up_state.update(folder=os.path.join(upload_root(), prefix), prefix=prefix)
+            except OSError as e:
+                ui.notification_show(f"Couldn't save the upload: {e}", type="error", duration=12)
+                return
+        folder, prefix = up_state["folder"], up_state["prefix"]
+        with ui.Progress(min=0, max=1) as prog:
+            prog.set(0.3, message="Reading the uploaded files...")
+            try:
+                found, notes = take_uploads(files, folder, prefix)
+            except Exception as e:                                  # noqa: BLE001
+                ui.notification_show(f"Couldn't read the upload: {e}", type="error", duration=12)
+                return
+        have_o, have_d, colored = field_files(folder, prefix)
+        if found:
+            ui.notification_show("Got: " + ", ".join({"ortho": "orthophoto", "dtm": "terrain model (DTM)",
+                                                      "dsm": "surface model (DSM)"}[k] for k in found), duration=6)
+        if not (have_o and have_d):
+            ask_for_files(None, prefix, have_o, have_d, colored, notes)
+            return
+        ui.modal_remove()
+        for n_ in notes:
+            ui.notification_show(n_, type="warning", duration=8)
+        ui.update_text("folder", value=folder)
+        ui.update_text("prefix", value=prefix)
+        up_state.update(folder=None, prefix=None)               # the next upload starts a new field
+        load_from(folder, prefix)
+
+    @reactive.effect
+    @reactive.event(input.upload)
+    def _upload():
+        handle_upload(input.upload())
+
+    @reactive.effect
+    @reactive.event(input.upload_modal)
+    def _upload_modal():
+        handle_upload(input.upload_modal())
+
+    def show_field(F):
         T0 = F["T"]
         hs = ag.hillshade(T0["z"], T0["cell"])
         miss = np.all(np.abs(F["rgb"] - np.array([0.62, 0.64, 0.55])) < 1e-3, axis=2) | ~np.isfinite(T0["z"])
