@@ -331,6 +331,123 @@ def apply_costs(C):
     ag.COST_TILE_USD_FT = {k: v * C["tile_pct"] / 100 for k, v in TILE0.items()}
 
 
+# ---- grassed waterway (NRCS 412) ----
+RETARD = {"A": "A (very tall)", "B": "B (tall)", "C": "C (medium)", "D": "D (short)", "E": "E (very short)"}
+WW0 = {"v": ag.WW_PERMISSIBLE_V, "rs": ag.WW_RETARD_STABILITY, "rc": ag.WW_RETARD_CAPACITY, "fb": ag.WW_FREEBOARD_FT,
+       "tmin": ag.WW_MIN_TOP_FT, "tmax": ag.WW_MAX_TOP_FT, "start": ag.WW_START_AC, "c": ag.RUNOFF_C,
+       "sec": ag.WW_SECTION_EVERY_FT, "earth": ag.COST_WW_EARTH_USD_CY}
+
+
+def apply_ww(WP):
+    """Push the waterway settings into the design module's config."""
+    ag.WW_PERMISSIBLE_V = WP["v"]
+    ag.WW_RETARD_STABILITY, ag.WW_RETARD_CAPACITY = WP["rs"], WP["rc"]
+    ag.WW_FREEBOARD_FT = WP["fb"]
+    ag.WW_MIN_TOP_FT, ag.WW_MAX_TOP_FT = WP["tmin"], max(WP["tmax"], WP["tmin"])
+    ag.WW_START_AC = WP["start"]
+    ag.RUNOFF_C = WP["c"]
+    ag.WW_SECTION_EVERY_FT = WP["sec"]
+    ag.COST_WW_EARTH_USD_CY = WP["earth"]
+
+
+_ww_cache = {}
+
+
+def design_waterway(F, sid, lines, P, WP, C):
+    """Waterway design for flow system sid (only the lines listed; 0 = main stem), with costs, sections and the
+    window around it. Same design as the field report's waterway pages."""
+    sysd = next((q for q in F["systems"] if q["id"] == sid), None)
+    if sysd is None:
+        return None
+    key = (id(F["T"]), F.get("edge_ver", 0), sid, tuple(lines), json.dumps([P["shrink"], WP, C], sort_keys=True))
+    if key in _ww_cache:
+        return _ww_cache[key]
+    T = F["T"]
+    apply_params(P)
+    apply_ww(WP)
+    apply_costs(C)
+    W = ag.waterway(T, sysd, F["depths"], lines_only=set(lines))
+    s = dict(sysd, W=W, choice="waterway", why="the waterway laid out in the WASCOB Designer", cost_b=None,
+             B=[], berr="")
+    if W["reaches"]:
+        W["cost"] = ag.waterway_cost(W)
+        s["cost_w"] = W["cost"]["total"] + ag.COST_MOBILIZATION_USD
+        ii, jj = np.nonzero(W["dz"] != 0)
+        pd_ = int(15 / T["cell"])
+        h, w = T["shape"]
+        s["wwin"] = (slice(max(0, ii.min() - pd_), min(h, ii.max() + pd_ + 1)),
+                     slice(max(0, jj.min() - pd_), min(w, jj.max() + pd_ + 1)))
+        s["secs"] = ag.waterway_sections(T, s)
+    else:
+        W["cost"] = {"earthwork": 0.0, "seeding": 0.0, "total": 0.0}
+        s["cost_w"], s["wwin"], s["secs"] = 0.0, None, []
+    if len(_ww_cache) > 40:
+        _ww_cache.clear()
+    _ww_cache[key] = s
+    return s
+
+
+def ww_line_name(i):
+    return "Main" if i == 0 else f"Branch {i}"
+
+
+def write_ww_report(F, s, path, field_name=""):
+    """PDF of one waterway: plan, profile and reach table, then the cross sections (the field report's pages)."""
+    from matplotlib.backends.backend_pdf import PdfPages
+    T = F["T"]
+    fb = F["field"].bounds
+    pad = 0.04 * max(fb[2] - fb[0], fb[3] - fb[1])
+    CTX = {"rgb": F["rgb"], "rgb_ext": ag.grid_ext(T), "field": F["field"],
+           "ext": [fb[0] - pad, fb[2] + pad, fb[1] - pad, fb[3] + pad]}
+    with PdfPages(path) as pdf:
+        ag.waterway_page(pdf, T, s, CTX)
+        ag.waterway_sections_page(pdf, T, s)
+        for L in s["W"]["lines"][1:]:                       # profiles of the branches (the first page has the main)
+            fig = ag.page(f"System {s['id']}: Grassed Waterway Profile, {ww_line_name(L['seg'])}",
+                          (field_name + ". ") if field_name else "")
+            ax = fig.add_axes([0.10, 0.62, 0.84, 0.25])
+            ww_profile_axes(ax, L)
+            pdf.savefig(fig, dpi=200)
+            plt.close(fig)
+
+
+def ww_profile_axes(ax, L, ink="#191919"):
+    st = L["st"] * FT
+    ax.fill_between(st, L["bot"] * FT, (L["bot"] + L["D"]) * FT, color=ag.WATER_LIGHT, lw=0, label="Design depth")
+    ax.plot(st, L["thal"] * FT, color="#666666", lw=0.9, ls="--", label="Existing flow line")
+    ax.plot(st, L["edge"] * FT, color="#8a6d3b", lw=0.9, label="Ground at waterway edges")
+    ax.plot(st, L["bot"] * FT, color=ag.GREEN, lw=1.5, label="Waterway bottom")
+    ax.set_xlabel("Station, ft (upstream -> outlet)", fontsize=8)
+    ax.set_ylabel("Elevation, ft", fontsize=8)
+    ax.tick_params(labelsize=7)
+    ax.legend(fontsize=7, frameon=False, ncol=2)
+    for sp in ("top", "right"):
+        ax.spines[sp].set_visible(False)
+
+
+def ww_section_axes(ax, sec, title=True):
+    o, ex_, de_ = sec["off_ft"], sec["ex_ft"], sec["de_ft"]
+    ax.fill_between(o, ex_, de_, where=de_ > ex_, color="#b08850", alpha=0.85, lw=0, label="Fill")
+    ax.fill_between(o, de_, ex_, where=de_ < ex_, color="#f18a59", alpha=0.7, lw=0, label="Cut")
+    if sec.get("wl_ft") is not None:
+        wl = sec["wl_ft"]
+        ax.fill_between(o, de_, wl, where=(de_ < wl) & (np.abs(o) <= sec["T_ft"] / 2), color=ag.WATER_LIGHT, lw=0,
+                        label="Design flow (tall grass)")
+    ax.plot(o, ex_, color="#666666", lw=0.9, ls="--", label="Existing")
+    ax.plot(o, de_, color="#191919", lw=1.3, label="Design")
+    for x_ in (-sec["T_ft"] / 2, sec["T_ft"] / 2):
+        ax.axvline(x_, color=ag.GREEN, lw=0.7, ls=":")
+    lo = np.nanmin(np.concatenate([ex_, de_]))
+    hi = np.nanmax(np.concatenate([ex_, de_]))
+    ax.set_ylim(lo - 0.5, max(hi + 0.5, lo + 3))
+    if title:
+        ax.set_title(f"{ww_line_name(sec['seg'])}, sta {sec['sta_ft']:,.0f} ft: top width {sec['T_ft']:.0f} ft, "
+                     f"depth {sec['D_ft']:.1f} ft, bottom {sec['bot_ft']:.1f} ft", fontsize=9)
+    ax.set_xlabel("Offset ft, looking downstream (left - / right +)", fontsize=8)
+    ax.set_ylabel("Elev ft", fontsize=8)
+    ax.tick_params(labelsize=7)
+
+
 def apply_params(P):
     """Push the sidebar settings into the design module's config."""
     ag.WASCOB_FREEBOARD_FT = P["freeboard"]
@@ -1158,6 +1275,64 @@ HINT_EDGE = ("Drag the pink handle in the middle to shift the whole edge. Drag t
 HINT_REDRAW = ("Click the corners of the field in order (at least 3). Click the first corner (filled) to close the "
                "outline, then press Apply edge.")
 
+WW_PANEL = ui.div(
+    ui.layout_column_wrap(
+        ui.value_box(ui.span(icon_svg("ruler-horizontal", height="0.95em"), " Length"), ui.output_text("ww_vb_len"),
+                     ui.output_text("ww_vb_len_sub")),
+        ui.value_box(ui.span(icon_svg("arrows-left-right", height="0.95em"), " Top width"), ui.output_text("ww_vb_top"),
+                     ui.output_text("ww_vb_top_sub")),
+        ui.value_box(ui.span(icon_svg("trowel", height="0.95em"), " Cut / fill"), ui.output_text("ww_vb_fc"),
+                     "cubic yards"),
+        ui.value_box(ui.span(icon_svg("scale-balanced", height="0.95em"), " Earthwork"), ui.output_text("ww_vb_bal"),
+                     ui.output_text("ww_vb_bal_sub")),
+        ui.value_box(ui.span(icon_svg("triangle-exclamation", height="0.95em"), " Checks"), ui.output_text("ww_vb_chk"),
+                     "reaches to review"),
+        ui.value_box(ui.span(icon_svg("dollar-sign", height="0.95em"), " Est. cost"), ui.output_text("ww_vb_cost"),
+                     ui.output_text("ww_vb_cost_sub")),
+        width="170px", fill=False, heights_equal="row",
+    ),
+    ui.layout_columns(
+        ui.card(
+            ui.card_header(ui.div(
+                ui.span("Flow system"),
+                ui.div(ui.input_select("ww_sys", None, [], width="190px"), style="margin-bottom:-1rem"),
+                ui.div(ui.input_checkbox_group("ww_lines", None, [], inline=True), style="margin-bottom:-1rem"),
+                class_="toolbar")),
+            ui.card_body(ui.output_plot("ww_plan", height="640px"), padding=0),
+            ui.card_footer(ui.div("Blue lines are the flow paths; the waterway follows the ones ticked above from "
+                                  "where enough drains to them. Red = cut, blue = fill, numbers = stations (ft from "
+                                  "the upstream end). The highlighted line is the cross section shown on the right.",
+                                  class_="hint")),
+        ),
+        ui.card(
+            ui.card_header("Design"),
+            ui.navset_underline(
+                ui.nav_panel("Cross section",
+                             ui.div(ui.input_select("ww_sta", None, [], width="100%"), class_="mt-2"),
+                             ui.output_plot("ww_xsec", height="330px"),
+                             ui.output_ui("ww_sec_info")),
+                ui.nav_panel("Profile", ui.output_plot("ww_profile", height="470px")),
+                ui.nav_panel("Summary", ui.output_ui("ww_info")),
+            ),
+        ),
+        col_widths={"sm": (12, 12), "lg": (7, 5)},
+    ),
+    ui.card(
+        ui.card_header(ui.div(
+            ui.span("Reaches"), ui.div(class_="spacer"),
+            ui.download_button("dl_ww_pdf", "PDF", icon=icon_svg("file-pdf"), class_="btn-sm btn-primary"),
+            ui.download_button("dl_ww_sec", "Sections (.csv)", icon=icon_svg("file-export"), class_="btn-sm btn-light"),
+            ui.download_button("dl_ww_reach", "Reaches (.csv)", icon=icon_svg("file-export"),
+                               class_="btn-sm btn-light"),
+            ui.download_button("dl_ww_geojson", "Centerline (.geojson)", icon=icon_svg("file-export"),
+                               class_="btn-sm btn-light"),
+            ui.download_button("dl_ww_xml", "LandXML surface", icon=icon_svg("truck-moving"),
+                               class_="btn-sm btn-light"),
+            class_="toolbar")),
+        ui.div(ui.output_ui("ww_table"), style="overflow-x:auto"),
+    ),
+)
+
 app_ui = ui.page_sidebar(
     ui.sidebar(
         ui.accordion(
@@ -1205,6 +1380,38 @@ app_ui = ui.page_sidebar(
                         tip="Share of the eroded soil (RUSLE) that reaches the basin."),
                     col_widths=(6, 6), gap="0.5rem"),
                 icon=icon_svg("sliders"),
+            ),
+            ui.accordion_panel(
+                "Waterway design",
+                ui.layout_columns(
+                    num("ww_v", "Max velocity ft/s", WW0["v"], 0.5, 1, 8,
+                        tip="Permissible velocity in short grass (NRCS 412): about 5 ft/s for a good sod on "
+                            "erosion-resistant soil, 4 on easily eroded soil, 3 where the grass is slow to start."),
+                    num("ww_fb", "Freeboard ft", WW0["fb"], 0.1, 0,
+                        tip="Depth added above the design flow depth in tall grass."),
+                    col_widths=(6, 6), gap="0.5rem"),
+                ui.layout_columns(
+                    ui.input_select("ww_rs", "Retardance, velocity", RETARD, selected=WW0["rs"]),
+                    ui.input_select("ww_rc", "Retardance, depth", RETARD, selected=WW0["rc"]),
+                    col_widths=(6, 6), gap="0.5rem"),
+                ui.layout_columns(
+                    num("ww_tmin", "Min top width ft", WW0["tmin"], 1, 4),
+                    num("ww_tmax", "Max top width ft", WW0["tmax"], 5, 10),
+                    col_widths=(6, 6), gap="0.5rem"),
+                ui.layout_columns(
+                    num("ww_start", "Starts at acres", WW0["start"], 0.5, 0.5,
+                        tip="The waterway starts where this much drains to the flow path."),
+                    num("ww_c", "Runoff C", WW0["c"], 0.05, 0.05, 1,
+                        tip="Rational-method runoff coefficient for the 10-year peak flow. Row crop: 0.3-0.5."),
+                    col_widths=(6, 6), gap="0.5rem"),
+                ui.layout_columns(
+                    num("ww_sec", "Sections every ft", WW0["sec"], 25, 25),
+                    num("c_ww", "Shaping $/cy", WW0["earth"], 0.25, 0, tip="Waterway shaping, per cy of cut."),
+                    col_widths=(6, 6), gap="0.5rem"),
+                ui.div("Velocity is checked in short grass, depth in tall grass. Manning n comes from the retardance "
+                       "class and V x R (USDA Ag. Handbook 667). Seeding uses the Costs panel's $/ac.",
+                       class_="hint"),
+                icon=icon_svg("water"),
             ),
             ui.accordion_panel(
                 "Costs",
@@ -1276,8 +1483,10 @@ app_ui = ui.page_sidebar(
         width=330,
     ),
     ui.tags.head(ui.tags.style(CSS), ui.tags.script(EDGE_DRAG_JS), ui.tags.script(
-        "$(document).on('shiny:inputchanged', function(e){ if (e.name === 'main_view') "
+        "$(document).on('shiny:inputchanged', function(e){ if (e.name === 'main_view' || e.name === 'practice') "
         "setTimeout(function(){ window.dispatchEvent(new Event('resize')); }, 150); });")),
+    ui.navset_underline(
+    ui.nav_panel(ui.span(icon_svg("layer-group", height="0.9em"), " WASCOBs"),
     ui.layout_column_wrap(
         ui.value_box(ui.span(icon_svg("layer-group", height="0.95em"), " WASCOBs"), ui.output_text("vb_n"), ui.output_text("vb_n_sub")),
         ui.value_box(ui.span(icon_svg("ruler-horizontal", height="0.95em"), " Ridge"), ui.output_text("vb_len"), "total length"),
@@ -1370,6 +1579,9 @@ app_ui = ui.page_sidebar(
                                                  class_="btn-sm btn-light"), class_="toolbar")),
         ui.div(ui.output_ui("table"), style="overflow-x:auto"),
     ),
+    value="wascob"),
+    ui.nav_panel(ui.span(icon_svg("water", height="0.9em"), " Grassed waterway"), WW_PANEL, value="waterway"),
+    id="practice"),
     title=ui.div(ui.span("WASCOB Designer"), ui.output_ui("field_badge", inline=True),
                  ui.div(ui.tooltip(ui.input_dark_mode(id="theme", mode="light"), "Light / dark theme"),
                         class_="theme-toggle"),
@@ -2884,5 +3096,406 @@ def server(input, output, session):
             s += " (photo edge)"
         return s
 
+
+    # ==========================================
+    # GRASSED WATERWAY TAB
+    # ==========================================
+    def ww_params():
+        WP = {"v": input.ww_v(), "rs": input.ww_rs(), "rc": input.ww_rc(), "fb": input.ww_fb(),
+              "tmin": input.ww_tmin(), "tmax": input.ww_tmax(), "start": input.ww_start(), "c": input.ww_c(),
+              "sec": input.ww_sec(), "earth": input.c_ww()}
+        return {k: (WW0[k] if v is None or v == "" else v) for k, v in WP.items()}
+
+    @reactive.effect
+    def _ww_sys_choices():
+        field_key.get()
+        F = FIELD.get()
+        if F is None:
+            ui.update_select("ww_sys", choices=[])
+            return
+        S = sorted(F["systems"], key=lambda q: -q["area_ac"])
+        ch = {q["id"]: f"{q['id']}: {q['area_ac']:.0f} ac" + (" (gully)" if q.get("gully") else "") for q in S}
+        ui.update_select("ww_sys", choices=ch, selected=S[0]["id"] if S else None)
+
+    @reactive.effect
+    def _ww_line_choices():
+        F = FIELD.get()
+        sid = input.ww_sys()
+        sysd = next((q for q in F["systems"] if q["id"] == sid), None) if F is not None else None
+        if sysd is None:
+            ui.update_checkbox_group("ww_lines", choices=[], selected=[])
+            return
+        ch = {str(i): ww_line_name(i) for i in range(len(sysd["segs"]))}
+        ui.update_checkbox_group("ww_lines", choices=ch, selected=list(ch))
+
+    @reactive.calc
+    def ww():
+        F = FIELD.get()
+        sid = input.ww_sys()
+        if F is None or not sid:
+            return None
+        try:
+            P = params()
+        except ValueError:
+            return None
+        lines = sorted(int(x) for x in (input.ww_lines() or ()))
+        if not lines:
+            return None
+        with ui.Progress() as pg:
+            pg.set(0.4, message="Designing the waterway...")
+            return design_waterway(F, sid, lines, P, ww_params(), cost_params())
+
+    def ww_W():
+        s_ = ww()
+        return s_["W"] if s_ is not None and s_["W"]["reaches"] else None
+
+    def ww_flagged(W):
+        return [r for r in W["reaches"] if r["flag"]]
+
+    @render.text
+    def ww_vb_len():
+        W = ww_W()
+        return f"{W['length_ft']:,.0f} ft" if W else "0"
+
+    @render.text
+    def ww_vb_len_sub():
+        W = ww_W()
+        if not W:
+            return "none designed" if ww() is not None else "pick a flow system"
+        return f"{len(W['lines'])} line" + ("s" if len(W["lines"]) > 1 else "") + f", {W['area_ac']:.2f} ac seeded"
+
+    @render.text
+    def ww_vb_top():
+        W = ww_W()
+        if not W:
+            return "-"
+        t = [r["T"] for r in W["reaches"]]
+        return f"{min(t):.0f}-{max(t):.0f} ft" if max(t) > min(t) else f"{t[0]:.0f} ft"
+
+    @render.text
+    def ww_vb_top_sub():
+        W = ww_W()
+        return f"depth up to {max(r['D'] for r in W['reaches']):.1f} ft" if W else ""
+
+    @render.text
+    def ww_vb_fc():
+        W = ww_W()
+        return f"{W['cut_m3'] * ag.M3_TO_CY:,.0f} / {W['fill_m3'] * ag.M3_TO_CY:,.0f}" if W else "0 / 0"
+
+    @render.text
+    def ww_vb_bal():
+        W = ww_W()
+        if not W:
+            return "-"
+        return "Balanced" if not any("balance the earthwork" in f for f in W["flags"]) else "Short of room"
+
+    @render.text
+    def ww_vb_bal_sub():
+        W = ww_W()
+        if not W:
+            return ""
+        t = W["spread"]["t_ft"]
+        if abs(t) < 0.005:
+            return "no haul-in"
+        return f"{'spread' if t > 0 else 'borrow'} {abs(t):.2f} ft, {W['spread']['width_ft']:.0f} ft band"
+
+    @render.text
+    def ww_vb_chk():
+        W = ww_W()
+        return str(len(ww_flagged(W)) + sum(1 for f in W["flags"] if "balance" in f)) if W else "0"
+
+    @render.text
+    def ww_vb_cost():
+        s_ = ww()
+        return ag.usd(s_["cost_w"]) if s_ is not None and s_["W"]["reaches"] else "$0"
+
+    @render.text
+    def ww_vb_cost_sub():
+        return f"incl. {ag.usd(cost_params()['mob'])} mobilization" if ww_W() else "installed"
+
+    @reactive.effect
+    def _ww_sta_choices():
+        s_ = ww()
+        secs = s_["secs"] if s_ is not None else []
+        for sec in secs:
+            sec["seg"] = s_["W"]["lines"][sec["line"]]["seg"]
+        ch = {str(k): f"{ww_line_name(sec['seg'])}, sta {sec['sta_ft']:,.0f} ft" for k, sec in enumerate(secs)}
+        with reactive.isolate():
+            cur = input.ww_sta()
+        ui.update_select("ww_sta", choices=ch, selected=cur if cur in ch else (next(iter(ch)) if ch else None))
+
+    def ww_sec_sel():
+        s_ = ww()
+        if s_ is None or not s_["secs"]:
+            return None
+        try:
+            k = int(input.ww_sta())
+        except (TypeError, ValueError):
+            k = 0
+        if k >= len(s_["secs"]):
+            return None
+        sec = dict(s_["secs"][k])
+        L = s_["W"]["lines"][sec["line"]]
+        sec["seg"] = L["seg"]
+        r = next((r_ for r_ in s_["W"]["reaches"] if r_["seg"] == L["seg"] and r_["sta0"] <= sec["sta_ft"] <= r_["sta1"]
+                  + 1e-6), None)
+        sec["reach"] = r
+        sec["wl_ft"] = sec["bot_ft"] + r["Dc"] if r else None
+        return sec
+
+    def empty_fig(msg, size=(6, 4)):
+        fig, ax = plt.subplots(figsize=size)
+        ax.set_axis_off()
+        ax.text(0.5, 0.5, msg, ha="center", va="center", transform=ax.transAxes)
+        return style_fig(fig, pal())
+
+    @render.plot(alt="Plan view of the grassed waterway")
+    def ww_plan():
+        F = FIELD.get()
+        if F is None:
+            return empty_fig("Load a field first")
+        s_ = ww()
+        T = F["T"]
+        fig, ax = plt.subplots(figsize=(8, 8))
+        fig.subplots_adjust(left=0.01, right=0.99, top=0.99, bottom=0.01)
+        ext = ag.grid_ext(T)
+        ax.imshow(F["rgb"], extent=ext, origin="upper", alpha=0.8, interpolation="bilinear")
+        fx, fy = F["field"].exterior.xy if hasattr(F["field"], "exterior") else ([], [])
+        ax.plot(fx, fy, color="white", lw=1.2)
+        sysd = next((q for q in F["systems"] if q["id"] == input.ww_sys()), None)
+        if sysd is not None:
+            for seg in sysd["segs"]:
+                x, y = ag.cell_xy(T, seg)
+                ax.plot(x, y, color="#257de0", lw=1.0, alpha=0.9)
+        view = None
+        if s_ is not None and s_["W"]["reaches"]:
+            W = s_["W"]
+            rows, cols = s_["wwin"]
+            dzw = W["dz"][rows, cols] * FT
+            lim = max(0.5, float(np.nanpercentile(np.abs(dzw[dzw != 0]), 98)) if (dzw != 0).any() else 1)
+            wext = [T["x0"] + cols.start * T["cell"], T["x0"] + cols.stop * T["cell"],
+                    T["y1"] - rows.stop * T["cell"], T["y1"] - rows.start * T["cell"]]
+            ax.imshow(np.where(dzw != 0, dzw, np.nan), extent=wext, origin="upper", cmap=ag.CUTFILL,
+                      norm=ag.TwoSlopeNorm(0, -lim, lim), interpolation="nearest", zorder=3)
+            bad = {(r["seg"], round(r["sta0"])) for r in ww_flagged(W)}
+            for L in W["lines"]:
+                ln, st = L["line"], L["st"]
+                xy = np.array(ln.coords)
+                ax.plot(xy[:, 0], xy[:, 1], color="#1f3b2f", lw=1.1, zorder=4)
+                for r in W["reaches"]:
+                    if r["seg"] == L["seg"] and (r["seg"], round(r["sta0"])) in bad:
+                        m = (st * FT >= r["sta0"]) & (st * FT <= r["sta1"] + 1e-6)
+                        ax.plot(xy[m, 0], xy[m, 1], color="#d62828", lw=3, zorder=5, solid_capstyle="round")
+                step = 200 if st[-1] * FT > 600 else 100
+                for sft in np.arange(0, st[-1] * FT + 1, step):
+                    pnt = ln.interpolate(sft / FT)
+                    ax.plot(pnt.x, pnt.y, "o", ms=2.5, color="#1f3b2f", zorder=6)
+                    ax.annotate(f"{sft:,.0f}", (pnt.x, pnt.y), xytext=(4, 3), textcoords="offset points", fontsize=7,
+                                color="white", zorder=7,
+                                bbox=dict(boxstyle="round,pad=0.15", fc="#1f3b2f", ec="none", alpha=0.75))
+            sec = ww_sec_sel()
+            if sec is not None:
+                L = W["lines"][sec["line"]]
+                sm = sec["sta_ft"] / FT
+                p0, p1 = L["line"].interpolate(max(sm - 2, 0)), L["line"].interpolate(min(sm + 2, L["st"][-1]))
+                tx, ty = p1.x - p0.x, p1.y - p0.y
+                nn = math.hypot(tx, ty) or 1
+                nx_, ny_ = ty / nn, -tx / nn
+                pc = L["line"].interpolate(sm)
+                hw = sec["off_ft"][-1] / FT
+                ax.plot([pc.x - hw * nx_, pc.x + hw * nx_], [pc.y - hw * ny_, pc.y + hw * ny_], color="#f2a600", lw=2.2,
+                        zorder=8)
+            r0, r1 = rows.start, rows.stop
+            c0, c1 = cols.start, cols.stop
+            pad = 40
+            view = [T["x0"] + c0 * T["cell"] - pad, T["x0"] + c1 * T["cell"] + pad,
+                    T["y1"] - r1 * T["cell"] - pad, T["y1"] - r0 * T["cell"] + pad]
+        elif s_ is not None:
+            ax.text(0.5, 0.04, f"No waterway: less than {ww_params()['start']:g} ac drains to these lines inside "
+                               "the field", transform=ax.transAxes, ha="center", color="white", fontsize=9,
+                    bbox=dict(fc="#1f3b2f", ec="none", alpha=0.8))
+        fb = F["field"].bounds
+        if view is None:
+            view = [fb[0] - 15, fb[2] + 15, fb[1] - 15, fb[3] + 15]
+        # keep the plot square on the ground
+        cx, cy = (view[0] + view[1]) / 2, (view[2] + view[3]) / 2
+        half = max(view[1] - view[0], view[3] - view[2]) / 2
+        ax.set_xlim(cx - half, cx + half)
+        ax.set_ylim(cy - half, cy + half)
+        ax.set_aspect("equal")
+        ax.set_axis_off()
+        return style_fig(fig, pal())
+
+    @render.plot(alt="Waterway cross section")
+    def ww_xsec():
+        sec = ww_sec_sel()
+        if sec is None:
+            return empty_fig("No waterway to show", (6, 3.4))
+        fig, ax = plt.subplots(figsize=(6, 3.4))
+        fig.subplots_adjust(left=0.12, right=0.97, top=0.88, bottom=0.30)
+        ww_section_axes(ax, sec)
+        ax.legend(fontsize=6.5, ncol=5, loc="upper center", bbox_to_anchor=(0.5, -0.2), frameon=False)
+        return style_fig(fig, pal())
+
+    @render.ui
+    def ww_sec_info():
+        sec = ww_sec_sel()
+        if sec is None:
+            return ui.div()
+        o, ex_, de_ = sec["off_ft"], sec["ex_ft"], sec["de_ft"]
+        trap = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
+        ok = np.isfinite(ex_) & np.isfinite(de_)
+        cut_a = float(trap(np.clip(ex_[ok] - de_[ok], 0, None), o[ok]))
+        fill_a = float(trap(np.clip(de_[ok] - ex_[ok], 0, None), o[ok]))
+        r = sec["reach"]
+        items = [("Top width", f"{sec['T_ft']:.0f} ft"), ("Design depth", f"{sec['D_ft']:.2f} ft"),
+                 ("Bottom elev.", f"{sec['bot_ft']:.2f} ft"), ("Cut / fill", f"{cut_a:.1f} / {fill_a:.1f} sq ft")]
+        if r:
+            items += [("Q10", f"{r['Q']:.0f} cfs"), ("Grade", f"{r['slope']:.2%}"),
+                      ("Velocity", f"{r['V']:.1f} ft/s (short grass)"),
+                      ("Flow depth", f"{r['Dc']:.2f} ft (tall grass) + {ww_params()['fb']:g} ft")]
+        return ui.tags.table(ui.tags.tbody(*[ui.tags.tr(ui.tags.td(k, class_="text-muted"), ui.tags.td(v))
+                                             for k, v in items]), class_="table table-sm mb-0 mt-1")
+
+    @render.plot(alt="Waterway profile")
+    def ww_profile():
+        W = ww_W()
+        if not W:
+            return empty_fig("No waterway to show", (6, 4.7))
+        Ls = W["lines"][:4]
+        fig, axs = plt.subplots(len(Ls), 1, figsize=(6, 4.7), squeeze=False)
+        fig.subplots_adjust(left=0.13, right=0.97, top=0.94, bottom=0.1, hspace=0.6)
+        for ax, L in zip(axs[:, 0], Ls):
+            ww_profile_axes(ax, L)
+            ax.set_title(ww_line_name(L["seg"]), fontsize=9)
+            if ax is not axs[0, 0]:
+                ax.get_legend().remove()
+        return style_fig(fig, pal())
+
+    @render.ui
+    def ww_info():
+        s_ = ww()
+        if s_ is None:
+            return ui.div("Pick a flow system.", class_="hint mt-2")
+        W = s_["W"]
+        if not W["reaches"]:
+            return ui.div(f"No waterway: less than {ww_params()['start']:g} ac drains to the ticked lines inside the "
+                          "field.", class_="hint mt-2")
+        WP = ww_params()
+        k = W["cost"]
+        t = W["spread"]["t_ft"]
+        bal = ("cut and fill balance on their own" if abs(t) < 0.005 else
+               f"the extra cut is spread up to {t:.2f} ft thick" if t > 0 else
+               f"the missing fill is borrowed up to {-t:.2f} ft deep")
+        P_ = [f"{s_['area_ac']:.0f} ac drains out of system {s_['id']}. Parabolic channel sized for the 10-year peak "
+              f"(rational method, C = {WP['c']:g}): the top width keeps the velocity under {WP['v']:g} ft/s in short "
+              f"grass (retardance {WP['rs']}); the depth carries the flow in tall grass (retardance {WP['rc']}) plus "
+              f"{WP['fb']:g} ft freeboard.",
+              f"Earthwork: cut {W['cut_m3'] * ag.M3_TO_CY:,.0f} cy, fill {W['fill_m3'] * ag.M3_TO_CY:,.0f} cy "
+              f"(cut = fill + {ag.SHRINK:.0%} shrink, no haul-in): {bal}"
+              + (f" in a {W['spread']['width_ft']:.0f} ft band each side, feathered at both edges." if abs(t) >= 0.005
+                 else "."),
+              f"Est. cost: shaping {ag.usd(k['earthwork'])}, seeding {ag.usd(k['seeding'])} "
+              f"({W['area_ac']:.2f} ac), mobilization {ag.usd(cost_params()['mob'])} = {ag.usd(s_['cost_w'])}. "
+              "The seeded area comes out of crop production.",
+              "Seed a sod-forming grass and keep it out of the rotation. A stone or tile outlet may be needed where it "
+              "leaves the field; long waterways with wet bottoms usually need tile under them."]
+        out_ = [ui.p(x, class_="small mb-2") for x in P_]
+        if W["flags"]:
+            out_.insert(0, ui.div(*[ui.div(icon_svg("triangle-exclamation"), " ", f) for f in W["flags"]],
+                                  class_="alert alert-warning py-1 px-2 small mt-2"))
+        return ui.div(*out_, class_="mt-2")
+
+    def ww_reach_rows():
+        W = ww_W()
+        if not W:
+            return []
+        return [{"Line": ww_line_name(r["seg"]), "Station ft": f"{r['sta0']:,.0f}-{r['sta1']:,.0f}",
+                 "Drainage ac": round(r["area_ac"], 1), "Q10 cfs": round(r["Q"], 1), "tc min": round(r["tc"], 0),
+                 "Grade %": round(r["slope"] * 100, 2), "Top width ft": round(r["T"]),
+                 "Depth ft": round(r["D"], 2), "Velocity ft/s": round(r["V"], 2),
+                 "n short": round(r["n_s"], 3), "n tall": round(r["n_c"], 3), "Check": r["flag"] or "OK"}
+                for r in W["reaches"]]
+
+    @render.ui
+    def ww_table():
+        rows = ww_reach_rows()
+        if not rows:
+            return ui.div("No waterway designed.", class_="hint p-2")
+        head = ui.tags.tr(*[ui.tags.th(k) for k in rows[0]])
+        body = [ui.tags.tr(*[ui.tags.td(str(v), class_=("text-danger" if k == "Check" and v != "OK" else None))
+                             for k, v in r.items()]) for r in rows]
+        return ui.tags.table(ui.tags.thead(head), ui.tags.tbody(*body), class_="table table-sm table-hover mb-0")
+
+    def ww_tag():
+        s_ = ww()
+        return f"{s_['id']}_" if s_ is not None else ""
+
+    @render.download(filename=lambda: f"waterway_{ww_tag()}{time.strftime('%Y%m%d_%H%M')}.pdf")
+    def dl_ww_pdf():
+        F, s_ = FIELD.get(), ww()
+        if F is None or s_ is None or not s_["W"]["reaches"]:
+            ui.notification_show("No waterway designed yet.", type="warning")
+            return
+        apply_costs(cost_params())
+        apply_ww(ww_params())
+        path = os.path.join(F["out_dir"], "wascob_app_waterway.pdf")
+        with ui.Progress() as pg:
+            pg.set(0.3, message="Drawing the waterway pages...")
+            write_ww_report(F, s_, path, field_name=input.prefix() or "")
+        with open(path, "rb") as fh:
+            yield fh.read()
+
+    @render.download(filename=lambda: f"waterway_{ww_tag()}sections.csv")
+    def dl_ww_sec():
+        s_ = ww()
+        yield "system,line,station_ft,offset_ft,existing_elev_ft,design_elev_ft,cut_fill_ft\n"
+        if s_ is None:
+            return
+        for sec in s_["secs"]:
+            nm = ww_line_name(s_["W"]["lines"][sec["line"]]["seg"])
+            lines_ = [f"{s_['id']},{nm},{sec['sta_ft']:.0f},{o:.1f},{e:.2f},{d_:.2f},{d_ - e:+.2f}\n"
+                      for o, e, d_ in zip(sec["off_ft"], sec["ex_ft"], sec["de_ft"]) if np.isfinite(e) and np.isfinite(d_)]
+            yield "".join(lines_)
+
+    @render.download(filename=lambda: f"waterway_{ww_tag()}reaches.csv")
+    def dl_ww_reach():
+        rows = ww_reach_rows()
+        if not rows:
+            yield "no waterway\n"
+            return
+        yield ",".join(rows[0]) + "\n"
+        for r in rows:
+            yield ",".join(f'"{v}"' if isinstance(v, str) and "," in v else str(v) for v in r.values()) + "\n"
+
+    @render.download(filename=lambda: f"waterway_{ww_tag()}centerline.geojson")
+    def dl_ww_geojson():
+        F, W = FIELD.get(), ww_W()
+        feats = []
+        if F is not None and W:
+            tf = Transformer.from_crs(F["crs"], "EPSG:4326", always_xy=True).transform
+            for L in W["lines"]:
+                xy = np.array(L["line"].coords)
+                lon, lat = tf(xy[:, 0], xy[:, 1])
+                feats.append({"type": "Feature", "properties": {
+                    "item": "grassed waterway centerline", "system": ww()["id"], "line": ww_line_name(L["seg"]),
+                    "length_ft": round(float(L["st"][-1]) * FT), "top_width_ft_max": round(float(L["T"].max()) * FT),
+                    "depth_ft_max": round(float(L["D"].max()) * FT, 2)},
+                    "geometry": {"type": "LineString", "coordinates": [[float(a), float(b)] for a, b in zip(lon, lat)]}})
+        yield json.dumps({"type": "FeatureCollection", "features": feats})
+
+    @render.download(filename=lambda: f"waterway_{ww_tag()}surface.xml")
+    def dl_ww_xml():
+        F, s_ = FIELD.get(), ww()
+        if F is None or s_ is None or not s_["W"]["reaches"]:
+            return
+        T = F["T"]
+        zf = ag.fill_nearest(T["z"])
+        pts, tris = ag.grid_tin(zf + s_["W"]["dz"], T["x0"], T["y1"], T["cell"], *s_["wwin"])
+        path = os.path.join(F["out_dir"], "wascob_app_waterway.xml")
+        ag.write_landxml(path, f"System {s_['id']} grassed waterway (app)", pts, tris,
+                         CRS.from_user_input(F["crs"]).to_epsg())
+        with open(path, "rb") as fh:
+            yield fh.read()
 
 app = App(app_ui, server)

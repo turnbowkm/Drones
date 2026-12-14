@@ -253,8 +253,10 @@ COST_MOBILIZATION_USD = 1500.0 # Equipment to the field and back, once per syste
 # ---- GRASSED WATERWAY (NRCS 412) ----
 WW_START_AC = 2.0         # Waterway starts where this much drains to the flow path
 WW_PERMISSIBLE_V = 5.0    # ft/s for a good sod on erosion-resistant soil (4.0 on easily eroded soil)
-WW_N_STABILITY = 0.035    # Manning n, short grass (velocity check)
-WW_N_CAPACITY = 0.060     # Manning n, tall grass (depth check)
+WW_RETARD_STABILITY = "D"  # Grass retardance class for the velocity check (short, just mowed / early spring)
+WW_RETARD_CAPACITY = "C"   # ...and for the depth check (tall grass): Manning n from the class and V x R
+                           # (Temple et al. 1987, USDA Ag. Handbook 667, as in NRCS EFH ch. 7 and IL ILSS02)
+WW_RETARD_CI = {"A": 10.0, "B": 7.643, "C": 5.601, "D": 4.436, "E": 2.876}   # retardance curve index
 WW_FREEBOARD_FT = 0.3
 WW_MIN_TOP_FT = 10
 WW_MAX_TOP_FT = 100
@@ -2238,12 +2240,35 @@ def parabola(T_ft, D_ft):
     return A, A / P
 
 
+def retardance_n(VR, cls):
+    """Manning n of a grass lining from its retardance class and V x R (ft2/s): Temple et al. (1987)."""
+    ci = WW_RETARD_CI[cls] if isinstance(cls, str) else float(cls)
+    lv = math.log(max(VR, 0.01))
+    return math.exp(ci * (0.0133 * lv * lv - 0.0954 * lv + 0.297) - 4.16)
+
+
+def flow_at(T_ft, D_ft, s, n_or_cls):
+    """Discharge (cfs) and Manning n of a parabolic channel at this depth; a retardance class sets n from V x R."""
+    A, R = parabola(T_ft, D_ft)
+    if not isinstance(n_or_cls, str):
+        return 1.486 / n_or_cls * A * R ** (2 / 3) * math.sqrt(s), float(n_or_cls)
+    n = 0.03
+    for _ in range(30):                                    # n depends on the velocity it gives
+        V = 1.486 / n * R ** (2 / 3) * math.sqrt(s)
+        n2 = retardance_n(V * R, n_or_cls)
+        if abs(n2 - n) < 1e-5:
+            break
+        n = 0.5 * (n + n2)
+    return 1.486 / n * A * R ** (2 / 3) * math.sqrt(s), n
+
+
 def depth_for(Q, T_ft, n, s):
+    """Flow depth (ft) carrying Q in a parabolic channel T_ft wide at the top; n is a Manning n or a
+    retardance class."""
     lo, hi = 0.01, 15.0
     for _ in range(50):
         mid = (lo + hi) / 2
-        A, R = parabola(T_ft, mid)
-        if 1.486 / n * A * R ** (2 / 3) * math.sqrt(s) >= Q:
+        if flow_at(T_ft, mid, s, n)[0] >= Q:
             hi = mid
         else:
             lo = mid
@@ -2251,17 +2276,27 @@ def depth_for(Q, T_ft, n, s):
 
 
 def size_waterway(Q, s):
+    """Top width (narrowest that keeps the velocity under the limit in short grass), design depth (tall grass +
+    freeboard), velocity and a flag. Returns (T ft, D ft, V ft/s, flag)."""
+    r = size_waterway_full(Q, s)
+    return r["T"], r["D"], r["V"], r["flag"]
+
+
+def size_waterway_full(Q, s):
     s = max(s, 0.002)
     flag = ""
     for T_ft in np.arange(WW_MIN_TOP_FT, WW_MAX_TOP_FT + 0.1, 1.0):
-        Ds = depth_for(Q, T_ft, WW_N_STABILITY, s)
+        Ds = depth_for(Q, T_ft, WW_RETARD_STABILITY, s)
         V = Q / parabola(T_ft, Ds)[0]
         if V <= WW_PERMISSIBLE_V:
             break
     else:
         flag = f"{V:.1f} ft/s even at {WW_MAX_TOP_FT} ft wide: too steep for grass alone"
-    Dc = depth_for(Q, T_ft, WW_N_CAPACITY, s)
-    return float(T_ft), Dc + WW_FREEBOARD_FT, V, flag
+    Dc = depth_for(Q, T_ft, WW_RETARD_CAPACITY, s)
+    Vc = Q / parabola(T_ft, Dc)[0]
+    return {"T": float(T_ft), "D": Dc + WW_FREEBOARD_FT, "V": float(V), "flag": flag, "Ds": Ds, "Dc": Dc,
+            "Vc": float(Vc), "n_s": flow_at(T_ft, Ds, s, WW_RETARD_STABILITY)[1],
+            "n_c": flow_at(T_ft, Dc, s, WW_RETARD_CAPACITY)[1]}
 
 
 def peak_q10(T, c, depths):
@@ -2284,8 +2319,9 @@ def smooth_line(T, seg):
     return x, y
 
 
-def waterway(T, sysd, depths):
-    """Grassed waterway along every flow path of a system; returns reaches and the shaped surface."""
+def waterway(T, sysd, depths, lines_only=None):
+    """Grassed waterway along every flow path of a system (or only the lines numbered in lines_only, 0 = main
+    stem); returns reaches and the shaped surface."""
     cell = T["cell"]
     acc = T["acc"]
     h, w = T["shape"]
@@ -2293,6 +2329,8 @@ def waterway(T, sysd, depths):
     design = np.full((h, w), np.nan)
     reaches, lines = [], []
     for si, seg in enumerate(sysd["segs"]):
+        if lines_only is not None and si not in lines_only:
+            continue
         s_cells = [c for c in seg if acc[c] >= WW_START_AC * M2_PER_AC]
         if len(s_cells) < 5:
             continue
@@ -2310,11 +2348,13 @@ def waterway(T, sysd, depths):
             c_dn = s_cells[k_[-1]]
             Q, tc = peak_q10(T, c_dn, depths)
             sl = max((thal[k_[0]] - thal[k_[-1]]) / max(st[k_[-1]] - st[k_[0]], 1), 0.002)
-            Tf, Df, V, flag = size_waterway(Q, sl)
+            z_ = size_waterway_full(Q, sl)
+            Tf, Df, V, flag = z_["T"], z_["D"], z_["V"], z_["flag"]
             Tw[m], Dd[m] = Tf / M_TO_FT, Df / M_TO_FT
             reaches.append({"seg": si, "sta0": edges[r] * M_TO_FT, "sta1": edges[r + 1] * M_TO_FT,
                             "area_ac": acc[c_dn] / M2_PER_AC, "Q": Q, "tc": tc, "slope": sl, "T": Tf, "D": Df,
-                            "V": V, "flag": flag})
+                            "V": V, "flag": flag, "Dc": z_["Dc"], "Vc": z_["Vc"], "n_s": z_["n_s"],
+                            "n_c": z_["n_c"]})
         # bottom: natural ground at the waterway edges minus the depth, smoothed, always downhill
         dx, dy = np.gradient(x), np.gradient(y)
         nrm = np.hypot(dx, dy) + 1e-9
@@ -2349,7 +2389,7 @@ def waterway(T, sysd, depths):
         zd = np.where(tie, te_i + (ex - te_i) * ease, zd)
         cur = design[r0:r1, c0:c1].ravel()
         design[r0:r1, c0:c1] = np.fmin(cur, zd).reshape(r1 - r0, c1 - c0)
-        lines.append({"line": line, "st": st, "T": Tw, "D": Dd, "bot": bot, "thal": thal, "edge": edge})
+        lines.append({"line": line, "st": st, "T": Tw, "D": Dd, "bot": bot, "thal": thal, "edge": edge, "seg": si})
     shaped = np.isfinite(design)
     dz = np.where(shaped, design - zfull, 0.0)
     area = shaped.sum() * cell * cell
@@ -3919,8 +3959,9 @@ def waterway_page(pdf, T, s, CTX):
     W = s["W"]
     fig = page(f"System {s['id']}: Grassed Waterway",
                f"Parabolic waterway sized for the 10-year peak flow (rational method, C = {RUNOFF_C:g}): width keeps the "
-               f"velocity under {WW_PERMISSIBLE_V:g} ft/s in short grass, depth carries the flow in tall grass + "
-               f"{WW_FREEBOARD_FT:g} ft. Shaped bottom follows the ground at the waterway edges.")
+               f"velocity under {WW_PERMISSIBLE_V:g} ft/s in short grass (retardance {WW_RETARD_STABILITY}), depth "
+               f"carries the flow in tall grass (retardance {WW_RETARD_CAPACITY}) + {WW_FREEBOARD_FT:g} ft. Manning n "
+               f"from V x R (Temple et al. 1987). Shaped bottom follows the ground at the waterway edges.")
     rows, cols = s["wwin"]
     ext = [T["x0"] + cols.start * T["cell"], T["x0"] + cols.stop * T["cell"], T["y1"] - rows.stop * T["cell"],
            T["y1"] - rows.start * T["cell"]]
