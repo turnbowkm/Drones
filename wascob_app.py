@@ -335,7 +335,9 @@ def apply_costs(C):
 RETARD = {"A": "A (very tall)", "B": "B (tall)", "C": "C (medium)", "D": "D (short)", "E": "E (very short)"}
 WW0 = {"v": ag.WW_PERMISSIBLE_V, "rs": ag.WW_RETARD_STABILITY, "rc": ag.WW_RETARD_CAPACITY, "fb": ag.WW_FREEBOARD_FT,
        "tmin": ag.WW_MIN_TOP_FT, "tmax": ag.WW_MAX_TOP_FT, "start": ag.WW_START_AC, "c": ag.RUNOFF_C,
-       "sec": ag.WW_SECTION_EVERY_FT, "earth": ag.COST_WW_EARTH_USD_CY}
+       "sec": ag.WW_SECTION_EVERY_FT, "earth": ag.COST_WW_EARTH_USD_CY, "shape": ag.WW_SHAPE, "z": ag.WW_SIDE_SLOPE,
+       "bmin": ag.WW_MIN_BOTTOM_FT}
+SHAPES = {"parabolic": "Parabolic", "trapezoid": "Trapezoidal"}
 
 
 def apply_ww(WP):
@@ -348,6 +350,9 @@ def apply_ww(WP):
     ag.RUNOFF_C = WP["c"]
     ag.WW_SECTION_EVERY_FT = WP["sec"]
     ag.COST_WW_EARTH_USD_CY = WP["earth"]
+    ag.WW_SHAPE = WP["shape"] if WP["shape"] in SHAPES else "parabolic"
+    ag.WW_SIDE_SLOPE = max(float(WP["z"]), 2.0)          # NRCS 412: side slopes 2:1 or flatter
+    ag.WW_MIN_BOTTOM_FT = max(float(WP["bmin"]), 1.0)
 
 
 _ww_cache = {}
@@ -442,7 +447,8 @@ def ww_section_axes(ax, sec, title=True):
     ax.set_ylim(lo - 0.5, max(hi + 0.5, lo + 3))
     if title:
         ax.set_title(f"{ww_line_name(sec['seg'])}, sta {sec['sta_ft']:,.0f} ft: top width {sec['T_ft']:.0f} ft, "
-                     f"depth {sec['D_ft']:.1f} ft, bottom {sec['bot_ft']:.1f} ft", fontsize=9)
+                     + (f"bottom width {sec['B_ft']:.0f} ft, " if sec.get("B_ft") else "") +
+                     f"depth {sec['D_ft']:.1f} ft, bottom elev. {sec['bot_ft']:.1f} ft", fontsize=9)
     ax.set_xlabel("Offset ft, looking downstream (left - / right +)", fontsize=8)
     ax.set_ylabel("Elev ft", fontsize=8)
     ax.tick_params(labelsize=7)
@@ -1389,6 +1395,19 @@ app_ui = ui.page_sidebar(
                             "erosion-resistant soil, 4 on easily eroded soil, 3 where the grass is slow to start."),
                     num("ww_fb", "Freeboard ft", WW0["fb"], 0.1, 0,
                         tip="Depth added above the design flow depth in tall grass."),
+                    col_widths=(6, 6), gap="0.5rem"),
+                ui.input_radio_buttons("ww_shape", "Channel shape", SHAPES, selected=WW0["shape"], inline=True),
+                ui.layout_columns(
+                    num("ww_z", "Sides H:1, at most", WW0["z"], 0.5, 2,
+                        tip="The channel sides are no steeper than this: a trapezoid's side slopes, or a parabola's "
+                            "slope at its edge (its steepest). Flatter = wider and shallower: the flow spreads out "
+                            "and slows down, and equipment can cross. NRCS 412: 2:1 or flatter, 4:1 or flatter to "
+                            "cross."),
+                    ui.panel_conditional(
+                        "input.ww_shape === 'trapezoid'",
+                        num("ww_bmin", "Min bottom ft", WW0["bmin"], 1, 1,
+                            tip="Narrowest flat bottom tried; the design widens it until the velocity is under the "
+                                "limit.")),
                     col_widths=(6, 6), gap="0.5rem"),
                 ui.layout_columns(
                     ui.input_select("ww_rs", "Retardance, velocity", RETARD, selected=WW0["rs"]),
@@ -3103,7 +3122,8 @@ def server(input, output, session):
     def ww_params():
         WP = {"v": input.ww_v(), "rs": input.ww_rs(), "rc": input.ww_rc(), "fb": input.ww_fb(),
               "tmin": input.ww_tmin(), "tmax": input.ww_tmax(), "start": input.ww_start(), "c": input.ww_c(),
-              "sec": input.ww_sec(), "earth": input.c_ww()}
+              "sec": input.ww_sec(), "earth": input.c_ww(), "shape": input.ww_shape(), "z": input.ww_z(),
+              "bmin": input.ww_bmin()}
         return {k: (WW0[k] if v is None or v == "" else v) for k, v in WP.items()}
 
     @reactive.effect
@@ -3348,7 +3368,10 @@ def server(input, output, session):
         cut_a = float(trap(np.clip(ex_[ok] - de_[ok], 0, None), o[ok]))
         fill_a = float(trap(np.clip(de_[ok] - ex_[ok], 0, None), o[ok]))
         r = sec["reach"]
-        items = [("Top width", f"{sec['T_ft']:.0f} ft"), ("Design depth", f"{sec['D_ft']:.2f} ft"),
+        items = [("Top width", f"{sec['T_ft']:.0f} ft")]
+        if sec.get("B_ft"):
+            items.append(("Bottom width", f"{sec['B_ft']:.0f} ft, {ag.WW_SIDE_SLOPE:g}:1 side slopes"))
+        items += [("Design depth", f"{sec['D_ft']:.2f} ft"),
                  ("Bottom elev.", f"{sec['bot_ft']:.2f} ft"), ("Cut / fill", f"{cut_a:.1f} / {fill_a:.1f} sq ft")]
         if r:
             items += [("Q10", f"{r['Q']:.0f} cfs"), ("Grade", f"{r['slope']:.2%}"),
@@ -3387,8 +3410,8 @@ def server(input, output, session):
         bal = ("cut and fill balance on their own" if abs(t) < 0.005 else
                f"the extra cut is spread up to {t:.2f} ft thick" if t > 0 else
                f"the missing fill is borrowed up to {-t:.2f} ft deep")
-        P_ = [f"{s_['area_ac']:.0f} ac drains out of system {s_['id']}. Parabolic channel sized for the 10-year peak "
-              f"(rational method, C = {WP['c']:g}): the top width keeps the velocity under {WP['v']:g} ft/s in short "
+        P_ = [f"{s_['area_ac']:.0f} ac drains out of system {s_['id']}. {ag.ww_shape_text()} channel sized for the 10-year peak "
+              f"(rational method, C = {WP['c']:g}): the width keeps the velocity under {WP['v']:g} ft/s in short "
               f"grass (retardance {WP['rs']}); the depth carries the flow in tall grass (retardance {WP['rc']}) plus "
               f"{WP['fb']:g} ft freeboard.",
               f"Earthwork: cut {W['cut_m3'] * ag.M3_TO_CY:,.0f} cy, fill {W['fill_m3'] * ag.M3_TO_CY:,.0f} cy "
@@ -3413,6 +3436,7 @@ def server(input, output, session):
         return [{"Line": ww_line_name(r["seg"]), "Station ft": f"{r['sta0']:,.0f}-{r['sta1']:,.0f}",
                  "Drainage ac": round(r["area_ac"], 1), "Q10 cfs": round(r["Q"], 1), "tc min": round(r["tc"], 0),
                  "Grade %": round(r["slope"] * 100, 2), "Top width ft": round(r["T"]),
+                 **({"Bottom width ft": round(r["B"])} if r.get("shape") == "trapezoid" else {}),
                  "Depth ft": round(r["D"], 2), "Velocity ft/s": round(r["V"], 2),
                  "n short": round(r["n_s"], 3), "n tall": round(r["n_c"], 3), "Check": r["flag"] or "OK"}
                 for r in W["reaches"]]
