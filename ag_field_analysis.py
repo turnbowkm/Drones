@@ -182,6 +182,16 @@ WASCOB_TYPES = {
 WASCOB_TYPE = "auto"      # "broad", "grassback", "narrow", or "auto": the first in WASCOB_TYPE_ORDER that fits the site
 WASCOB_TYPE_ORDER = ("broad", "grassback", "narrow")   # (balanced earthwork, full storage, slopes reach the ground)
 WASCOB_MIN_COMBINED_SLOPE = 5.0
+# NRCS 638 (Oct 2017): minimum top width by settled fill height (Table 1), height limit, settlement, cutoff
+WASCOB_TOP_WIDTH_638 = ((5.0, 3.0), (10.0, 6.0), (15.0, 8.0))   # (fill height up to ft, top width at least ft)
+WASCOB_MAX_HEIGHT_638_FT = 15.0   # Settled height at the centerline, from natural ground
+SETTLEMENT_MIN_638 = 0.05         # Built at least 5% over the design height
+CUTOFF_WATER_FT = 3.0             # Ridge holding more than this depth of water needs a foundation cutoff (CPS 378)
+CUTOFF_BOTTOM_FT = 4.0            # Cutoff trench: bottom width, depth and side slope (planning size; set by the
+CUTOFF_DEPTH_FT = 3.0             # soils investigation)
+CUTOFF_SIDE = 1.0
+RISER_MAX_FROM_TOE_M = 5.0        # The riser goes at the lowest spot within this far of the berm's upstream toe
+RISER_NEAR_BERM_PER_M = 0.02      # ...favouring spots near the berm: one 1 m further out must be 2 cm lower
 WASCOB_STEEPEST_SLOPE = 2.0
 WASCOB_FARMABLE_SLOPE = 5.0
 
@@ -215,7 +225,6 @@ TILE_OUTLET_SEARCH_M = 150.0  # Past the field edge, how far down the drainage w
 TILE_OUTLET_DATA_M = 10.0     # The outlet counts as checked when the drone terrain runs this far past the field edge
 TILE_OUTLET_ABOVE_FT = 0.5    # The outlet pipe empties this far above the channel / ditch bottom (free outfall)
 TILE_OUTLET_PIPE_FT = 20.0    # Rigid outlet pipe at the end (may come out of the bank with little cover)
-TILE_DEPTH_TRADE = 40.0       # Routing: 1 ft deeper outlet is worth this many ft of tile (joins the nearest line)
 TILE_OUTLET_MAX_DROP_FT = 6.0 # Lowest the outlet may be set below the ground there (needs a ditch / channel that deep)
 RISER_HEIGHT_FT = 2.0     # Inlet riser stands this far above the basin floor
 WASCOB_TIE_IN_FT = 10.0   # A ridge ends this far past where the ground rises out of the water (or where the
@@ -231,6 +240,7 @@ COST_WW_EARTH_USD_CY = 2.50    # Waterway shaping, per cy of cut
 COST_RISER_USD = 900.0         # Tile inlet riser with orifice plate, each WASCOB
 COST_TILE_USD_FT = {4: 3.0, 5: 3.5, 6: 4.5, 8: 7.0, 10: 10.0, 12: 14.0, 15: 20.0, 18: 28.0, 24: 45.0,
                     30: 65.0, 36: 90.0}   # Outlet tile, installed, per ft by diameter (in)
+COST_CUTOFF_USD_CY = 4.00      # Foundation cutoff trench: dig and backfill with compacted fill, per cy
 COST_SEED_USD_AC = 650.0       # Seedbed, seed and mulch: grassed WASCOB slopes and waterways
 COST_MOBILIZATION_USD = 1500.0 # Equipment to the field and back, once per system
 
@@ -1096,15 +1106,15 @@ def tile_network(T, B):
     """Risers and the outlet tile that drains every basin of a layout, as a contractor would lay it: straight runs,
     each at one even grade, falling from the risers down to a stable outlet.
 
-    Riser: at the low point of each pool, just upstream of the berm (its surface inlet).
+    Riser: at the lowest spot of each basin within RISER_MAX_FROM_RIDGE_M of the ridge (638: the inlet must stay
+    the lowest spot in the basin).
     Outlet: the lowest ground on the drainage way below the field (followed past the field edge through the drone
     terrain), where the outlet pipe empties TILE_OUTLET_ABOVE_FT above the ditch / channel bottom. The last
     TILE_OUTLET_PIPE_FT is rigid outlet pipe (it may come out of the bank with little cover).
-    Layout: risers are joined lowest first. Each runs in a straight line to the closest point of the tile already
-    laid (or the outlet), keeping TILE_MIN_GRADE fall and TILE_MIN_COVER_FT under the finished ground (berms built,
-    borrow dug) all along; a join that would need the outlet a little deeper is weighed against a longer run
-    (TILE_DEPTH_TRADE), and the outlet is then lowered as far as the joins need. The terrain only sets depth and
-    cover, not the route.
+    Layout: each basin's tile runs in a straight line to the riser of the next WASCOB down the flow, so branches
+    always meet at a downstream riser; a basin with none below it runs straight to the outlet. Every run keeps
+    TILE_MIN_GRADE fall and TILE_MIN_COVER_FT under the finished ground (berms built, borrow dug) all along, and
+    the outlet is lowered as far as that needs. The terrain only sets depth and cover, not the route.
     Grade: each run is as steep as the cover allows (the shallowest trench), and never flatter than TILE_MIN_GRADE.
     Size: each run carries the full-head flow of every riser above it (Manning, flowing full, at its grade) and
     the tile never gets smaller downstream."""
@@ -1133,6 +1143,27 @@ def tile_network(T, B):
             if not (0 <= a < fp.shape[0] and 0 <= bb < fp.shape[1] and fp[a, bb]):
                 rc = int(k)
                 break
+        # 638 O&M: the inlet must be the lowest spot in the basin. Lowest finished ground in the pool, near the ridge.
+        R_, C_ = np.meshgrid(np.arange(b["rows"].start, b["rows"].stop), np.arange(b["cols"].start, b["cols"].stop),
+                             indexing="ij")
+        PX = T["x0"] + (C_ + 0.5) * cell
+        PY = T["y1"] - (R_ + 0.5) * cell
+        dd_ = (PX - b["x"]) * b["u"][0] + (PY - b["y"]) * b["u"][1]
+        tt_ = (PX - b["x"]) * b["v"][0] + (PY - b["y"]) * b["v"][1]
+        _ = tt_
+        dtoe = ndi.distance_transform_edt(~b["footprint"]) * cell     # distance from the berm's footprint
+        wet = b["pool"] & ~b["footprint"] & np.isfinite(T["z"][b["rows"], b["cols"]]) & (dd_ < 0)
+        cand = wet & (dtoe <= RISER_MAX_FROM_TOE_M)
+        gw = g2[b["rows"], b["cols"]]
+        if cand.any():
+            key_ = np.where(cand, gw + RISER_NEAR_BERM_PER_M * dtoe, np.inf)
+            a_, b_ = np.unravel_index(int(np.argmin(key_)), key_.shape)
+            rc = int((a_ + b["rows"].start) * w + b_ + b["cols"].start)
+            low = float(np.min(gw[wet]))
+            if (gw[a_, b_] - low) * M_TO_FT > 0.2:
+                flags.setdefault(b.get("id", f"#{kb + 1}"), []).append(
+                    f"tile: the basin floor is {(gw[a_, b_] - low) * M_TO_FT:.1f} ft lower further from the berm than "
+                    "at the riser: grade the floor (or the borrow) to drain to the riser")
         x, y = cell_xy(T, rc)
         risers.append({"id": b.get("id", f"#{kb + 1}"), "cell": rc, "x": float(x), "y": float(y),
                        "ground": float(gf[rc]), "q": float(b["q_max"])})
@@ -1201,50 +1232,29 @@ def tile_network(T, B):
         go(0)
         return cap
 
-    def split(E, e_i, t):
-        """Put a junction on run e_i at fraction t from its lower end; returns the runs and the junction's node."""
-        e = E[e_i]
-        U, D_ = nodes[e["u"]], nodes[e["d"]]
-        x, y = D_["x"] + (U["x"] - D_["x"]) * t, D_["y"] + (U["y"] - D_["y"]) * t
-        nodes.append({"kind": "junction", "x": x, "y": y, "id": "junction",
-                      "G": float(sample(T, g2, x, y)[0]) - cover})
-        j = len(nodes) - 1
-        return [q for k, q in enumerate(E) if k != e_i] + [line(e["u"], j), line(j, e["d"])], j
-
-    for k in sorted(range(len(risers)), key=lambda k: risers[k]["ground"]):
-        r = risers[k]
+    # topology: every basin's tile runs straight to the riser of the next WASCOB down the flow (branches always
+    # meet at a downstream riser); a basin with none below it runs to the outlet
+    owner = {}
+    for kb, b in enumerate(B):
+        R_, C_ = np.nonzero(b["pool"] | b["footprint"])
+        for i_, j_ in zip(R_ + b["rows"].start, C_ + b["cols"].start):
+            owner.setdefault(int(i_ * w + j_), kb)
+    for k, r in enumerate(risers):
         nodes.append({"kind": "riser", "x": r["x"], "y": r["y"], "G": r["ground"] - cover, "id": r["id"]})
-        rn = len(nodes) - 1
-        r["node"] = rn
-        cap0 = caps(edges)[0] if edges else np.inf
-        drop0 = max(0.0, o_nat - cap0)
-        best = None
-        cands = [(j, None) for j in range(rn)]
-        for e_i, e in enumerate(edges):               # nearest point inside each run
-            U, D_ = nodes[e["u"]], nodes[e["d"]]
-            vx, vy = U["x"] - D_["x"], U["y"] - D_["y"]
-            t = ((r["x"] - D_["x"]) * vx + (r["y"] - D_["y"]) * vy) / max(vx * vx + vy * vy, 1e-9)
-            if 0.03 < t < 0.97:
-                cands.append((None, (e_i, t)))
-        n_before = len(nodes)
-        for j, et in cands:
-            if j is not None:
-                E2, tgt = list(edges), j
-            else:
-                E2, tgt = split(edges, et[0], et[1])
-            if math.hypot(nodes[tgt]["x"] - r["x"], nodes[tgt]["y"] - r["y"]) < 1e-6:
-                del nodes[n_before:]
-                continue
-            new = line(rn, tgt)
-            E2 = E2 + [new]
-            extra = max(0.0, o_nat - caps(E2)[0]) - drop0
-            key = new["L"] + TILE_DEPTH_TRADE * max(0.0, extra)
-            if best is None or key < best[0]:
-                best = (key, j, et, E2, [dict(n_) for n_ in nodes[n_before:]])
-            del nodes[n_before:]
-        _, j, et, E2, extra_nodes = best
-        nodes.extend(extra_nodes)
-        edges = E2
+        r["node"] = len(nodes) - 1
+    for k, r in enumerate(risers):
+        c, tgt = int(B[k]["cell"]), 0
+        for _ in range(40000):
+            n = int(rec[c])
+            if n == c or not (fieldf[n] or has_z[n]):
+                break
+            j = owner.get(n)
+            if j is not None and j != k:
+                tgt = risers[j]["node"]
+                break
+            c = n
+        r["down_basin"] = nodes[tgt]["id"]
+        edges.append(line(r["node"], tgt))
 
     cap = caps(edges)
     lo = o_nat - TILE_OUTLET_MAX_DROP_FT / M_TO_FT
@@ -1408,6 +1418,7 @@ def add_costs(T, B):
             b["tile_in"] = own[0]["size_in"]
         b["flags"] = [f for f in b["flags"] if not f.startswith(("tile:", "tile outlet:"))] + net["flags"].get(bid, [])
         k = {"earthwork": b["fill_m3"] * M3_TO_CY * COST_EARTH_USD_CY, "riser": COST_RISER_USD, "tile": tile_usd,
+             "cutoff": b.get("cutoff_cy", 0.0) * COST_CUTOFF_USD_CY,
              "seeding": b.get("grass_ac", 0.0) * COST_SEED_USD_AC}
         k["total"] = sum(k.values())
         k["tile_ft"] = sum(r["len_ft"] for r in own)
@@ -1735,6 +1746,8 @@ def wascob_type_checks(btype):
     """NRCS 638 side slope checks for a basin type. Returns a list of problems (empty = OK)."""
     t = WASCOB_TYPES[btype]
     out_ = []
+    if SETTLEMENT < SETTLEMENT_MIN_638 - 1e-9:
+        out_.append(f"settlement allowance {SETTLEMENT:.0%} is under 638's {SETTLEMENT_MIN_638:.0%}")
     if t["front"] + t["back"] < WASCOB_MIN_COMBINED_SLOPE:
         out_.append(f"front + back slopes {t['front']:g}:1 + {t['back']:g}:1 are under {WASCOB_MIN_COMBINED_SLOPE:g}:1 combined")
     for side in ("front", "back"):
@@ -1755,15 +1768,45 @@ def design_basin(T, c, area_m2, P10, sed_rate_tac, cut_existing=None, H_cap=None
     def at_edge(m):
         return m[0, :].any() or m[-1, :].any() or m[:, 0].any() or m[:, -1].any()
 
-    for pad_m in BASIN_WINDOW_PADS_M:
-        b = _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_cap, btype, pad_m)
-        # the pool, or the borrow area that supplies the fill, reaches the window edge: it would be cut off there
-        if not (at_edge(b["pool"]) or at_edge(b["borrow"])):
+    top = WASCOB_TYPES[btype]["top_ft"]
+    for _ in range(3):
+        for pad_m in BASIN_WINDOW_PADS_M:
+            b = _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_cap, btype, pad_m, top)
+            # the pool, or the borrow area that supplies the fill, reaches the window edge: it would be cut off there
+            if not (at_edge(b["pool"]) or at_edge(b["borrow"])):
+                break
+        need = min_top_width_638(b["height_ft"] / (1 + SETTLEMENT))    # 638 Table 1, by settled fill height
+        if need <= top + 1e-6:
             break
+        top = need
+    settled = b["height_ft"] / (1 + SETTLEMENT)
+    if settled > WASCOB_MAX_HEIGHT_638_FT:
+        b["flags"].append(f"settled height {settled:.1f} ft is over 638's {WASCOB_MAX_HEIGHT_638_FT:g} ft limit")
+    # foundation cutoff where the ridge holds more than CUTOFF_WATER_FT of water (638; criteria in CPS 378)
+    if "_z0full" not in T:
+        T["_z0full"] = fill_nearest(T["z"])
+    tt = np.linspace(b["tL"], b["tR"], max(3, int((b["tR"] - b["tL"]) / (T["cell"] / 2))))
+    gz = sample(T, T["_z0full"], b["x"] + tt * b["v"][0], b["y"] + tt * b["v"][1])
+    deep = (b["WL"] - gz) * M_TO_FT > CUTOFF_WATER_FT
+    b["water_depth_ft"] = float(np.nanmax(b["WL"] - gz)) * M_TO_FT if np.isfinite(gz).any() else 0.0
+    b["cutoff_ft"] = float(deep.sum()) * (tt[1] - tt[0]) * M_TO_FT if deep.any() else 0.0
+    b["cutoff_cy"] = b["cutoff_ft"] * cutoff_area_ft2() / 27
     return b
 
 
-def _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_cap, btype, pad_m):
+def min_top_width_638(h_ft):
+    """NRCS 638 Table 1: least top width (ft) for a settled fill height (ft)."""
+    for hmax, wmin in WASCOB_TOP_WIDTH_638:
+        if h_ft <= hmax:
+            return wmin
+    return WASCOB_TOP_WIDTH_638[-1][1]
+
+
+def cutoff_area_ft2():
+    return (CUTOFF_BOTTOM_FT + CUTOFF_SIDE * CUTOFF_DEPTH_FT) * CUTOFF_DEPTH_FT
+
+
+def _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_cap, btype, pad_m, top_ft=None):
     cell = T["cell"]
     h, w = T["shape"]
     z0full = fill_nearest(T["z"])
@@ -1788,7 +1831,7 @@ def _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_ca
     d = (XX - cx) * u[0] + (YY - cy) * u[1]
     t = (XX - cx) * v[0] + (YY - cy) * v[1]
     bt = WASCOB_TYPES[btype]
-    tw = bt["top_ft"] / M_TO_FT
+    tw = (top_ft or bt["top_ft"]) / M_TO_FT
     fs, bs = bt["front"], bt["back"]
     fb = WASCOB_FREEBOARD_FT / M_TO_FT
     up_cells = chain(T, c, int(80 / cell), True)[2:]
@@ -1945,7 +1988,7 @@ def _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_ca
             "area_m2": area_m2, "runoff_in": runoff,
             "height_ft": (zc + (S["top"] - zc) * (1 + SETTLEMENT) - _centerline_min(T, z0full, cx, cy, v, S["tL"], S["tR"], zc)) * M_TO_FT,
             "orifice_in": max(1.0, round(d_or * 4) / 4), "tile_in": std_tile(max(d_tile, 4)), "q_max": q_max,
-            "length_ft": (S["tR"] - S["tL"]) * M_TO_FT, "flags": flags,
+            "length_ft": (S["tR"] - S["tL"]) * M_TO_FT, "flags": flags, "top_ft": tw * M_TO_FT,
             "footprint": fill_c > 0.01, "borrow": borrow > 0, "type": btype,
             "pass_pos": pass_position(T["passes"], cx, cy) if T.get("passes") else ("", 0.0),
             "base_ft": (tw + (fs + bs) * max(zc + (S["top"] - zc) * (1 + SETTLEMENT) - zc, 0)) * M_TO_FT,
@@ -2755,7 +2798,7 @@ def main():
                         f"{bsn['area_m2'] / M2_PER_AC:.2f},{bsn['height_ft']:.2f},"
                         f"{bsn['length_ft']:.0f},{bsn['top_c'] * M_TO_FT:.2f},{bsn['storage'] / M3_PER_ACFT:.3f},"
                         f"{bsn['fill_m3'] * M3_TO_CY:.0f},{bsn['cut_m3'] * M3_TO_CY:.0f},{bsn['orifice_in']},"
-                        f"{bsn['tile_in']},{bt_['top_ft']:g},,,{bsn['cost']['tile_ft']:.0f},{bsn['cost']['total']:.0f},"
+                        f"{bsn['tile_in']},{bsn.get('top_ft', bt_['top_ft']):g},,,{bsn['cost']['tile_ft']:.0f},{bsn['cost']['total']:.0f},"
                         f"\"{'; '.join(bsn['flags'] + [x for x in [bsn.get('type_why', '')] if x not in ('', 'fits')])}\"\n")
             for r in s["W"]["reaches"]:
                 f.write(f"{s['id']},waterway,reach {r['seg'] + 1}:{r['sta0']:.0f}-{r['sta1']:.0f} ft,,,,,,,{r['area_ac']:.2f},,"
@@ -3402,8 +3445,10 @@ def wascob_3d_page(pdf, T, s, wascob_dz):
 def wascob_plan_page(pdf, T, s, wascob_dz, CTX):
     B = s["B"]
     fig = page(f"System {s['id']}: WASCOB Layout, Sections and Quantities",
-               "; ".join(f"{t['label']}: {t['top_ft']:g} ft top, {t['front']:g}:1 front / {t['back']:g}:1 back"
+               "; ".join(f"{t['label']}: {t['front']:g}:1 front / {t['back']:g}:1 back"
                          for k, t in WASCOB_TYPES.items() if any(b_["type"] == k for b_ in B))
+               + ". Top width by settled fill height (638 Table 1): "
+               + ", ".join(f"{w_:g} ft to {h_:g} ft" for h_, w_ in WASCOB_TOP_WIDTH_638)
                + f". {WASCOB_FREEBOARD_FT:g} ft freeboard, +{SETTLEMENT:.0%} for settlement. Stores the 10-yr 24-hr runoff "
                f"(CN {CURVE_NUMBER}) + {SEDIMENT_YEARS} yr of sediment; tile riser drains it in ~{DRAIN_HOURS} h.")
     rows, cols = s["win"]
@@ -3491,8 +3536,14 @@ def wascob_plan_page(pdf, T, s, wascob_dz, CTX):
            "shrink, so the earthwork balances with no haul-in. Elevations are in the survey's datum (feet).",
            f"Est. cost (installed, edit the COST_ settings to local prices): fill {usd(COST_EARTH_USD_CY)}/cy, riser "
            f"{usd(COST_RISER_USD)} each, outlet tile sized for the flow it carries and laid to grade to the outlet (shared tile split by flow), seeding "
-           f"{usd(COST_SEED_USD_AC)}/ac; + {usd(COST_MOBILIZATION_USD)} mobilization = {usd(s['cost_b'] or 0)} for "
+           f"{usd(COST_SEED_USD_AC)}/ac, foundation cutoff {usd(COST_CUTOFF_USD_CY)}/cy; + {usd(COST_MOBILIZATION_USD)} mobilization = {usd(s['cost_b'] or 0)} for "
            f"system {s['id']}" + (f" (grassed waterway instead: {usd(s['cost_w'])})." if s.get("cost_w") else ".")]
+    cut_ = [f"{b_['id']} {b_['cutoff_ft']:.0f} ft" for b_ in B if b_.get("cutoff_ft", 0) > 0]
+    txt.append("Top widths (638 Table 1): " + ", ".join(f"{b_['id']} {b_.get('top_ft', 0):g} ft" for b_ in B) + ". "
+               + (f"Foundation cutoff (holds over {CUTOFF_WATER_FT:g} ft of water; CPS 378): " + ", ".join(cut_)
+                  + f", planned as a {CUTOFF_BOTTOM_FT:g} ft wide, {CUTOFF_DEPTH_FT:g} ft deep trench under the "
+                  "centerline, backfilled with compacted fill." if cut_ else
+                  f"No ridge holds over {CUTOFF_WATER_FT:g} ft of water, so no foundation cutoff is needed."))
     txt += flags[:5]
     fig.text(0.05, 0.53 - hh - 0.02, "\n".join(textwrap.fill("• " + t_, 135, subsequent_indent="   ") for t_ in txt),
              fontsize=6.8, va="top", color="#222222", linespacing=1.4)

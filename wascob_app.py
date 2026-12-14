@@ -370,13 +370,10 @@ def to_full(T, b, arr, fill=0):
     return full
 
 
-def z0f_at(zb, T, c):
-    return float(zb.ravel()[c])
-
-
-def basin_3d_fig(F, D, b, show_all=False, ve=3.0, view="proposed", dark=False, max_n=170):
+def basin_3d_fig(F, D, b, show_all=False, ve=3.0, view="proposed", dark=False, max_n=170, xray=False):
     """Interactive 3D (plotly) of the ground around basin b (or every basin): the drone photo draped on the
-    proposed surface, the berm brown, the borrow orange, and the design-storm water as a flat blue surface."""
+    proposed surface, the berm brown, the borrow orange, the basin full of water at the design storm (shaded by
+    depth), and the tile as straight runs at its real depth with the risers (xray: see-through ground)."""
     import plotly.graph_objects as go
     T = F["T"]
     B = D if show_all else [b]
@@ -420,46 +417,52 @@ def basin_3d_fig(F, D, b, show_all=False, ve=3.0, view="proposed", dark=False, m
     vcol = [f"rgb({r},{g},{bb})" for r, g, bb in rgb]
     data = [go.Mesh3d(x=XX.ravel(), y=YY.ravel(), z=ZZ.ravel(), i=I, j=J, k=K, vertexcolor=vcol, flatshading=False,
                       lighting=dict(ambient=0.75, diffuse=0.6, specular=0.05, roughness=0.9),
-                      lightposition=dict(x=-1e4, y=1e4, z=5e4), hoverinfo="skip", name="ground")]
+                      lightposition=dict(x=-1e4, y=1e4, z=5e4), hoverinfo="skip", name="ground",
+                      opacity=0.6 if (xray and view == "proposed") else 1.0)]
     if view == "proposed":
         W = wl[R, C]
         wet = np.isfinite(W) & (W > zz + 0.01)
         if wet.any():
-            wz = np.where(wet, (W * FT - zmin) * ve, np.nan)
-            keep = wet.ravel()
-            tri_ok = keep[I] & keep[J] & keep[K]
-            data.append(go.Mesh3d(x=XX.ravel(), y=YY.ravel(), z=np.nan_to_num(wz.ravel()), i=I[tri_ok], j=J[tri_ok],
-                                  k=K[tri_ok], color="#3d8fe0", opacity=0.55, hoverinfo="skip", name="water",
-                                  flatshading=True))
+            # the water body: its surface at the full level, carried one cell past the shoreline so it meets the
+            # ground in a smooth edge, shaded light to dark blue by depth
+            Wf = ag.ndi.maximum_filter(np.where(wet, W, -np.inf), size=3)
+            keep = np.isfinite(Wf).ravel()
+            tri_ok = (keep[I] & keep[J] & keep[K]) & (wet.ravel()[I] | wet.ravel()[J] | wet.ravel()[K])
+            wz = (np.where(np.isfinite(Wf), Wf, zz) * FT - zmin) * ve
+            depth = np.clip((np.where(np.isfinite(Wf), Wf, zz) - zz) * FT, 0, None)
+            data.append(go.Mesh3d(x=XX.ravel(), y=YY.ravel(), z=wz.ravel(), i=I[tri_ok], j=J[tri_ok], k=K[tri_ok],
+                                  intensity=depth.ravel(), cmin=0, cmax=max(float(depth.max()), 0.5),
+                                  colorscale=[[0, "#62b0f5"], [0.35, "#2a7bd6"], [1, "#0a3a80"]], showscale=False,
+                                  opacity=0.88, hoverinfo="skip", name="water", flatshading=False,
+                                  lighting=dict(ambient=0.55, diffuse=0.45, specular=0.15, roughness=0.5)))
     net = D[0].get("net") if D else None
     if net and view == "proposed":                 # tile (buried: drawn just above the ground) and risers
         xo, yo = T["x0"] + c0 * T["cell"], T["y1"] - (r0 + (ny - 1) * st) * T["cell"]
+        tc = "#f2f2f2" if dark else "#111111"
         tx, ty, tz = [], [], []
-        for r_ in net["reaches"]:
-            _, xs_, ys_, _, gz = ag.reach_samples(T, net, r_)
+        for r_ in net["reaches"]:                  # straight runs at the tile invert, clipped to the view
+            _, xs_, ys_, iv_, _ = ag.reach_samples(T, net, r_)
             ci = np.floor((xs_ - T["x0"]) / T["cell"]).astype(int)
             ri = np.floor((T["y1"] - ys_) / T["cell"]).astype(int)
-            for x_, y_, g_, ok_ in zip(xs_, ys_, gz, (ri >= r0) & (ri < r1) & (ci >= c0) & (ci < c1)):
-                if ok_:
-                    tx.append((x_ - xo) * FT), ty.append((y_ - yo) * FT)
-                    tz.append((g_ * FT - zmin) * ve + 0.6 * ve)
-                else:
-                    tx.append(None), ty.append(None), tz.append(None)
-            tx.append(None), ty.append(None), tz.append(None)
+            k_ = np.flatnonzero((ri >= r0) & (ri < r1) & (ci >= c0) & (ci < c1))
+            if len(k_) > 1:
+                for q in (k_[0], k_[-1]):
+                    tx.append((xs_[q] - xo) * FT), ty.append((ys_[q] - yo) * FT), tz.append((iv_[q] * FT - zmin) * ve)
+                tx.append(None), ty.append(None), tz.append(None)
         data.append(go.Scatter3d(x=tx, y=ty, z=tz, mode="lines", hoverinfo="skip", showlegend=False,
-                                 line=dict(color="#111111" if not dark else "#f2f2f2", width=5, dash="dash")))
+                                 line=dict(color=tc, width=7)))
         for r_ in net["risers"]:
             if r0 <= r_["cell"] // w < r1 and c0 <= r_["cell"] % w < c1:
                 x_, y_ = (r_["x"] - xo) * FT, (r_["y"] - yo) * FT
                 data.append(go.Scatter3d(
-                    x=[x_, x_], y=[y_, y_], z=[(r_["ground"] * FT - zmin) * ve, (r_["top"] * FT - zmin) * ve],
-                    mode="lines", line=dict(color="#f0f0f0" if dark else "#1a1a1a", width=10), hoverinfo="text",
-                    showlegend=False,
-                    text=f"Riser {r_['id']}: invert {r_['inv'] * FT:.1f} ft"))
+                    x=[x_, x_], y=[y_, y_], z=[(r_["inv"] * FT - zmin) * ve, (r_["top"] * FT - zmin) * ve],
+                    mode="lines", line=dict(color=tc, width=12), hoverinfo="text", showlegend=False,
+                    text=f"Riser {r_['id']}: invert {r_['inv'] * FT:.1f} ft, top {r_['top'] * FT:.1f} ft"))
+                tz.append((r_["inv"] * FT - zmin) * ve)
         for o in net["outlets"]:
             if r0 <= o["cell"] // w < r1 and c0 <= o["cell"] % w < c1:
                 data.append(go.Scatter3d(x=[(o["x"] - xo) * FT], y=[(o["y"] - yo) * FT],
-                                         z=[(z0f_at(zb, T, o["cell"]) * FT - zmin) * ve + 1.5 * ve],
+                                         z=[(o["inv"] * FT - zmin) * ve],
                                          mode="markers", marker=dict(symbol="diamond", size=5, color="#ffd166"),
                                          hoverinfo="text", showlegend=False,
                                          text=f"Tile outlet: invert {o['inv'] * FT:.1f} ft"))
@@ -469,6 +472,8 @@ def basin_3d_fig(F, D, b, show_all=False, ve=3.0, view="proposed", dark=False, m
         data.append(go.Scatter3d(x=[x_], y=[y_], z=[(q["top_c"] * FT - zmin) * ve + 2], mode="text", text=[q["id"]],
                                  textfont=dict(size=13, color="#ffd166" if dark else "#5b4300"), hoverinfo="skip",
                                  showlegend=False))
+    zlo = min([0.0] + [float(np.nanmin([v for v in tr.z if v is not None])) for tr in data
+                       if getattr(tr, "type", "") == "scatter3d" and tr.z is not None and any(v is not None for v in tr.z)])
     span = max(X.max(), Y.max(), 1)
     bg = "#1d2127" if dark else "#ffffff"
     fig = go.Figure(data=data)
@@ -476,8 +481,8 @@ def basin_3d_fig(F, D, b, show_all=False, ve=3.0, view="proposed", dark=False, m
         margin=dict(l=0, r=0, t=0, b=0), paper_bgcolor=bg, showlegend=False,
         scene=dict(xaxis=dict(visible=False), yaxis=dict(visible=False), zaxis=dict(visible=False),
                    aspectmode="manual", aspectratio=dict(x=X.max() / span, y=Y.max() / span,
-                                                         z=max(ZZ.max(), 1) / span),
-                   camera=dict(eye=dict(x=-0.55, y=-0.8, z=0.55)), bgcolor=bg))
+                                                         z=max(ZZ.max() - zlo, 1) / span),
+                   camera=dict(eye=dict(x=-0.5, y=-0.74, z=0.5), center=dict(x=0, y=0, z=-0.1)), bgcolor=bg))
     return fig
 
 
@@ -833,6 +838,9 @@ table.table tr.sel-row td { background:var(--ag-sel-row); }
 [data-bs-theme=dark] .leaflet-control-attribution { background:rgba(26,32,30,.8); color:var(--ag-muted); }
 [data-bs-theme=dark] .leaflet-control-attribution a { color:var(--ag-green); }
 .leaflet-marker-icon:has(.b-label), .leaflet-marker-icon:has(.sys-pin) { pointer-events:none !important; }
+.v3-bar { padding:6px 8px; gap:10px; flex-wrap:wrap; }
+.v3-bar .form-group, .v3-bar .shiny-input-container { margin-bottom:0 !important; width:auto; }
+#main_view .shiny-options-group { display:flex; }
 .riser { width:12px; height:12px; border-radius:50%; background:#fff; border:3px solid #141414; box-sizing:border-box;
   vertical-align:middle; margin-right:4px; }
 .t-label { display:inline-block; background:rgba(255,255,255,.85); color:#111; font-size:10px; font-weight:600;
@@ -1065,7 +1073,9 @@ app_ui = ui.page_sidebar(
         ),
         width=330,
     ),
-    ui.tags.head(ui.tags.style(CSS), ui.tags.script(EDGE_DRAG_JS)),
+    ui.tags.head(ui.tags.style(CSS), ui.tags.script(EDGE_DRAG_JS), ui.tags.script(
+        "$(document).on('shiny:inputchanged', function(e){ if (e.name === 'main_view') "
+        "setTimeout(function(){ window.dispatchEvent(new Event('resize')); }, 150); });")),
     ui.layout_column_wrap(
         ui.value_box(ui.span(icon_svg("layer-group", height="0.95em"), " WASCOBs"), ui.output_text("vb_n"), ui.output_text("vb_n_sub")),
         ui.value_box(ui.span(icon_svg("ruler-horizontal", height="0.95em"), " Ridge"), ui.output_text("vb_len"), "total length"),
@@ -1080,6 +1090,8 @@ app_ui = ui.page_sidebar(
         ui.card(
             ui.card_header(
                 ui.div(
+                    ui.input_radio_buttons("main_view", None, {"map": "Map", "3d": "3D view"}, selected="map",
+                                           inline=True),
                     ui.tooltip(ibtn("edge_mode", "Edit field edge", "draw-polygon"),
                                "Move, add or remove corners of the field edge, or draw a new one"),
                     ui.div(class_="spacer"),
@@ -1091,7 +1103,22 @@ app_ui = ui.page_sidebar(
                     class_="toolbar"),
                 ui.output_ui("edge_bar"),
             ),
-            ui.card_body(output_widget("map", height="680px"), padding=0),
+            ui.card_body(
+                ui.panel_conditional("input.main_view !== '3d'", output_widget("map", height="680px")),
+                ui.panel_conditional(
+                    "input.main_view === '3d'",
+                    ui.div(ui.input_select("v3_view", None, {"proposed": "Proposed (full basin)",
+                                                             "existing": "Existing ground"}),
+                           ui.input_select("v3_ve", None, {"1": "1x height", "2": "2x height", "3": "3x height",
+                                                           "5": "5x height"}, selected="3"),
+                           ui.input_switch("v3_all", "All basins", True),
+                           ui.input_switch("v3_xray", "See-through ground (shows the tile)", True),
+                           class_="toolbar v3-bar"),
+                    output_widget("basin3d", height="620px"),
+                    ui.div("Drag to turn, scroll to zoom, right-drag to pan. Brown = berm, orange = borrow, blue = "
+                           "water filling the basin at the design storm, dark lines = tile and risers.",
+                           class_="hint px-2 pb-1")),
+                padding=0),
             ui.card_footer(
                 ui.div(ui.output_text("mode_hint"), class_="hint"),
                 ui.div(ui.output_text("hover_info"), class_="hoverbar mt-1"),
@@ -1128,19 +1155,6 @@ app_ui = ui.page_sidebar(
             ui.navset_underline(
                 ui.nav_panel("Summary", ui.output_ui("sel_info")),
                 ui.nav_panel("Sections", ui.output_plot("sections", height="470px")),
-                ui.nav_panel(
-                    "3D",
-                    ui.layout_columns(
-                        ui.input_select("v3_view", None, {"proposed": "Proposed", "existing": "Existing"}),
-                        ui.input_select("v3_ve", None, {"1": "1x height", "2": "2x", "3": "3x", "5": "5x"},
-                                        selected="3"),
-                        col_widths=(6, 6), gap="0.4rem", class_="mt-2"),
-                    ui.div(ui.input_switch("v3_all", "All basins", False), ui.div(class_="spacer"),
-                           ibtn("v3_big", "Expand", "expand"), class_="toolbar"),
-                    output_widget("basin3d", height="430px"),
-                    ui.div("Drag to turn, scroll to zoom, right-drag to pan. Brown = berm, orange = borrow, "
-                           "blue = water at the design storm. Heights exaggerated as chosen.", class_="hint"),
-                ),
             ),
         ),
         col_widths={"sm": (12, 12), "lg": (8, 4)},
@@ -2112,19 +2126,6 @@ def server(input, output, session):
         sel_corner.set(None)
         hint.set("Corner removed.")
 
-    @reactive.effect
-    @reactive.event(input.v3_big)
-    def _v3_big():
-        b = selected.get()
-        ui.modal_show(ui.modal(output_widget("basin3d_big", height="78vh"),
-                               title=f"3D: {'all basins' if input.v3_all() else b or ''} "
-                                     f"({input.v3_view()}, {input.v3_ve()}x height)",
-                               size="xl", easy_close=True, footer=ui.modal_button("Close")))
-
-    @render_widget
-    def basin3d_big():
-        return basin3d_widget()
-
     @render_widget
     def basin3d():
         return basin3d_widget()
@@ -2134,6 +2135,9 @@ def server(input, output, session):
         F = FIELD.get()
         D = designs()
         b = dmap().get(selected.get()) if selected.get() else None
+        show_all = input.v3_all() or b is None
+        if b is None and D:
+            b = D[0]
         dark = input.theme() == "dark"
         if F is None or not D or b is None:
             fig = go.Figure()
@@ -2141,8 +2145,8 @@ def server(input, output, session):
             fig.update_layout(xaxis=dict(visible=False), yaxis=dict(visible=False), margin=dict(l=0, r=0, t=0, b=0),
                               paper_bgcolor="#1d2127" if dark else "#ffffff", plot_bgcolor="rgba(0,0,0,0)")
             return go.FigureWidget(fig)
-        return go.FigureWidget(basin_3d_fig(F, D, b, show_all=input.v3_all(), ve=float(input.v3_ve() or 3),
-                                            view=input.v3_view() or "proposed", dark=dark))
+        return go.FigureWidget(basin_3d_fig(F, D, b, show_all=show_all, ve=float(input.v3_ve() or 3),
+                                            view=input.v3_view() or "proposed", dark=dark, xray=input.v3_xray()))
 
     @render.plot(alt="Sections through the selected basin")
     def sections():
