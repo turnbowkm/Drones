@@ -128,7 +128,8 @@ class WebODM:
         except requests.exceptions.RequestException as e:
             print(f"ERROR: Cannot reach WebODM at {self.url}\n  {e}")
             print("\nFix options:")
-            print("  1. Start WebODM:  ./webodm.sh start   (from the WebODM folder)")
+            print("  1. Start WebODM (the WebODM app, or ./webodm.sh start from the WebODM folder)")
+            print("     and use the address in the browser's address bar: --url http://localhost:PORT")
             print("  2. Check it's running:  docker ps")
             print(f"  3. Open {self.url} in a browser")
             sys.exit(1)
@@ -479,6 +480,7 @@ def gather_images(image_dir, exts):
 
 def parse_args():
     ap = argparse.ArgumentParser(description="Process drone photos in WebODM and download the results.")
+    ap.add_argument("--url", default=WEBODM_URL, help="WebODM address from the browser, e.g. http://localhost:8000")
     ap.add_argument("--images", default=IMAGE_DIR, help="folder of photos")
     ap.add_argument("--gcp", default=GCP_FILE, help="gcp_list.txt or CSV of surveyed points")
     ap.add_argument("--gcp-crs", default=GCP_CRS, help="CRS of CSV northing/easting, e.g. EPSG:6455")
@@ -526,13 +528,13 @@ def main():
         if gcp_list:
             images = images + [gcp_list]          # WebODM picks up a .txt upload as the GCP file
 
-    odm = WebODM(WEBODM_URL, USERNAME, PASSWORD)
+    odm = WebODM(a.url, USERNAME, PASSWORD)
     project_id = odm.get_or_create_project(a.project)
 
     print(f"Creating task '{task_name}' ({a.profile} profile) and uploading images...")
     task_id = odm.create_task(project_id, images, options, task_name)
     print(f"Task id: {task_id}")
-    print(f"Watch it in the browser: {WEBODM_URL}/dashboard/")
+    print(f"Watch it in the browser: {a.url.rstrip('/')}/dashboard/")
 
     odm.wait(project_id, task_id)
 
