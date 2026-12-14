@@ -206,6 +206,17 @@ DRAIN_HOURS = 24          # Tile outlet empties the basin in about this long
 TILE_GRADE = 0.005        # Outlet tile grade (ft/ft)
 TILE_N = 0.015            # Manning n of the tile
 EDGE_SETBACK_M = 15.0     # Lowest basin at least this far inside the field edge
+SPLIT_BRANCHES = True     # A WASCOB whose ridge crosses two branches of the flow path is replaced by one smaller
+                          # basin on each branch, upstream where they are apart, when that costs less
+
+# ---- COST ESTIMATE (installed, contractor prices; set these to local prices) ----
+COST_EARTH_USD_CY = 3.50       # WASCOB embankment: borrow, carry, place and compact, per cy of fill
+COST_WW_EARTH_USD_CY = 2.50    # Waterway shaping, per cy of cut
+COST_RISER_USD = 900.0         # Tile inlet riser with orifice plate, each WASCOB
+COST_TILE_USD_FT = {4: 3.0, 5: 3.5, 6: 4.5, 8: 7.0, 10: 10.0, 12: 14.0, 15: 20.0, 18: 28.0, 24: 45.0,
+                    30: 65.0, 36: 90.0}   # Outlet tile, installed, per ft by diameter (in)
+COST_SEED_USD_AC = 650.0       # Seedbed, seed and mulch: grassed WASCOB slopes and waterways
+COST_MOBILIZATION_USD = 1500.0 # Equipment to the field and back, once per system
 
 # ---- GRASSED WATERWAY (NRCS 412) ----
 WW_START_AC = 2.0         # Waterway starts where this much drains to the flow path
@@ -1006,6 +1017,158 @@ def std_tile(d_in):
     return 36
 
 
+def tile_price(d_in):
+    return COST_TILE_USD_FT.get(int(d_in), COST_TILE_USD_FT[max(COST_TILE_USD_FT)])
+
+
+def tile_runs(T, cells, field_mask=None, max_m=1500.0):
+    """Outlet tile length (m) from each basin: along the flow to the next basin down, or to where the water
+    leaves the field (the tile outlet)."""
+    rec = T["rec"]
+    w = T["shape"][1]
+    cell = T["cell"]
+    fm = T["field"].ravel() if field_mask is None else field_mask.ravel()
+    is_b = np.zeros(T["N"], bool)
+    is_b[list(cells)] = True
+    out_ = {}
+    for c in cells:
+        x, L = int(c), 0.0
+        while L < max_m:
+            n_ = int(rec[x])
+            if n_ == x:
+                break
+            L += cell * (math.sqrt(2) if (n_ // w != x // w and n_ % w != x % w) else 1.0)
+            x = n_
+            if is_b[x] or not fm[x]:
+                break
+        out_[int(c)] = L
+    return out_
+
+
+def basin_cost(b, tile_m):
+    """Installed cost of one WASCOB (dict of items and total, $)."""
+    k = {"earthwork": b["fill_m3"] * M3_TO_CY * COST_EARTH_USD_CY,
+         "riser": COST_RISER_USD,
+         "tile": tile_m * M_TO_FT * tile_price(b["tile_in"]),
+         "seeding": b.get("grass_ac", 0.0) * COST_SEED_USD_AC}
+    k["total"] = sum(k.values())
+    k["tile_ft"] = tile_m * M_TO_FT
+    return k
+
+
+def add_costs(T, B):
+    """Cost each basin of a layout (its tile runs to the next basin down or out of the field)."""
+    runs = tile_runs(T, [b["cell"] for b in B])
+    for b in B:
+        b["cost"] = basin_cost(b, runs.get(int(b["cell"]), 0.0))
+    return sum(b["cost"]["total"] for b in B)
+
+
+def waterway_cost(W):
+    k = {"earthwork": W["cut_m3"] * M3_TO_CY * COST_WW_EARTH_USD_CY,
+         "seeding": W["area_ac"] * COST_SEED_USD_AC}
+    k["total"] = sum(k.values())
+    return k
+
+
+def usd(x):
+    if x < 100 and abs(x - round(x)) > 0.004:
+        return f"${x:,.2f}"
+    return f"${x:,.0f}" if x < 9999.5 else f"${x / 1000:,.1f}k"
+
+
+def ridge_crossings(T, b, net, tol_m=None):
+    """Flow-path cells where this basin's ridge crosses the flow network (one per crossing)."""
+    cell = T["cell"]
+    h, w = T["shape"]
+    tol = tol_m or 1.5 * cell
+    tt = np.arange(b["tL"], b["tR"] + 1e-9, cell / 2)
+    xs, ys = b["x"] + tt * b["v"][0], b["y"] + tt * b["v"][1]
+    r = 2
+    hits = []
+    for x, y in zip(xs, ys):
+        i, j = int((T["y1"] - y) / cell), int((x - T["x0"]) / cell)
+        best = None
+        for di in range(-r, r + 1):
+            for dj in range(-r, r + 1):
+                ii, jj = i + di, j + dj
+                if 0 <= ii < h and 0 <= jj < w and net[ii * w + jj]:
+                    cx_, cy_ = T["x0"] + (jj + 0.5) * cell, T["y1"] - (ii + 0.5) * cell
+                    if math.hypot(cx_ - x, cy_ - y) <= tol and (best is None or T["acc"][ii * w + jj] > T["acc"][best]):
+                        best = ii * w + jj
+        hits.append(best)
+    out_, run = [], None
+    for k in hits + [None]:
+        if k is not None:
+            run = k if run is None or T["acc"][k] > T["acc"][run] else run
+        elif run is not None:
+            out_.append(int(run))
+            run = None
+    # the same stream crossed twice (a bend) counts once
+    keep = []
+    for k in out_:
+        if all(not _same_stream(T, k, q) for q in keep):
+            keep.append(k)
+    return keep
+
+
+def _same_stream(T, a, b, max_m=60.0):
+    """True when b lies on the flow line just below or above a (within max_m)."""
+    n = int(max_m / T["cell"])
+    return b in chain(T, a, n, False) or a in chain(T, b, n, False)
+
+
+def split_sites(T, b, net):
+    """One site on each branch the ridge of basin b crosses, moved up each branch just far enough that a ridge
+    there (at the same height) crosses only its own branch. Returns the cells, or None when the ridge crosses
+    only one branch or a branch has no such site within 150 m."""
+    xs = ridge_crossings(T, b, net)
+    if len(xs) < 2:
+        return None
+    cell = T["cell"]
+    if "_z0full" not in T:
+        T["_z0full"] = fill_nearest(T["z"])
+    z0full = T["_z0full"]
+    H = max(float(b["top"] - b["zc"]), 0.3)
+
+    def design(c):                            # just the ridge line: where it ties in at height H
+        cx, cy, u, v, zc = basin_axis(T, c, z0full)
+        tL, tR, _ = tie_in(T, z0full, cx, cy, v, zc + H, zc)
+        return {"x": cx, "y": cy, "v": v, "tL": tL, "tR": tR}
+
+    sites = []
+    for k in xs:
+        up = chain(T, k, int(150 / cell), True)
+        up = [c for c in up if net[c] and T["acc"][c] >= WASCOB_MIN_AC * M2_PER_AC]
+        if not up:
+            return None
+
+        def single(i):
+            bb = design(up[i])
+            return len(ridge_crossings(T, bb, net)) <= 1
+
+        lo, hi, i = -1, None, 0
+        step = max(1, int(8 / cell))
+        while i < len(up):                    # doubling, then bisection, on the distance up the branch
+            if single(i):
+                hi = i
+                break
+            lo = i
+            i = (i + 1) * 2 - 1 if i else step
+        if hi is None and lo < len(up) - 1 and single(len(up) - 1):
+            hi = len(up) - 1
+        if hi is None:
+            return None
+        while hi - lo > max(1, int(3 / cell)):
+            mid = (lo + hi) // 2
+            if single(mid):
+                hi = mid
+            else:
+                lo = mid
+        sites.append(int(up[hi]))
+    return sites if len(set(sites)) == len(sites) else None
+
+
 def allocate_borrow(need, dist, pool_ok, other_ok, behind_ok, cell):
     """Borrow depth per cell supplying exactly `need` m3 (bank volume) as a smooth, shallow dish: no steps or
     pits. Depth rises from 0 at the edge of the borrow area at BORROW_SIDE_SLOPE (H:V) to BORROW_DEPTH_FT
@@ -1492,7 +1655,42 @@ def wascob_series(T, sysd, P10):
     # pass 2: each basin only holds the runoff from its own (incremental) drainage area. Which basin is
     # upstream of which comes from the flow (not from whose pool a site was found next to). A basin with
     # almost nothing of its own draining to it is dropped: the basins above it already hold that water.
-    cells = [b["cell"] for b in basins]
+    cells, final = _series_designs(T, [b["cell"] for b in basins], P10, sed_rate)
+    # A ridge that crosses two branches of the flow path (near where they join) is tried as one smaller basin on
+    # each branch instead, upstream where they are apart. The whole layout's cost decides, as long as no more
+    # basins fall outside the limits.
+    if SPLIT_BRANCHES:
+        tried = set()
+        for _ in range(4):
+            cost0 = add_costs(T, final)
+            nflag0 = sum(1 for q in final if q["flags"])
+            swap = None
+            for b in final:
+                if b["cell"] in tried:
+                    continue
+                tried.add(b["cell"])
+                ss = split_sites(T, b, net)
+                if not ss or any(x in cells for x in ss):
+                    continue
+                c2, f2 = _series_designs(T, [c for c in cells if c != b["cell"]] + ss, P10, sed_rate)
+                if add_costs(T, f2) < cost0 and sum(1 for q in f2 if q["flags"]) <= nflag0:
+                    swap = (c2, f2)
+                    break
+            if swap is None:
+                break
+            cells, final = swap
+    add_costs(T, final)
+    for k, b in enumerate(final):
+        b["id"] = f"{sysd['id']}{k + 1}"
+    return final, ""
+
+
+def _series_designs(T, cells, P10, sed_rate):
+    """Design basins at these cells as one series: each holds only the runoff from its own (incremental)
+    drainage area. Which basin is upstream of which comes from the flow. A basin with almost nothing of its own
+    draining to it is dropped: the basins above it already hold that water. Returns (cells kept, designs)."""
+    acc = T["acc"]
+    cells = list(dict.fromkeys(int(c) for c in cells))
     min_inc = 0.25 * WASCOB_MIN_AC * M2_PER_AC
     while True:
         is_b = np.zeros(T["N"], bool)
@@ -1505,13 +1703,11 @@ def wascob_series(T, sysd, P10):
         cells.remove(min(weak, key=lambda c: inc[c]))
     final = []
     for c in cells:
-        nb = design_basin_typed(T, c, max(inc[c], cell * cell), P10, sed_rate)
+        nb = design_basin_typed(T, c, max(inc[c], T["cell"] ** 2), P10, sed_rate)
         nb["parent"] = cells.index(down[c]) if down[c] in cells else -1
         nb["total_area_m2"] = acc[c]
         final.append(nb)
-    for k, b in enumerate(final):
-        b["id"] = f"{sysd['id']}{k + 1}"
-    return final, ""
+    return cells, final
 
 
 # ==========================================
@@ -1977,6 +2173,12 @@ def main():
         s["W"] = waterway(T, s, depths)
         s["B"], s["berr"] = wascob_series(T, s, P10)
         s["choice"], s["why"] = recommend(s, s["W"], s["B"], s["berr"])
+        s["cost_b"] = (add_costs(T, s["B"]) + COST_MOBILIZATION_USD) if s["B"] else None
+        s["W"]["cost"] = waterway_cost(s["W"])
+        s["cost_w"] = (s["W"]["cost"]["total"] + COST_MOBILIZATION_USD) if s["W"]["reaches"] else None
+        s["why"] += "; est. cost " + ", ".join(
+            x for x in ((f"WASCOBs {usd(s['cost_b'])}" if s["cost_b"] else ""),
+                        (f"waterway {usd(s['cost_w'])}" if s["cost_w"] else "")) if x)
         ww_dz += s["W"]["dz"]
         for bsn in s["B"]:
             wascob_dz[bsn["rows"], bsn["cols"]] += bsn["dz"]
@@ -2137,7 +2339,8 @@ def main():
     with open(out("earthwork.csv"), "w") as f:
         f.write("system,alternative,item,basin_type,front_slope,back_slope,grass_ac,ridge_base_ft,planter_pass,"
                 "drainage_ac,height_ft,length_ft,"
-                "top_elev_ft,storage_acft,fill_cy,cut_cy,orifice_in,tile_in,top_width_ft,depth_ft,velocity_fps,notes\n")
+                "top_elev_ft,storage_acft,fill_cy,cut_cy,orifice_in,tile_in,top_width_ft,depth_ft,velocity_fps,"
+                "tile_ft,cost_usd,notes\n")
         for s in systems:
             for bsn in s["B"]:
                 bt_ = WASCOB_TYPES[bsn["type"]]
@@ -2146,12 +2349,13 @@ def main():
                         f"{bsn['area_m2'] / M2_PER_AC:.2f},{bsn['height_ft']:.2f},"
                         f"{bsn['length_ft']:.0f},{bsn['top_c'] * M_TO_FT:.2f},{bsn['storage'] / M3_PER_ACFT:.3f},"
                         f"{bsn['fill_m3'] * M3_TO_CY:.0f},{bsn['cut_m3'] * M3_TO_CY:.0f},{bsn['orifice_in']},"
-                        f"{bsn['tile_in']},{bt_['top_ft']:g},,,\"{'; '.join(bsn['flags'] + [x for x in [bsn.get('type_why', '')] if x not in ('', 'fits')])}\"\n")
+                        f"{bsn['tile_in']},{bt_['top_ft']:g},,,{bsn['cost']['tile_ft']:.0f},{bsn['cost']['total']:.0f},"
+                        f"\"{'; '.join(bsn['flags'] + [x for x in [bsn.get('type_why', '')] if x not in ('', 'fits')])}\"\n")
             for r in s["W"]["reaches"]:
                 f.write(f"{s['id']},waterway,reach {r['seg'] + 1}:{r['sta0']:.0f}-{r['sta1']:.0f} ft,,,,,,,{r['area_ac']:.2f},,"
-                        f"{r['sta1'] - r['sta0']:.0f},,,,,,,{r['T']:.0f},{r['D']:.2f},{r['V']:.2f},\"{r['flag']}\"\n")
+                        f"{r['sta1'] - r['sta0']:.0f},,,,,,,{r['T']:.0f},{r['D']:.2f},{r['V']:.2f},,,\"{r['flag']}\"\n")
             f.write(f"{s['id']},waterway,total,,,,,,,,,{s['W']['length_ft']:.0f},,,{s['W']['fill_m3'] * M3_TO_CY:.0f},"
-                    f"{s['W']['cut_m3'] * M3_TO_CY:.0f},,,,,,\n")
+                    f"{s['W']['cut_m3'] * M3_TO_CY:.0f},,,,,,,{s['W']['cost']['total']:.0f},\n")
     outputs.append("earthwork.csv")
     ww_sec = [(s, sec) for s in systems for sec in waterway_sections(T, s)]
     if ww_sec:
@@ -2661,16 +2865,19 @@ def wascob_plan_page(pdf, T, s, wascob_dz, CTX):
         trows.append([bsn["id"], WASCOB_TYPES[bsn["type"]]["label"], f"{bsn['area_m2'] / M2_PER_AC:.1f}", f"{bsn['V_req'] / M3_PER_ACFT:.2f} / {bsn['storage'] / M3_PER_ACFT:.2f}",
                       f"{bsn['height_ft']:.1f}", f"{bsn['top_c'] * M_TO_FT:.1f}", f"{bsn['length_ft']:.0f}",
                       f"{bsn['fill_m3'] * M3_TO_CY:,.0f}", f"{bsn['cut_m3'] * M3_TO_CY:,.0f}" + (f" (+{bsn['import_m3'] * M3_TO_CY:,.0f})" if bsn["import_m3"] > 1 else ""),
-                      f"{bsn['orifice_in']:g}", f"{bsn['tile_in']}"])
+                      f"{bsn['orifice_in']:g}", f"{bsn['tile_in']} x {bsn['cost']['tile_ft']:,.0f}",
+                      usd(bsn["cost"]["total"])])
     tf_ = sum(b_["fill_m3"] for b_ in B) * M3_TO_CY
     tc_ = sum(b_["cut_m3"] for b_ in B) * M3_TO_CY
-    trows.append(["Total", "", f"{s['area_ac']:.1f}", "", "", "", f"{sum(b_['length_ft'] for b_ in B):,.0f}", f"{tf_:,.0f}", f"{tc_:,.0f}", "", ""])
+    trows.append(["Total", "", f"{s['area_ac']:.1f}", "", "", "", f"{sum(b_['length_ft'] for b_ in B):,.0f}", f"{tf_:,.0f}",
+                  f"{tc_:,.0f}", "", f"{sum(b_['cost']['tile_ft'] for b_ in B):,.0f} ft",
+                  usd(sum(b_["cost"]["total"] for b_ in B))])
     hh = min(0.36, 0.022 * (len(trows) + 1.6))
     tax = fig.add_axes([0.04, 0.53 - hh, 0.92, hh])
     tax.axis("off")
     table(tax, trows, ["Basin", "Type", "Drainage\nac", "Storage ac-ft\nneed / built", "Fill\nheight ft", "Top elev\nft (built)",
-                       "Length\nft", "Fill\ncy", "Cut cy\n(import)", "Orifice\nin", "Tile\nin"], [0, 0, 1, 1],
-          [0.06, 0.10, 0.07, 0.13, 0.08, 0.09, 0.07, 0.09, 0.11, 0.10, 0.10], fs=6.6)
+                       "Length\nft", "Fill\ncy", "Cut cy\n(import)", "Orifice\nin", "Tile\nin x ft", "Est.\ncost"],
+          [0, 0, 1, 1], [0.05, 0.09, 0.07, 0.12, 0.07, 0.08, 0.07, 0.08, 0.10, 0.07, 0.11, 0.09], fs=6.4)
     flags = [f"{b_['id']} ({WASCOB_TYPES[b_['type']]['label'].lower()}" + (f", {b_['grass_ac']:.2f} ac grassed" if b_["grass_ac"] > 0.005 else "")
              + f"): " + "; ".join(b_["flags"] + ([b_["type_why"]] if b_.get("type_why") not in (None, "", "fits") else []))
              for b_ in B if b_["flags"] or b_.get("type_why") not in (None, "", "fits") or b_["grass_ac"] > 0.005]
@@ -2678,7 +2885,11 @@ def wascob_plan_page(pdf, T, s, wascob_dz, CTX):
            f"Fill = compacted embankment incl. {SETTLEMENT:.0%} settlement; cut = borrow from the basin floor "
            f"(smooth dish up to {BORROW_DEPTH_FT:g}-{BORROW_MAX_DEPTH_FT:g} ft deep, edges at {BORROW_SIDE_SLOPE:g}:1; "
            f"then just upstream of the pool) = fill + {SHRINK:.0%} "
-           "shrink, so the earthwork balances with no haul-in. Elevations are in the survey's datum (feet)."]
+           "shrink, so the earthwork balances with no haul-in. Elevations are in the survey's datum (feet).",
+           f"Est. cost (installed, edit the COST_ settings to local prices): fill {usd(COST_EARTH_USD_CY)}/cy, riser "
+           f"{usd(COST_RISER_USD)} each, outlet tile by size to the next basin down or the field outlet, seeding "
+           f"{usd(COST_SEED_USD_AC)}/ac; + {usd(COST_MOBILIZATION_USD)} mobilization = {usd(s['cost_b'] or 0)} for "
+           f"system {s['id']}" + (f" (grassed waterway instead: {usd(s['cost_w'])})." if s.get("cost_w") else ".")]
     txt += flags[:5]
     fig.text(0.05, 0.53 - hh - 0.02, "\n".join(textwrap.fill("• " + t_, 135, subsequent_indent="   ") for t_ in txt),
              fontsize=6.8, va="top", color="#222222", linespacing=1.4)
@@ -2726,6 +2937,10 @@ def waterway_page(pdf, T, s, CTX):
            + (f"spreading the extra cut up to {W['spread']['t_ft']:.2f} ft thick" if W["spread"]["t_ft"] > 0 else
               f"borrowing the missing fill up to {-W['spread']['t_ft']:.2f} ft deep")
            + f" in a {W['spread']['width_ft']:.0f} ft band each side, feathered at both edges. Cross sections next page.",
+           f"Est. cost: shaping {usd(W['cost']['earthwork'])} ({usd(COST_WW_EARTH_USD_CY)}/cy of cut), seeding "
+           f"{usd(W['cost']['seeding'])} ({usd(COST_SEED_USD_AC)}/ac), + {usd(COST_MOBILIZATION_USD)} mobilization = "
+           f"{usd(s['cost_w'] or 0)}" + (f" (WASCOBs instead: {usd(s['cost_b'])})" if s.get("cost_b") else "")
+           + ". The seeded area also comes out of crop production.",
            f"Recommended for system {s['id']}: {'YES' if s['choice'] == 'waterway' else 'no'} - {s['why']}.",
            "Seed a sod-forming grass and keep it out of the crop rotation; a stone or tile outlet may be needed where "
            "the waterway leaves the field. Long waterways with wet bottoms usually need tile under them."]

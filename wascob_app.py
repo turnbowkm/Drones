@@ -174,6 +174,19 @@ def read_edge(path, crs):
 # ==========================================
 # DESIGN
 # ==========================================
+COST0 = {"earth": ag.COST_EARTH_USD_CY, "riser": ag.COST_RISER_USD, "seed": ag.COST_SEED_USD_AC,
+         "mob": ag.COST_MOBILIZATION_USD, "tile_pct": 100.0}
+TILE0 = dict(ag.COST_TILE_USD_FT)
+
+
+def apply_costs(C):
+    ag.COST_EARTH_USD_CY = C["earth"]
+    ag.COST_RISER_USD = C["riser"]
+    ag.COST_SEED_USD_AC = C["seed"]
+    ag.COST_MOBILIZATION_USD = C["mob"]
+    ag.COST_TILE_USD_FT = {k: v * C["tile_pct"] / 100 for k, v in TILE0.items()}
+
+
 def apply_params(P):
     """Push the sidebar settings into the design module's config."""
     ag.WASCOB_FREEBOARD_FT = P["freeboard"]
@@ -304,6 +317,10 @@ def design_all(F, placements, P):
         out.append(b)
     if len(_design_cache) > 400:
         _design_cache.clear()
+    # ridges that cross more than one branch of the flow path (they could be split into one basin per branch)
+    net = stream_net(F)
+    for b in out:
+        b["branches"] = len(ag.ridge_crossings(T, b, net))
     # basins that run into each other
     for i, a in enumerate(out):
         for b in out[i + 1:]:
@@ -327,6 +344,14 @@ def stream_cells(F):
         _STREAMS.clear()
         _STREAMS[key] = (cells, np.asarray(xs, float), np.asarray(ys, float))
     return _STREAMS[key]
+
+
+def stream_net(F):
+    """Bool mask (flat) of the drawn flow path cells."""
+    cells, _, _ = stream_cells(F)
+    m = np.zeros(F["T"]["N"], bool)
+    m[cells] = True
+    return m
 
 
 def stream_hit(F, x, y, max_m):
@@ -404,6 +429,8 @@ def basin_rows(designs):
             "Grassed (ac)": round(b["grass_ac"], 2),
             "Orifice (in)": b["orifice_in"],
             "Tile (in)": b["tile_in"],
+            "Tile run (ft)": round(b["cost"]["tile_ft"]) if b.get("cost") else None,
+            "Est. cost ($)": round(b["cost"]["total"]) if b.get("cost") else None,
             "Planter pass": b["pass_pos"][0],
             "Drains to": b["down"] or "outlet",
             "Checks": "; ".join(flags) or "OK",
@@ -597,6 +624,8 @@ table.table tr.sel-row td { background:var(--ag-sel-row); }
 .e-pin.sel { width:20px; height:20px; background:#ff3fb4; border-color:#fff; }
 .e-pin.first { background:#ff3fb4; }
 .b-move { pointer-events:none; }
+.leaflet-marker-icon:has(> .b-move) { pointer-events:none !important; background:transparent !important;
+  border:none !important; }
 .b-move svg { overflow:visible; }
 .b-move .rl { pointer-events:stroke; cursor:move; }
 .b-move .hd { pointer-events:all; cursor:move; }
@@ -669,6 +698,8 @@ EDGE_DRAG_JS = """
     if (h.classList.contains('b-move')) {
       if (Math.hypot(dx, dy) >= 4)
         Shiny.setInputValue('berm_drag', {id: h.dataset.id, dx: dx, dy: dy, t: Date.now()}, {priority: 'event'});
+      else                                   // a plain click on the outline opens the basin's popup
+        Shiny.setInputValue('berm_click', {id: h.dataset.id, t: Date.now()}, {priority: 'event'});
       springBack(s0.icon, s0.ml, s0.mt);
       return;
     }
@@ -739,6 +770,22 @@ app_ui = ui.page_sidebar(
                 icon=icon_svg("sliders"),
             ),
             ui.accordion_panel(
+                "Costs",
+                ui.layout_columns(
+                    num("c_earth", "Fill $/cy", COST0["earth"], 0.25, 0,
+                        tip="Embankment: borrow, carry, place and compact, per cubic yard of fill."),
+                    num("c_riser", "Riser $ each", COST0["riser"], 50, 0, tip="Tile inlet riser with orifice plate."),
+                    num("c_seed", "Seeding $/ac", COST0["seed"], 25, 0, tip="Grassed slopes: seedbed, seed, mulch."),
+                    num("c_tile", "Tile price %", COST0["tile_pct"], 5, 0,
+                        tip="Outlet tile, installed: 100% = $3/ft for 4 in up to $14/ft for 12 in. The tile runs to "
+                            "the next basin down or to where the water leaves the field."),
+                    num("c_mob", "Mobilization $", COST0["mob"], 100, 0, tip="Once for the job."),
+                    col_widths=(6, 6), gap="0.5rem"),
+                ui.div("Installed contractor prices: set them to yours. Cost-share is not taken off.",
+                       class_="hint"),
+                icon=icon_svg("dollar-sign"),
+            ),
+            ui.accordion_panel(
                 "Ridge dimensions",
                 ui.div("Slopes are horizontal : 1 vertical.", class_="hint mb-1"),
                 type_dims("broad"), type_dims("grassback"), type_dims("narrow"),
@@ -792,6 +839,8 @@ app_ui = ui.page_sidebar(
         ui.value_box(ui.span(icon_svg("trowel", height="0.95em"), " Fill / cut"), ui.output_text("vb_fc"), "cubic yards"),
         ui.value_box(ui.span(icon_svg("scale-balanced", height="0.95em"), " Earthwork"), ui.output_text("vb_bal"), ui.output_text("vb_bal_sub")),
         ui.value_box(ui.span(icon_svg("triangle-exclamation", height="0.95em"), " Checks"), ui.output_text("vb_chk"), "basins to review"),
+        ui.value_box(ui.span(icon_svg("dollar-sign", height="0.95em"), " Est. cost"), ui.output_text("vb_cost"),
+                     ui.output_text("vb_cost_sub")),
         width="170px", fill=False, heights_equal="row",
     ),
     ui.layout_columns(
@@ -803,6 +852,7 @@ app_ui = ui.page_sidebar(
                     ui.div(class_="spacer"),
                     ui.tooltip(ibtn("auto", "Auto-place", "wand-magic-sparkles"),
                                "Lay out a WASCOB series on every flow system, like the report does."),
+                    ui.tooltip(ibtn("undo_pl", "Undo", "rotate-left"), "Undo the last basin change"),
                     ibtn("unzoom", "Full field", "expand"),
                     ui.tooltip(ibtn("clear", "Clear", "trash"), "Remove all basins"),
                     class_="toolbar"),
@@ -927,9 +977,62 @@ def server(input, output, session):
             with open(p, "w") as fh:
                 json.dump(pl, fh, indent=1)
 
-    def set_placements(pl):
+    def set_placements(pl, undoable=True):
+        if undoable:
+            UNDO.append(list(placements.get()))
+            del UNDO[:-30]
         placements.set(pl)
         save_layout(pl)
+
+    UNDO = []
+
+    @reactive.effect
+    @reactive.event(input.undo_pl)
+    def _undo_pl():
+        if not UNDO:
+            ui.notification_show("Nothing to undo.", duration=3)
+            return
+        pl = UNDO.pop()
+        set_placements(pl, undoable=False)
+        if selected.get() not in {p["id"] for p in pl}:
+            selected.set(pl[0]["id"] if pl else None)
+            pop_for.set(None)
+
+    def split_basin(bid):
+        """Replace a basin whose ridge crosses several branches with one basin per branch; report the cost."""
+        F = FIELD.get()
+        b = dmap().get(bid)
+        if F is None or b is None:
+            return
+        T = F["T"]
+        net = stream_net(F)
+        with ui.Progress() as pg:
+            pg.set(0.3, message=f"Finding a site on each branch above {bid}...")
+            ss = ag.split_sites(T, b, net)
+            if not ss:
+                ui.notification_show("No site on each branch where the ridges stay apart (within 150 ft up).",
+                                     type="warning", duration=6)
+                return
+            pl = placements.get()
+            taken = {q["cell"] for q in pl if q["id"] != bid}
+            ss = [c for c in ss if c not in taken]
+            if len(ss) < 2:
+                ui.notification_show("Another basin is already on one of the branches.", type="warning")
+                return
+            new = [{"id": new_id(), "cell": int(c), "type": "default"} for c in ss]
+            trial = [q for q in pl if q["id"] != bid] + new
+            pg.set(0.7, message="Designing the new basins...")
+            P = params()
+            before = sum(q["cost"]["total"] for q in designs())
+            D2 = design_all(F, trial, P)
+            apply_costs(cost_params())
+            after = ag.add_costs(T, D2)
+        set_placements(trial)
+        select(new[0]["id"])
+        names = " + ".join(q["id"] for q in new)
+        ui.notification_show(f"{bid} split into {names}. Layout cost {ag.usd(before)} → {ag.usd(after)} "
+                             f"({'saves' if after < before else 'adds'} {ag.usd(abs(after - before))}). "
+                             "Undo puts it back.", type="message" if after < before else "warning", duration=10)
 
     def new_id():
         counter["n"] += 1
@@ -1004,7 +1107,15 @@ def server(input, output, session):
             P = params()
         except ValueError:
             return []
-        return design_all(F, placements.get(), P)
+        D = design_all(F, placements.get(), P)
+        apply_costs(cost_params())
+        ag.add_costs(F["T"], D)
+        return D
+
+    def cost_params():
+        C = {"earth": input.c_earth(), "riser": input.c_riser(), "seed": input.c_seed(), "tile_pct": input.c_tile(),
+             "mob": input.c_mob()}
+        return {k: (COST0[k] if v is None else float(v)) for k, v in C.items()}
 
     def dmap():
         return {b["id"]: b for b in designs()}
@@ -1129,7 +1240,10 @@ def server(input, output, session):
               ("Drains", f"{b['area_m2'] / ag.M2_PER_AC:.2f} ac"),
               ("Storage", f"{b['storage'] / ag.M3_PER_ACFT:.2f} ac-ft"),
               ("Needs", f"{b['V_req'] / ag.M3_PER_ACFT:.2f} ac-ft"),
-              ("Fill / cut", f"{b['fill_m3'] * ag.M3_TO_CY:,.0f} / {b['cut_m3'] * ag.M3_TO_CY:,.0f} cy")]
+              ("Fill / cut", f"{b['fill_m3'] * ag.M3_TO_CY:,.0f} / {b['cut_m3'] * ag.M3_TO_CY:,.0f} cy"),
+              ("Est. cost", ag.usd(b["cost"]["total"]) if b.get("cost") else "–"),
+              ("Tile run", f"{b['cost']['tile_ft']:,.0f} ft × {b['tile_in']} in" if b.get("cost") else "–"),
+              ("Earthwork", ag.usd(b["cost"]["earthwork"]) if b.get("cost") else "–")]
         h = [f'<div class="pop"><h6>{b["id"]} · {ag.WASCOB_TYPES[b["type"]]["label"]}</h6>',
              f'<div class="sub">{"ridge length set by you" if setlen else "ridge length from the design storage"}</div>',
              '<div class="kv">' + "".join(f"<div><span>{k}</span><b>{v}</b></div>" for k, v in kv) + "</div>",
@@ -1142,6 +1256,10 @@ def server(input, output, session):
              f'{opts}</select></div>',
              f'<div class="row2"><span class="lbl">Flow</span><button onclick="{act("up")}">Upstream</button>'
              f'<button onclick="{act("down")}">Downstream</button></div>',
+             (f'<div class="row2"><span class="lbl">Branches</span><span class="sub" style="margin:0">ridge crosses '
+              f'{b["branches"]} branches</span><button onclick="{act("split")}" title="Replace it with one smaller '
+              f'basin on each branch, upstream where they are apart, and compare the cost">Split</button></div>'
+              if b.get("branches", 0) >= 2 else ""),
              '<div class="sub">Move it: drag its dashed outline on the map.</div>',
              f'<div class="row2"><button class="danger" onclick="{act("delete")}" style="margin-left:auto">'
              f'Delete basin</button></div>']
@@ -1201,6 +1319,8 @@ def server(input, output, session):
             ui.update_select("sel_type", selected=a.get("v", "default"))
         elif kind in ("up", "down"):
             move(kind == "up")
+        elif kind == "split":
+            split_basin(bid)
 
 
     @reactive.effect
@@ -1517,6 +1637,13 @@ def server(input, output, session):
                                                 class_name="b-move-icon"))]
 
     @reactive.effect
+    @reactive.event(input.berm_click)
+    def _berm_click():
+        bid = (input.berm_click() or {}).get("id")
+        if bid in dmap():
+            select(bid)
+
+    @reactive.effect
     @reactive.event(input.berm_drag)
     def _berm_drag():
         """A basin dropped somewhere: it goes onto the nearest flow path (concentrated flow) to the drop point."""
@@ -1755,6 +1882,8 @@ def server(input, output, session):
                 stat("Orifice", f"{b['orifice_in']:g} in"),
                 stat("Tile", f"{b['tile_in']} in"),
                 stat("Grassed", f"{b['grass_ac']:.2f} ac"),
+                stat("Tile run", f"{b['cost']['tile_ft']:,.0f} ft") if b.get("cost") else None,
+                stat("Est. cost", ag.usd(b["cost"]["total"])) if b.get("cost") else None,
                 class_="stat-grid"),
             ui.div(ui.span("Planter: ", class_="hint"), b["pass_pos"][0] or "passes off", class_="mt-2")
             if b["pass_pos"][0] else None,
@@ -1830,6 +1959,16 @@ def server(input, output, session):
     def vb_bal_sub():
         D, f, c, imp = tot()
         return "no haul-in" if D and imp <= 1 else ("needs import" if D else "")
+
+    @render.text
+    def vb_cost():
+        D = designs()
+        return ag.usd(sum(b["cost"]["total"] for b in D) + cost_params()["mob"]) if D else "$0"
+
+    @render.text
+    def vb_cost_sub():
+        D = designs()
+        return f"incl. {ag.usd(cost_params()['mob'])} mobilization" if D else "installed"
 
     @render.text
     def vb_chk():
