@@ -2840,6 +2840,7 @@ def main():
                 wascob_plan_page(pdf, T, s, wascob_dz, CTX)
                 if s["B"][0].get("net"):
                     tile_page(pdf, T, s["B"][0]["net"], f"System {s['id']}: Risers and Outlet Tile")
+                specs_page(pdf, s["B"], s["B"][0].get("net"), f"System {s['id']}: Construction Specifications and O&M")
             if s["W"]["reaches"]:
                 waterway_page(pdf, T, s, CTX)
                 waterway_sections_page(pdf, T, s)
@@ -3030,6 +3031,87 @@ def tile_page(pdf, T, net, title, B=None):
         fig.text(0.05, 0.05, "\n".join(textwrap.fill("Check: " + f_.replace("tile outlet: ", "outlet: ")
                                                      .replace("tile: ", ""), 150) for f_ in fl),
                  fontsize=6.5, color="#9a3b00", va="top")
+    pdf.savefig(fig, dpi=200)
+    plt.close(fig)
+
+
+def specs_page(pdf, B, net, title):
+    """Construction specifications and the operation and maintenance plan (NRCS 638 Plans and Specifications /
+    O&M minimums), with each basin's construction numbers."""
+    fig = page(title, "What the contractor builds and what the operator maintains, per NRCS Conservation Practice "
+                      "Standard 638 (Water and Sediment Control Basin). Elevations in the survey datum (ft); planning "
+                      "numbers from the drone terrain: a construction survey and soils check set the final ones.")
+    risers = {r["id"]: r for r in (net["risers"] if net else [])}
+    rows = []
+    for b in B:
+        t = WASCOB_TYPES[b["type"]]
+        settled = b["height_ft"] / (1 + SETTLEMENT)
+        r = risers.get(b.get("id"))
+        rows.append([b.get("id", ""), t["label"], f"{settled:.1f} / {b['height_ft']:.1f}", f"{b['top_c'] * M_TO_FT:.1f}",
+                     f"{b.get('top_ft', t['top_ft']):g}", f"{t['front']:g}:1 / {t['back']:g}:1",
+                     f"{b['length_ft']:.0f}", f"{b.get('water_depth_ft', 0):.1f}",
+                     f"{b['cutoff_ft']:.0f}" if b.get("cutoff_ft", 0) > 0 else "-",
+                     f"{r['inv'] * M_TO_FT:.2f} / {r['top'] * M_TO_FT:.2f}" if r else "-", f"{b['orifice_in']:g}"])
+    tax = fig.add_axes([0.05, 0.66, 0.90, 0.20])
+    tax.axis("off")
+    hh = min(1.0, 0.11 * (len(rows) + 1.6))
+    table(tax, rows, ["Basin", "Type", "Height ft\nsettled / built", "Top elev\nbuilt ft", "Top\nwidth ft",
+                      "Slopes\nfront / back", "Length\nft", "Water\ndepth ft", "Cutoff\nft", "Riser invert /\ntop ft",
+                      "Orifice\nin"], [0, 1 - hh, 1, hh],
+          [0.07, 0.10, 0.12, 0.09, 0.07, 0.11, 0.07, 0.08, 0.07, 0.13, 0.07], fs=6.6)
+    cut_ids = [b.get("id", "") for b in B if b.get("cutoff_ft", 0) > 0]
+    o = net["outlets"][0] if net else None
+    spec = [
+        "Layout and safety: stake the ridge centerlines, borrow areas, risers and tile from the plan files "
+        "(LandXML / GeoJSON / tile.csv). Call 811 for utilities before digging.",
+        "Topsoil: where needed to keep productivity, strip the topsoil from the footprint and borrow areas, stockpile "
+        "it away from the work and spread it back over the disturbed ground when done.",
+        "Foundation: strip vegetation, crop residue, roots and large rocks from the embankment footprint and "
+        "scarify the surface before placing fill (and before any cutoff).",
+        (f"Foundation cutoff (638; CPS 378 criteria): {', '.join(cut_ids)} hold more than {CUTOFF_WATER_FT:g} ft of "
+         f"water. Dig a cutoff trench under the centerline along those lengths, at least {CUTOFF_BOTTOM_FT:g} ft wide "
+         f"at the bottom with {CUTOFF_SIDE:g}:1 sides, about {CUTOFF_DEPTH_FT:g} ft deep or into a less permeable "
+         "layer, and backfill it with compacted fill. Add seepage control if the soils check calls for it."
+         if cut_ids else f"Foundation cutoff: no ridge holds more than {CUTOFF_WATER_FT:g} ft of water, so none "
+                         "is required (638)."),
+        f"Embankment: fill from the borrow areas shown, free of sod, roots, frozen soil and rocks over 6 in, placed "
+        f"in layers no thicker than 8 in and compacted by routing the equipment over each layer. Build to the "
+        f"built top elevation ({SETTLEMENT:.0%} over the settled height; 638 needs at least "
+        f"{SETTLEMENT_MIN_638:.0%}), with the top width and slopes in the table (638 Table 1; slopes no steeper than "
+        f"{WASCOB_STEEPEST_SLOPE:g}:1, front + back at least {WASCOB_MIN_COMBINED_SLOPE:g}).",
+        f"Borrow: dig the basin floor as planned (smooth dish, edges no steeper than {BORROW_SIDE_SLOPE:g}:1) and "
+        "leave it draining to the riser: the riser must stay the lowest spot in the basin.",
+        f"Riser and outlet tile: riser at the basin's low spot by the berm with a {RISER_HEIGHT_FT:g} ft standpipe and "
+        "the orifice in the table, on firm bedding. Lay the tile in straight runs to the riser of the basin below "
+        f"and on to the outlet at the grades and inverts on the tile page, at least {TILE_MIN_COVER_FT:g} ft "
+        "under the finished ground, with laser grade control and compacted backfill around the pipe.",
+        (f"Outlet: last {TILE_OUTLET_PIPE_FT:g} ft rigid pipe with an animal guard, invert "
+         f"{o['inv'] * M_TO_FT:.2f} ft, {TILE_OUTLET_ABOVE_FT:g} ft above the channel bottom, onto riprap; the "
+         "outlet must be stable (638)." if o else "Outlet: stable, with a rigid outlet pipe, animal guard and riprap."),
+        "Vegetation: seed all non-farmed disturbed areas (grassed slopes) with permanent vegetation as soon as "
+        "possible (CPS 342); use temporary cover or mulch (CPS 484) until it is established.",
+        "Farmability: farmed slopes are flat enough for the equipment; plant parallel to the ridges where possible.",
+    ]
+    om = [
+        "Inspect the basins, risers and outlet periodically and right after every significant runoff event.",
+        "Repair or replace damaged parts promptly: eroded or settled ridges, broken risers, crushed or blocked tile.",
+        "Keep the ridge top at its design height and the outlet at its design elevation.",
+        "Remove sediment from the basins when it builds up, to keep their storage and grade.",
+        "Clean the riser inlets regularly; repair or replace inlets hit by equipment; remove sediment around each "
+        "inlet so it stays the lowest spot in the basin.",
+        "Mow the grassed areas and keep trees and brush off the ridges; schedule mowing outside the peak nesting "
+        "season.",
+        "Tell everyone operating in the field about the steep slopes on the basins.",
+    ]
+    y = 0.66 + 0.20 * (1 - hh) - 0.035
+    fig.text(0.05, y, "Construction specifications", fontsize=9, fontweight="bold", color=NAVY, va="top")
+    txt = "\n".join(textwrap.fill(f"{i + 1}. {t_}", 150, subsequent_indent="    ") for i, t_ in enumerate(spec))
+    fig.text(0.05, y - 0.02, txt, fontsize=6.6, va="top", color="#222222", linespacing=1.4)
+    n_lines = txt.count("\n") + 1
+    y2 = y - 0.035 - n_lines * 0.0118
+    fig.text(0.05, y2, "Operation and maintenance plan", fontsize=9, fontweight="bold", color=NAVY, va="top")
+    fig.text(0.05, y2 - 0.02, "\n".join(textwrap.fill("• " + t_, 150, subsequent_indent="   ") for t_ in om),
+             fontsize=6.6, va="top", color="#222222", linespacing=1.4)
     pdf.savefig(fig, dpi=200)
     plt.close(fig)
 

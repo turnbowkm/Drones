@@ -175,6 +175,7 @@ def read_edge(path, crs):
 # DESIGN
 # ==========================================
 COST0 = {"earth": ag.COST_EARTH_USD_CY, "riser": ag.COST_RISER_USD, "seed": ag.COST_SEED_USD_AC,
+         "cutoff": ag.COST_CUTOFF_USD_CY,
          "mob": ag.COST_MOBILIZATION_USD, "tile_pct": 100.0}
 TILE0 = dict(ag.COST_TILE_USD_FT)
 
@@ -183,6 +184,7 @@ def apply_costs(C):
     ag.COST_EARTH_USD_CY = C["earth"]
     ag.COST_RISER_USD = C["riser"]
     ag.COST_SEED_USD_AC = C["seed"]
+    ag.COST_CUTOFF_USD_CY = C.get("cutoff", ag.COST_CUTOFF_USD_CY)
     ag.COST_MOBILIZATION_USD = C["mob"]
     ag.COST_TILE_USD_FT = {k: v * C["tile_pct"] / 100 for k, v in TILE0.items()}
 
@@ -190,8 +192,8 @@ def apply_costs(C):
 def apply_params(P):
     """Push the sidebar settings into the design module's config."""
     ag.WASCOB_FREEBOARD_FT = P["freeboard"]
-    ag.WASCOB_MAX_FILL_FT = P["max_fill"]
-    ag.SETTLEMENT = P["settle"] / 100
+    ag.WASCOB_MAX_FILL_FT = min(P["max_fill"], ag.WASCOB_MAX_HEIGHT_638_FT)
+    ag.SETTLEMENT = max(P["settle"] / 100, ag.SETTLEMENT_MIN_638)
     ag.SHRINK = P["shrink"] / 100
     ag.CURVE_NUMBER = P["cn"]
     ag.SEDIMENT_YEARS = P["sed_years"]
@@ -370,7 +372,7 @@ def to_full(T, b, arr, fill=0):
     return full
 
 
-def basin_3d_fig(F, D, b, show_all=False, ve=3.0, view="proposed", dark=False, max_n=170, xray=False):
+def basin_3d_fig(F, D, b, show_all=False, ve=3.0, view="proposed", dark=False, max_n=340, xray=False):
     """Interactive 3D (plotly) of the ground around basin b (or every basin): the drone photo draped on the
     proposed surface, the berm brown, the borrow orange, the basin full of water at the design storm (shaded by
     depth), and the tile as straight runs at its real depth with the risers (xray: see-through ground)."""
@@ -398,7 +400,11 @@ def basin_3d_fig(F, D, b, show_all=False, ve=3.0, view="proposed", dark=False, m
     z0 = zb[R, C]
     d_ = dz[R, C] if view == "proposed" else np.zeros_like(z0)
     zz = z0 + d_
-    col = F["rgb"][R, C].astype(float).copy()
+    # the photo averaged over each mesh cell (not single picked pixels), so it reads as crisply as in the PDF
+    win_rgb = F["rgb"][r0:r1, c0:c1].astype(np.float32)
+    if st > 1:
+        win_rgb = ag.ndi.uniform_filter(win_rgb, size=(st, st, 1), mode="nearest")
+    col = win_rgb[::st, ::st].astype(float)[:zz.shape[0], :zz.shape[1]].copy()
     fill_a = np.clip(d_ / 0.15, 0, 1)[..., None]
     cut_a = np.clip(-d_ / 0.15, 0, 1)[..., None] * 0.6
     col = col * (1 - fill_a) + BERM * fill_a
@@ -416,7 +422,7 @@ def basin_3d_fig(F, D, b, show_all=False, ve=3.0, view="proposed", dark=False, m
     rgb = (np.clip(col.reshape(-1, 3), 0, 1) * 255).astype(int)
     vcol = [f"rgb({r},{g},{bb})" for r, g, bb in rgb]
     data = [go.Mesh3d(x=XX.ravel(), y=YY.ravel(), z=ZZ.ravel(), i=I, j=J, k=K, vertexcolor=vcol, flatshading=False,
-                      lighting=dict(ambient=0.75, diffuse=0.6, specular=0.05, roughness=0.9),
+                      lighting=dict(ambient=0.92, diffuse=0.22, specular=0.0, roughness=1.0, fresnel=0.0),
                       lightposition=dict(x=-1e4, y=1e4, z=5e4), hoverinfo="skip", name="ground",
                       opacity=0.6 if (xray and view == "proposed") else 1.0)]
     if view == "proposed":
@@ -539,6 +545,8 @@ def basin_rows(designs):
             "Top elev (ft)": round(b["top_c"] * FT, 1),
             "Length (ft)": round(b["length_ft"]),
             "Base (ft)": round(b["base_ft"]),
+            "Top width (ft)": round(b.get("top_ft", 0), 1),
+            "Cutoff (ft)": round(b.get("cutoff_ft", 0)),
             "Fill (cy)": round(b["fill_m3"] * ag.M3_TO_CY),
             "Cut (cy)": round(b["cut_m3"] * ag.M3_TO_CY),
             "Import (cy)": round(imp) if imp > 1 else 0,
@@ -621,7 +629,7 @@ def write_report(F, D, P, C, path, field_name=""):
                 "Cut (-) / fill (+), ft; blue = water at the design storm")
         rows = [[b["id"], ag.WASCOB_TYPES[b["type"]]["label"], f"{b['area_m2'] / ag.M2_PER_AC:.1f}",
                  f"{b['length_ft']:.0f}", f"{b['fill_m3'] * ag.M3_TO_CY:,.0f}",
-                 ag.usd(b["cost"]["earthwork"]), ag.usd(b["cost"]["riser"]),
+                 ag.usd(b["cost"]["earthwork"] + b["cost"].get("cutoff", 0)), ag.usd(b["cost"]["riser"]),
                  f"{b['tile_in']} in x {b['cost']['tile_ft']:,.0f} ft = {ag.usd(b['cost']['tile'])}",
                  ag.usd(b["cost"]["seeding"]), ag.usd(b["cost"]["total"]),
                  "review" if b["flags"] or b.get("overlaps") else "OK"] for b in D]
@@ -630,11 +638,12 @@ def write_report(F, D, P, C, path, field_name=""):
                      f"{sum(b['fill_m3'] for b in D) * ag.M3_TO_CY:,.0f}", "", "", "", "", ag.usd(total), ""])
         tax = fig.add_axes([0.05, 0.08, 0.90, 0.34])
         tax.axis("off")
-        ag.table(tax, rows, ["Basin", "Type", "Drains\nac", "Length\nft", "Fill\ncy", "Earthwork", "Riser",
+        ag.table(tax, rows, ["Basin", "Type", "Drains\nac", "Length\nft", "Fill\ncy", "Earthwork\n+ cutoff", "Riser",
                              "Outlet tile", "Seeding", "Est. cost", "Checks"], [0, 1 - min(1, 0.06 * (len(rows) + 1)), 1,
                                                                                min(1, 0.06 * (len(rows) + 1))],
                  [0.11, 0.10, 0.06, 0.07, 0.06, 0.09, 0.07, 0.19, 0.08, 0.09, 0.06], fs=6.6)
-        ag.foot(fig, f"Unit prices: fill {ag.usd(C['earth'])}/cy, riser {ag.usd(C['riser'])}, tile at "
+        ag.foot(fig, f"Unit prices: fill {ag.usd(C['earth'])}/cy, foundation cutoff {ag.usd(C.get('cutoff', 0))}/cy, "
+                     f"riser {ag.usd(C['riser'])}, tile at "
                      f"{C['tile_pct']:.0f}% of the standard price list, seeding {ag.usd(C['seed'])}/ac, mobilization "
                      f"{ag.usd(C['mob'])}. Installed contractor prices, before cost-share. Outlet tile: each basin's own tile "
                      "plus its share (by flow) of the tile it shares with the basins below, to the outlet. Quantities are planning estimates from the drone "
@@ -648,6 +657,7 @@ def write_report(F, D, P, C, path, field_name=""):
             ag.wascob_plan_page(pdf, T, system(B, f"layout ({k + 1} of {n})" if n > 1 else "layout"), dz, CTX)
         if D[0].get("net"):
             ag.tile_page(pdf, T, D[0]["net"], "Risers and Outlet Tile")
+        ag.specs_page(pdf, D, D[0].get("net"), "Construction Specifications and O&M")
     return path
 
 
@@ -984,12 +994,14 @@ app_ui = ui.page_sidebar(
                 ui.layout_columns(
                     num("freeboard", "Freeboard ft", ag.WASCOB_FREEBOARD_FT, 0.25, 0,
                         tip="Height of the ridge top above the full design water level."),
-                    num("max_fill", "Max fill ft", ag.WASCOB_MAX_FILL_FT, 0.5, 1,
-                        tip="Ridges taller than this are flagged; the basin is held to this height."),
+                    num("max_fill", "Max fill ft", ag.WASCOB_MAX_FILL_FT, 0.5, 1, ag.WASCOB_MAX_HEIGHT_638_FT,
+                        tip="Ridges taller than this are flagged; the basin is held to this height (638 allows "
+                            "15 ft settled)."),
                     col_widths=(6, 6), gap="0.5rem"),
                 ui.layout_columns(
-                    num("settle", "Settlement %", ag.SETTLEMENT * 100, 1, 0,
-                        tip="The ridge is built this much higher so it settles to the design height."),
+                    num("settle", "Settlement %", ag.SETTLEMENT * 100, 1, ag.SETTLEMENT_MIN_638 * 100,
+                        tip="The ridge is built this much higher so it settles to the design height (638: at "
+                            "least 5%)."),
                     num("shrink", "Shrink %", ag.SHRINK * 100, 1, 0,
                         tip="Compacted fill needs this much more cut. Cut = fill x (1 + shrink)."),
                     col_widths=(6, 6), gap="0.5rem"),
@@ -1014,9 +1026,12 @@ app_ui = ui.page_sidebar(
                         tip="Embankment: borrow, carry, place and compact, per cubic yard of fill."),
                     num("c_riser", "Riser $ each", COST0["riser"], 50, 0, tip="Tile inlet riser with orifice plate."),
                     num("c_seed", "Seeding $/ac", COST0["seed"], 25, 0, tip="Grassed slopes: seedbed, seed, mulch."),
+                    num("c_cutoff", "Cutoff $/cy", COST0["cutoff"], 0.25, 0,
+                        tip="Foundation cutoff trench (638: ridges holding over 3 ft of water): dig and backfill "
+                            "with compacted fill."),
                     num("c_tile", "Tile price %", COST0["tile_pct"], 5, 0,
-                        tip="Outlet tile, installed: 100% = $3/ft for 4 in up to $14/ft for 12 in. The tile runs to "
-                            "the next basin down or to where the water leaves the field."),
+                        tip="Outlet tile, installed: 100% = $3/ft for 4 in up to $14/ft for 12 in. Each basin's tile runs to "
+                            "the riser of the next basin down, or to the outlet."),
                     num("c_mob", "Mobilization $", COST0["mob"], 100, 0, tip="Once for the job."),
                     col_widths=(6, 6), gap="0.5rem"),
                 ui.div("Installed contractor prices: set them to yours. Cost-share is not taken off.",
@@ -1379,7 +1394,7 @@ def server(input, output, session):
 
     def cost_params():
         C = {"earth": input.c_earth(), "riser": input.c_riser(), "seed": input.c_seed(), "tile_pct": input.c_tile(),
-             "mob": input.c_mob()}
+             "mob": input.c_mob(), "cutoff": input.c_cutoff()}
         return {k: (COST0[k] if v is None else float(v)) for k, v in C.items()}
 
     def dmap():
@@ -1508,7 +1523,10 @@ def server(input, output, session):
               ("Fill / cut", f"{b['fill_m3'] * ag.M3_TO_CY:,.0f} / {b['cut_m3'] * ag.M3_TO_CY:,.0f} cy"),
               ("Est. cost", ag.usd(b["cost"]["total"]) if b.get("cost") else "–"),
               ("Tile run", f"{b['cost']['tile_ft']:,.0f} ft × {b['tile_in']} in" if b.get("cost") else "–"),
-              ("Earthwork", ag.usd(b["cost"]["earthwork"]) if b.get("cost") else "–")]
+              ("Earthwork", ag.usd(b["cost"]["earthwork"]) if b.get("cost") else "–"),
+              ("Top width", f"{b.get('top_ft', 0):g} ft"),
+              ("Cutoff", f"{b.get('cutoff_ft', 0):,.0f} ft = {ag.usd(b['cost'].get('cutoff', 0))}"
+               if b.get("cutoff_ft", 0) > 0 and b.get("cost") else "none")]
         h = [f'<div class="pop"><h6>{b["id"]} · {ag.WASCOB_TYPES[b["type"]]["label"]}</h6>',
              f'<div class="sub">{"ridge length set by you" if setlen else "ridge length from the design storage"}</div>',
              '<div class="kv">' + "".join(f"<div><span>{k}</span><b>{v}</b></div>" for k, v in kv) + "</div>",
@@ -2231,6 +2249,8 @@ def server(input, output, session):
                 stat("Height", f"{b['height_ft']:.1f} ft"),
                 stat("Length", f"{b['length_ft']:.0f} ft"),
                 stat("Base", f"{b['base_ft']:.0f} ft"),
+                stat("Top width", f"{b.get('top_ft', 0):g} ft"),
+                stat("Cutoff", f"{b.get('cutoff_ft', 0):,.0f} ft" if b.get("cutoff_ft", 0) > 0 else "none"),
                 stat("Fill", f"{b['fill_m3'] * ag.M3_TO_CY:,.0f} cy"),
                 stat("Cut", f"{b['cut_m3'] * ag.M3_TO_CY:,.0f} cy"),
                 stat("Top elev", f"{b['top_c'] * FT:.1f} ft"),
