@@ -488,7 +488,7 @@ def write_report(F, D, P, C, path, field_name=""):
                   cmap=ag.CUTFILL, norm=ag.TwoSlopeNorm(0, -lim, lim), zorder=3, interpolation="nearest")
         for b in D:
             pm = np.zeros(T["shape"], bool)
-            pm[b["rows"], b["cols"]] = b["pool"] & ~b["footprint"]
+            pm[b["rows"], b["cols"]] = b["pool"] & ~b["footprint"] & ~b["borrow"]   # no blue over the cut
             ax.imshow(np.where(pm, 1.0, np.nan), extent=ag.grid_ext(T), origin="upper", cmap=mcolors.ListedColormap(
                 ["#1f73d9"]), alpha=0.45, zorder=4, interpolation="nearest")
             p1 = (b["x"] + b["tR"] * b["v"][0], b["y"] + b["tR"] * b["v"][1])
@@ -1924,20 +1924,24 @@ def server(input, output, session):
         ex, de = ag.sample(T, zf, xs, ys) * FT, ag.sample(T, zd, xs, ys) * FT
         X = dd * FT
         wl = b["WL"] * FT
-        a1.fill_between(X, ex, de, where=de > ex, color=BERM, alpha=0.85, lw=0, label="Fill")
-        a1.fill_between(X, de, ex, where=de < ex, color=BORROW, alpha=0.7, lw=0, label="Cut")
-        a1.fill_between(X, de, wl, where=(de < wl) & (dd < 0), color=WATER, alpha=0.35, lw=0, label="Water, full")
-        a1.plot(X, ex, color="#191919", lw=1, ls="--", label="Existing")
-        a1.plot(X, de, color="#191919", lw=1.3, label="Proposed")
+        wet = (de < wl) & (dd < 0)
+        # solid colors, no see-through overlap (that blends into purple): cut under the water is hatched
+        a1.fill_between(X, de, wl, where=wet, color=ag.WATER_LIGHT, lw=0, zorder=1, label="Water, full")
+        a1.fill_between(X, ex, de, where=de > ex, color=BERM, lw=0, zorder=2, label="Fill")
+        a1.fill_between(X, de, ex, where=(de < ex) & ~wet, color=BORROW, lw=0, zorder=2, label="Cut")
+        a1.fill_between(X, de, ex, where=(de < ex) & wet, facecolor="none", edgecolor=BORROW, hatch="////", lw=0,
+                        zorder=2, label="Cut under water")
+        a1.plot(X, ex, color="#191919", lw=1, ls="--", zorder=3, label="Existing")
+        a1.plot(X, de, color="#191919", lw=1.3, zorder=3, label="Proposed")
         a1.set_title(f"{b['id']}: along the flow (flow ->), 0 = ridge centerline", fontsize=9)
         a1.set_ylabel("Elev ft", fontsize=8)
-        a1.legend(fontsize=6.5, ncol=5, loc="upper center", bbox_to_anchor=(0.5, -0.12), frameon=False)
+        a1.legend(fontsize=6.5, ncol=6, loc="upper center", bbox_to_anchor=(0.5, -0.12), frameon=False)
         # along the ridge
         tt = np.linspace(b["tL"] - 15, b["tR"] + 15, 450)
         xs, ys = b["x"] + tt * b["v"][0], b["y"] + tt * b["v"][1]
         ex, de = ag.sample(T, zf, xs, ys) * FT, ag.sample(T, zd, xs, ys) * FT
         X = tt * FT
-        a2.fill_between(X, ex, de, where=de > ex, color=BERM, alpha=0.85, lw=0)
+        a2.fill_between(X, ex, de, where=de > ex, color=BERM, lw=0)
         a2.plot(X, ex, color="#191919", lw=1, ls="--")
         a2.plot(X, de, color="#191919", lw=1.3)
         a2.axhline(wl, color=WATER, lw=1, ls=":")

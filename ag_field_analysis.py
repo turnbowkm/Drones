@@ -208,6 +208,8 @@ SEDIMENT_DELIVERY = 0.3   # Share of eroded soil that reaches the basin
 DRAIN_HOURS = 24          # Tile outlet empties the basin in about this long
 TILE_GRADE = 0.005        # Outlet tile grade (ft/ft)
 TILE_N = 0.015            # Manning n of the tile
+WASCOB_TIE_IN_FT = 10.0   # A ridge ends this far past where the ground rises out of the water (or where the
+                          # ground reaches its top, if sooner): no long freeboard-only berm over dry ground
 EDGE_SETBACK_M = 15.0     # Lowest basin at least this far inside the field edge
 SEAM_BLEND_M = 6.0        # Drone terrain is blended into the USGS lidar over this distance where the drone data ends
 SPLIT_BRANCHES = True     # A WASCOB whose ridge crosses two branches of the flow path is replaced by one smaller
@@ -242,6 +244,7 @@ OUT_PDF = os.path.join(OUT_DIR, "field_report.pdf")
 # ---- constants / style ----
 NAVY = "#1B365D"
 BLUE, ORANGE, GREEN, YELLOW = "#257de0", "#f47230", "#00b894", "#f2a600"
+WATER_LIGHT = "#b0cef2"   # water in profiles: solid, so it never blends with the cut into purple
 SEQ_BLUE = ["#cce3fd", "#7fb4f2", "#3b82d6", "#1d5fb3", "#0e3d7e"]
 SEQ_ORANGE = ["#fde3cc", "#f9b98a", "#f47230", "#c4501a", "#7d2e08"]
 DIVERGING = LinearSegmentedColormap.from_list("div", ["#a32d2d", "#f18a59", "#efefef", "#519ced", "#0f4a96"])
@@ -1380,14 +1383,18 @@ def planter_passes(field, T, systems, crs):
             "n_passes": int(math.ceil(o.max() / W)), "ab": (a_ll, b_ll)}
 
 
-def tie_in(T, z0full, cx, cy, v, top, zc, lim=150.0):
-    """Walk out both ways along the embankment line until the ground reaches `top`.
+def tie_in(T, z0full, cx, cy, v, top, zc, lim=150.0, wl=None):
+    """Walk out both ways along the embankment line until the ground reaches `top`. With the water level `wl`
+    given, an end also stops WASCOB_TIE_IN_FT past where the ground rises above the water for good: the rest
+    would only be freeboard over dry ground, holding no water.
     Returns (tL, tR, status): status "ok", "open" (no high ground within lim m) or "crosses" (the line
     drops into lower ground than the basin floor, i.e. another flow path: water would spill around)."""
     cell = T["cell"]
     res, status = [], "ok"
+    tie_m = WASCOB_TIE_IN_FT / M_TO_FT
     for sgn in (-1, 1):
         tt, step = 0.0, cell / 2
+        dry = None                                    # where the ground came up out of the water
         while True:
             tt += step
             if tt >= lim:
@@ -1399,6 +1406,10 @@ def tie_in(T, z0full, cx, cy, v, top, zc, lim=150.0):
                 break
             if zz >= top:
                 break
+            if wl is not None:
+                dry = (dry if dry is not None else tt) if zz >= wl else None
+                if dry is not None and tt - dry >= tie_m:
+                    break
             if tt > 3 * cell and zz < zc - 0.15:
                 status = "crosses"
                 break
@@ -1477,7 +1488,7 @@ def _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_ca
     def surface(H, borrow=None):
         WL = zc + H
         top = WL + fb
-        tL, tR, tie = tie_in(T, z0full, cx, cy, v, top, zc)
+        tL, tR, tie = tie_in(T, z0full, cx, cy, v, top, zc, wl=WL)
         tt = np.clip(t, tL, tR)
         dist = np.hypot(d, t - tt)
         sl = np.where(d < 0, fs, bs)
@@ -2923,18 +2934,23 @@ def wascob_plan_page(pdf, T, s, wascob_dz, CTX):
         xs, ys = bsn["x"] + dd * bsn["u"][0], bsn["y"] + dd * bsn["u"][1]
         ex_ = sample(T, zfull, xs, ys) * M_TO_FT
         de_ = sample(T, zfull + wascob_dz, xs, ys) * M_TO_FT
-        sax.fill_between(dd * M_TO_FT, ex_, de_, where=de_ > ex_, color="#b08850", alpha=0.85, lw=0)
-        sax.fill_between(dd * M_TO_FT, de_, ex_, where=de_ < ex_, color="#f18a59", alpha=0.7, lw=0)
-        sax.plot(dd * M_TO_FT, ex_, color="#666666", lw=0.8, ls="--")
-        sax.plot(dd * M_TO_FT, de_, color="#191919", lw=1)
         wl = bsn["WL"] * M_TO_FT
         upm = (dd < 0) & (de_ < wl)
-        sax.fill_between(dd * M_TO_FT, de_, wl, where=upm, color=BLUE, alpha=0.35, lw=0)
+        # solid colors, no see-through overlap: water a flat light blue, cut under the water hatched over it
+        sax.fill_between(dd * M_TO_FT, de_, wl, where=upm, color=WATER_LIGHT, lw=0, zorder=1)
+        sax.fill_between(dd * M_TO_FT, ex_, de_, where=de_ > ex_, color="#b08850", lw=0, zorder=2)
+        sax.fill_between(dd * M_TO_FT, de_, ex_, where=(de_ < ex_) & ~upm, color="#f18a59", lw=0, zorder=2)
+        sax.fill_between(dd * M_TO_FT, de_, ex_, where=(de_ < ex_) & upm, facecolor="none", edgecolor="#e8743b",
+                         hatch="////", lw=0, zorder=2)
+        sax.plot(dd * M_TO_FT, ex_, color="#666666", lw=0.8, ls="--", zorder=3)
+        sax.plot(dd * M_TO_FT, de_, color="#191919", lw=1, zorder=3)
         sax.text(0.01, 0.92, f"{bsn['id']}  (flow ->)", transform=sax.transAxes, fontsize=6.5, fontweight="bold", va="top")
         if k_ == 0:
             sax.legend(handles=[Patch(facecolor="#b08850", label="Fill"), Patch(facecolor="#f18a59", label="Cut"),
-                                Patch(facecolor=BLUE, alpha=0.35, label="Water, 10-yr storm")],
-                       fontsize=5.5, frameon=False, loc="upper right", ncol=3)
+                                Patch(facecolor=WATER_LIGHT, edgecolor="#e8743b", hatch="////", lw=0,
+                                      label="Cut under water"),
+                                Patch(facecolor=WATER_LIGHT, label="Water, 10-yr storm")],
+                       fontsize=5.5, frameon=False, loc="lower right", bbox_to_anchor=(1.0, 1.0), ncol=4)
         sax.tick_params(labelsize=5.5)
         for sp in ("top", "right"):
             sax.spines[sp].set_visible(False)
