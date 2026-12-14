@@ -44,8 +44,9 @@ Or point Connect at this GitHub repository (*Publish > Import from Git*), branch
 
 ## Notes
 
-- `manifest.json` asks for the Python version it was written with (3.13). If the server doesn't have it, Connect
-  uses the closest one it is configured to allow; all the pinned packages have wheels for 3.11-3.13.
+- `manifest.json` asks for Python 3.11, the version on the Connect server (set `CONNECT_PYTHON`, e.g. `3.12`, before
+  running `write_manifest.py` to change it). Every pinned package supports 3.11-3.13; rasterio is held at 1.4.4
+  because 1.5 needs Python 3.12 or newer.
 - Layout edits, reports and the terrain cache are written under `{prefix}-field`. In a bundled deployment they
   last until the next deploy; use option 1 to keep them.
 - In the content's *Runtime* settings, one process with several connections is enough; the terrain build uses
