@@ -100,8 +100,13 @@ def find_dem(directory, prefix, names=("dtm.tif", "dsm.tif")):
     return found[0] if found else paths[0]
 
 
-DOWNLOADS_DIR = r"C:\Users\Kevin\Downloads\Drones"
-TASK_PREFIX = "Astor-Lane-11-14-2025"
+# Where the WebODM files are. On a server (e.g. Posit Connect) set the environment variables WASCOB_DATA_DIR and
+# WASCOB_PREFIX, or put the files in a "data" folder next to this script.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+DOWNLOADS_DIR = (os.environ.get("WASCOB_DATA_DIR")
+                 or (os.path.join(_HERE, "data") if os.path.isdir(os.path.join(_HERE, "data"))
+                     else r"C:\Users\Kevin\Downloads\Drones"))
+TASK_PREFIX = os.environ.get("WASCOB_PREFIX", "Astor-Lane-11-14-2025")
 FIELD_NAME = "Field 1"
 CROP_NAME = "Corn"
 ORTHO_PATH = find_input(DOWNLOADS_DIR, TASK_PREFIX, ["orthophoto.tif"])

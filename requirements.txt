@@ -1,0 +1,20 @@
+# WASCOB Designer (wascob_app.py) - Shiny for Python app; versions tested together
+shiny==1.10.1
+shinywidgets==1.0.0
+htmltools==0.7.0
+faicons==0.2.2
+ipywidgets==8.1.5
+ipyleaflet==0.20.0
+anywidget==0.11.0
+plotly==5.24.1
+numpy==2.4.6
+pandas==2.2.3
+scipy==1.15.3
+matplotlib==3.10.0
+pillow==11.1.0
+rasterio==1.5.0
+shapely==2.1.1
+pyproj==3.7.1
+laspy==2.7.0
+lazrs==0.8.1
+requests==2.32.3

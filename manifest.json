@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "locale": "en_US.UTF-8",
+  "metadata": {
+    "appmode": "python-shiny",
+    "entrypoint": "wascob_app:app"
+  },
+  "python": {
+    "version": "3.13.5",
+    "package_manager": {
+      "name": "pip",
+      "version": "25.1",
+      "package_file": "requirements.txt"
+    }
+  },
+  "files": {
+    "wascob_app.py": {
+      "checksum": "a3384de1ff27f13ba465cb99dc0708bb"
+    },
+    "ag_field_analysis.py": {
+      "checksum": "82da11bf16089c2c83acd372f328ef3a"
+    },
+    "requirements.txt": {
+      "checksum": "f6965440b1cdebd8d98ca956c719f47d"
+    }
+  }
+}
