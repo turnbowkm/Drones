@@ -370,6 +370,114 @@ def to_full(T, b, arr, fill=0):
     return full
 
 
+def z0f_at(zb, T, c):
+    return float(zb.ravel()[c])
+
+
+def basin_3d_fig(F, D, b, show_all=False, ve=3.0, view="proposed", dark=False, max_n=170):
+    """Interactive 3D (plotly) of the ground around basin b (or every basin): the drone photo draped on the
+    proposed surface, the berm brown, the borrow orange, and the design-storm water as a flat blue surface."""
+    import plotly.graph_objects as go
+    T = F["T"]
+    B = D if show_all else [b]
+    h, w = T["shape"]
+    m = np.zeros(T["shape"], bool)
+    for q in B:
+        m[q["rows"], q["cols"]] |= q["pool"] | q["footprint"] | q["borrow"]
+    ii, jj = np.nonzero(m)
+    pd_ = int(25 / T["cell"])
+    r0, r1 = max(0, ii.min() - pd_), min(h, ii.max() + pd_ + 1)
+    c0, c1 = max(0, jj.min() - pd_), min(w, jj.max() + pd_ + 1)
+    st = max(1, int(math.ceil(max(r1 - r0, c1 - c0) / max_n)))
+    R, C = slice(r0, r1, st), slice(c0, c1, st)
+    zb = ag.fill_nearest(T["z"])
+    dz = np.zeros(T["shape"])
+    wl = np.full(T["shape"], -np.inf)
+    for q in D:                                   # every basin shapes the ground, even when one is shown
+        dz[q["rows"], q["cols"]] += q["dz"]
+        wl[q["rows"], q["cols"]] = np.where(q["pool"], np.maximum(wl[q["rows"], q["cols"]], q["WL"]),
+                                            wl[q["rows"], q["cols"]])
+    has_z = np.isfinite(T["z"])[R, C]
+    z0 = zb[R, C]
+    d_ = dz[R, C] if view == "proposed" else np.zeros_like(z0)
+    zz = z0 + d_
+    col = F["rgb"][R, C].astype(float).copy()
+    fill_a = np.clip(d_ / 0.15, 0, 1)[..., None]
+    cut_a = np.clip(-d_ / 0.15, 0, 1)[..., None] * 0.6
+    col = col * (1 - fill_a) + BERM * fill_a
+    col = col * (1 - cut_a) + BORROW * cut_a
+    col[~has_z] = 0.55
+    ny, nx = zz.shape
+    X = (np.arange(nx) * st * T["cell"]) * FT
+    Y = ((ny - 1 - np.arange(ny)) * st * T["cell"]) * FT
+    XX, YY = np.meshgrid(X, Y)
+    zmin = float(np.nanmin(zz)) * FT
+    ZZ = (zz * FT - zmin) * ve
+    idx = np.arange(ny * nx).reshape(ny, nx)
+    a, b_, c_, d2 = idx[:-1, :-1].ravel(), idx[:-1, 1:].ravel(), idx[1:, :-1].ravel(), idx[1:, 1:].ravel()
+    I, J, K = np.concatenate([a, b_]), np.concatenate([c_, c_]), np.concatenate([b_, d2])
+    rgb = (np.clip(col.reshape(-1, 3), 0, 1) * 255).astype(int)
+    vcol = [f"rgb({r},{g},{bb})" for r, g, bb in rgb]
+    data = [go.Mesh3d(x=XX.ravel(), y=YY.ravel(), z=ZZ.ravel(), i=I, j=J, k=K, vertexcolor=vcol, flatshading=False,
+                      lighting=dict(ambient=0.75, diffuse=0.6, specular=0.05, roughness=0.9),
+                      lightposition=dict(x=-1e4, y=1e4, z=5e4), hoverinfo="skip", name="ground")]
+    if view == "proposed":
+        W = wl[R, C]
+        wet = np.isfinite(W) & (W > zz + 0.01)
+        if wet.any():
+            wz = np.where(wet, (W * FT - zmin) * ve, np.nan)
+            keep = wet.ravel()
+            tri_ok = keep[I] & keep[J] & keep[K]
+            data.append(go.Mesh3d(x=XX.ravel(), y=YY.ravel(), z=np.nan_to_num(wz.ravel()), i=I[tri_ok], j=J[tri_ok],
+                                  k=K[tri_ok], color="#3d8fe0", opacity=0.55, hoverinfo="skip", name="water",
+                                  flatshading=True))
+    net = D[0].get("net") if D else None
+    if net and view == "proposed":                 # tile (buried: drawn just above the ground) and risers
+        xo, yo = T["x0"] + c0 * T["cell"], T["y1"] - (r0 + (ny - 1) * st) * T["cell"]
+        gsurf = net["ground"]
+        tx, ty, tz = [], [], []
+        for r_ in net["reaches"]:
+            for c in r_["cells"] + [None]:
+                if c is None or not (r0 <= c // w < r1 and c0 <= c % w < c1):
+                    tx.append(None), ty.append(None), tz.append(None)
+                    continue
+                x_, y_ = ag.cell_xy(T, c)
+                tx.append((x_ - xo) * FT), ty.append((y_ - yo) * FT)
+                tz.append((gsurf[c] * FT - zmin) * ve + 0.6 * ve)
+        data.append(go.Scatter3d(x=tx, y=ty, z=tz, mode="lines", hoverinfo="skip", showlegend=False,
+                                 line=dict(color="#111111" if not dark else "#f2f2f2", width=5, dash="dash")))
+        for r_ in net["risers"]:
+            if r0 <= r_["cell"] // w < r1 and c0 <= r_["cell"] % w < c1:
+                x_, y_ = (r_["x"] - xo) * FT, (r_["y"] - yo) * FT
+                data.append(go.Scatter3d(
+                    x=[x_, x_], y=[y_, y_], z=[(r_["ground"] * FT - zmin) * ve, (r_["top"] * FT - zmin) * ve],
+                    mode="lines", line=dict(color="#f0f0f0" if dark else "#1a1a1a", width=10), hoverinfo="text",
+                    showlegend=False,
+                    text=f"Riser {r_['id']}: invert {r_['inv'] * FT:.1f} ft"))
+        for o in net["outlets"]:
+            if r0 <= o["cell"] // w < r1 and c0 <= o["cell"] % w < c1:
+                data.append(go.Scatter3d(x=[(o["x"] - xo) * FT], y=[(o["y"] - yo) * FT],
+                                         z=[(z0f_at(zb, T, o["cell"]) * FT - zmin) * ve + 1.5 * ve],
+                                         mode="markers", marker=dict(symbol="diamond", size=5, color="#ffd166"),
+                                         hoverinfo="text", text="Tile outlet", showlegend=False))
+    for q in B:                                   # labels at each ridge top
+        x_ = (q["x"] - (T["x0"] + c0 * T["cell"])) * FT
+        y_ = (q["y"] - (T["y1"] - (r0 + (ny - 1) * st) * T["cell"])) * FT
+        data.append(go.Scatter3d(x=[x_], y=[y_], z=[(q["top_c"] * FT - zmin) * ve + 2], mode="text", text=[q["id"]],
+                                 textfont=dict(size=13, color="#ffd166" if dark else "#5b4300"), hoverinfo="skip",
+                                 showlegend=False))
+    span = max(X.max(), Y.max(), 1)
+    bg = "#1d2127" if dark else "#ffffff"
+    fig = go.Figure(data=data)
+    fig.update_layout(
+        margin=dict(l=0, r=0, t=0, b=0), paper_bgcolor=bg, showlegend=False,
+        scene=dict(xaxis=dict(visible=False), yaxis=dict(visible=False), zaxis=dict(visible=False),
+                   aspectmode="manual", aspectratio=dict(x=X.max() / span, y=Y.max() / span,
+                                                         z=max(ZZ.max(), 1) / span),
+                   camera=dict(eye=dict(x=-0.55, y=-0.8, z=0.55)), bgcolor=bg))
+    return fig
+
+
 def win_overlap(a, ma, b, mb):
     r0, r1 = max(a["rows"].start, b["rows"].start), min(a["rows"].stop, b["rows"].stop)
     c0, c1 = max(a["cols"].start, b["cols"].start), min(a["cols"].stop, b["cols"].stop)
@@ -496,6 +604,11 @@ def write_report(F, D, P, C, path, field_name=""):
                     lw=1, zorder=6)
             ax.text(p1[0], p1[1], " " + b["id"], fontsize=7, fontweight="bold", zorder=7,
                     bbox=dict(facecolor="white", edgecolor="none", alpha=0.75, pad=0.8))
+        if D[0].get("net"):
+            ag.draw_tile_plan(ax, T, D[0]["net"])
+            ax.set_xlim(CTX["ext"][0], CTX["ext"][1])
+            ax.set_ylim(CTX["ext"][2], CTX["ext"][3])
+            ax.legend(handles=ag.tile_legend_handles(), fontsize=6, loc="lower right", framealpha=0.85)
         ag.cbar(fig, [0.30, 0.475, 0.40, 0.008], ag.CUTFILL, ag.TwoSlopeNorm(0, -lim, lim),
                 "Cut (-) / fill (+), ft; blue = water at the design storm")
         rows = [[b["id"], ag.WASCOB_TYPES[b["type"]]["label"], f"{b['area_m2'] / ag.M2_PER_AC:.1f}",
@@ -515,8 +628,8 @@ def write_report(F, D, P, C, path, field_name=""):
                  [0.11, 0.10, 0.06, 0.07, 0.06, 0.09, 0.07, 0.19, 0.08, 0.09, 0.06], fs=6.6)
         ag.foot(fig, f"Unit prices: fill {ag.usd(C['earth'])}/cy, riser {ag.usd(C['riser'])}, tile at "
                      f"{C['tile_pct']:.0f}% of the standard price list, seeding {ag.usd(C['seed'])}/ac, mobilization "
-                     f"{ag.usd(C['mob'])}. Installed contractor prices, before cost-share. The tile runs to the next basin "
-                     "down or to where the water leaves the field. Quantities are planning estimates from the drone "
+                     f"{ag.usd(C['mob'])}. Installed contractor prices, before cost-share. Outlet tile: each basin's own tile "
+                     "plus its share (by flow) of the tile it shares with the basins below, to the outlet. Quantities are planning estimates from the drone "
                      "terrain; a construction survey sets the final numbers.")
         pdf.savefig(fig, dpi=200)
         plt.close(fig)
@@ -525,6 +638,8 @@ def write_report(F, D, P, C, path, field_name=""):
         for k in range(n):
             B = D[4 * k:4 * k + 4]
             ag.wascob_plan_page(pdf, T, system(B, f"layout ({k + 1} of {n})" if n > 1 else "layout"), dz, CTX)
+        if D[0].get("net"):
+            ag.tile_page(pdf, T, D[0]["net"], "Risers and Outlet Tile")
     return path
 
 
@@ -715,6 +830,15 @@ table.table tr.sel-row td { background:var(--ag-sel-row); }
 [data-bs-theme=dark] .leaflet-control-attribution { background:rgba(26,32,30,.8); color:var(--ag-muted); }
 [data-bs-theme=dark] .leaflet-control-attribution a { color:var(--ag-green); }
 .leaflet-marker-icon:has(.b-label), .leaflet-marker-icon:has(.sys-pin) { pointer-events:none !important; }
+.riser { width:12px; height:12px; border-radius:50%; background:#fff; border:3px solid #141414; box-sizing:border-box;
+  vertical-align:middle; margin-right:4px; }
+.t-label { display:inline-block; background:rgba(255,255,255,.85); color:#111; font-size:10px; font-weight:600;
+  padding:0 3px; border-radius:3px; }
+.t-out { width:0; height:0; border-left:7px solid transparent; border-right:7px solid transparent;
+  border-bottom:13px solid #141414; }
+.t-out.bad { border-bottom-color:#ffb000; }
+.leaflet-marker-icon:has(.riser), .leaflet-marker-icon:has(.t-label),
+.leaflet-marker-icon:has(.t-out) { pointer-events:none !important; }
 .e-pin { width:14px; height:14px; border-radius:50%; background:#fff; border:3px solid #ff3fb4;
          box-shadow:0 1px 3px rgba(0,0,0,.4); }
 .e-pin.sel { width:20px; height:20px; background:#ff3fb4; border-color:#fff; }
@@ -925,7 +1049,9 @@ app_ui = ui.page_sidebar(
                 ui.download_button("dl_pdf", "PDF report", icon=icon_svg("file-pdf"), class_="btn-primary w-100"),
                 ui.download_button("dl_csv", "Quantities (.csv)", icon=icon_svg("file-export"),
                                    class_="btn-light w-100 mt-1"),
-                ui.download_button("dl_geojson", "Ridge centerlines (.geojson)", icon=icon_svg("file-export"),
+                ui.download_button("dl_tile", "Tile and risers (.csv)", icon=icon_svg("file-export"),
+                                   class_="btn-light w-100 mt-1"),
+                ui.download_button("dl_geojson", "Ridges, tile and risers (.geojson)", icon=icon_svg("file-export"),
                                    class_="btn-light w-100 mt-1"),
                 ui.input_action_button("export", "LandXML + GeoTIFF for machine control", icon=icon_svg("truck-moving"),
                                        class_="btn-primary w-100 mt-2"),
@@ -972,6 +1098,11 @@ app_ui = ui.page_sidebar(
                     ui.span(ui.span(class_="sw", style="background:#1f73d9;opacity:.6"), "Water, full", class_="chip"),
                     ui.span(ui.span(class_="sw", style="background:#f28c40;opacity:.5"), "Borrow (cut)",
                             class_="chip"),
+                    ui.span(ui.span(class_="sw sw-line",
+                                    style="background:repeating-linear-gradient(90deg,#141414 0 5px,transparent 5px 8px)"),
+                            "Tile", class_="chip"),
+                    ui.span(ui.span(class_="riser", style="display:inline-block;position:static"), "Riser",
+                            class_="chip"),
                     ui.span(ui.span(class_="sw sw-line", style="background:#f2a600"), "Selected", class_="chip"),
                     ui.span(ui.span(class_="sw sw-line", style="background:#fff;border:1px solid #999"), "Field edge",
                             class_="chip"),
@@ -994,6 +1125,19 @@ app_ui = ui.page_sidebar(
             ui.navset_underline(
                 ui.nav_panel("Summary", ui.output_ui("sel_info")),
                 ui.nav_panel("Sections", ui.output_plot("sections", height="470px")),
+                ui.nav_panel(
+                    "3D",
+                    ui.layout_columns(
+                        ui.input_select("v3_view", None, {"proposed": "Proposed", "existing": "Existing"}),
+                        ui.input_select("v3_ve", None, {"1": "1x height", "2": "2x", "3": "3x", "5": "5x"},
+                                        selected="3"),
+                        col_widths=(6, 6), gap="0.4rem", class_="mt-2"),
+                    ui.div(ui.input_switch("v3_all", "All basins", False), ui.div(class_="spacer"),
+                           ibtn("v3_big", "Expand", "expand"), class_="toolbar"),
+                    output_widget("basin3d", height="430px"),
+                    ui.div("Drag to turn, scroll to zoom, right-drag to pan. Brown = berm, orange = borrow, "
+                           "blue = water at the design storm. Heights exaggerated as chosen.", class_="hint"),
+                ),
             ),
         ),
         col_widths={"sm": (12, 12), "lg": (8, 4)},
@@ -1640,6 +1784,32 @@ def server(input, output, session):
                                (berm, "Berm (fill)", {"stroke": False, "fillColor": "#99663a", "fillOpacity": 0.9})):
             if data:
                 layers.append(GeoJSON(data=fc(data), name=name, style=st))
+        net = D[0].get("net") if D else None
+        if net:
+            tl = []
+            for r_ in net["reaches"]:
+                xs_, ys_ = ag.cell_xy(F["T"], np.array(r_["cells"]))
+                tl.append(feat(to_ll(F, LineString(zip(xs_, ys_))), size=r_["size_in"]))
+            layers.append(GeoJSON(data=fc(tl), name="Outlet tile",
+                                  style={"color": "#141414", "weight": 2.5, "opacity": 0.95, "dashArray": "6 4"}))
+            for r_ in net["risers"]:
+                lon, lat = F["to_ll"].transform(r_["x"], r_["y"])
+                labels.append(Marker(location=(lat, lon), draggable=False, pane="pz_edge", keyboard=False,
+                                     title=f"Riser {r_['id']}", icon=DivIcon(html='<div class="riser"></div>',
+                                                                            icon_size=[12, 12], icon_anchor=[6, 6])))
+            for r_ in net["reaches"]:
+                if len(r_["cells"]) > 6:
+                    xm, ym = ag.cell_xy(F["T"], r_["cells"][len(r_["cells"]) // 2])
+                    lon, lat = F["to_ll"].transform(float(xm), float(ym))
+                    labels.append(Marker(location=(lat, lon), draggable=False, pane="pz_edge", keyboard=False,
+                                         icon=DivIcon(html=f'<span class="t-label">{r_["size_in"]}"</span>',
+                                                      icon_size=[26, 14], icon_anchor=[-3, 7])))
+            for o in net["outlets"]:
+                lon, lat = F["to_ll"].transform(o["x"], o["y"])
+                labels.append(Marker(location=(lat, lon), draggable=False, pane="pz_edge", keyboard=False,
+                                     title="Tile outlet" + ("" if o["daylight"] else ": check the outlet"),
+                                     icon=DivIcon(html=f'<div class="t-out{"" if o["daylight"] else " bad"}"></div>',
+                                                  icon_size=[14, 14], icon_anchor=[7, 7])))
         if cls:
             layers.append(GeoJSON(data=fc([f for f in cls if not f["properties"]["sel"]]),
                                   name="Ridges", style={"color": "#191919", "weight": 2, "opacity": 0.95}))
@@ -1939,6 +2109,38 @@ def server(input, output, session):
         sel_corner.set(None)
         hint.set("Corner removed.")
 
+    @reactive.effect
+    @reactive.event(input.v3_big)
+    def _v3_big():
+        b = selected.get()
+        ui.modal_show(ui.modal(output_widget("basin3d_big", height="78vh"),
+                               title=f"3D: {'all basins' if input.v3_all() else b or ''} "
+                                     f"({input.v3_view()}, {input.v3_ve()}x height)",
+                               size="xl", easy_close=True, footer=ui.modal_button("Close")))
+
+    @render_widget
+    def basin3d_big():
+        return basin3d_widget()
+
+    @render_widget
+    def basin3d():
+        return basin3d_widget()
+
+    def basin3d_widget():
+        import plotly.graph_objects as go
+        F = FIELD.get()
+        D = designs()
+        b = dmap().get(selected.get()) if selected.get() else None
+        dark = input.theme() == "dark"
+        if F is None or not D or b is None:
+            fig = go.Figure()
+            fig.add_annotation(text="Place or select a basin", showarrow=False, font=dict(size=14))
+            fig.update_layout(xaxis=dict(visible=False), yaxis=dict(visible=False), margin=dict(l=0, r=0, t=0, b=0),
+                              paper_bgcolor="#1d2127" if dark else "#ffffff", plot_bgcolor="rgba(0,0,0,0)")
+            return go.FigureWidget(fig)
+        return go.FigureWidget(basin_3d_fig(F, D, b, show_all=input.v3_all(), ve=float(input.v3_ve() or 3),
+                                            view=input.v3_view() or "proposed", dark=dark))
+
     @render.plot(alt="Sections through the selected basin")
     def sections():
         F = FIELD.get()
@@ -1968,6 +2170,8 @@ def server(input, output, session):
                         zorder=2, label="Cut under water")
         a1.plot(X, ex, color="#191919", lw=1, ls="--", zorder=3, label="Existing")
         a1.plot(X, de, color="#191919", lw=1.3, zorder=3, label="Proposed")
+        if b.get("net"):
+            ag.draw_tile_section(a1, T, b, xs, ys, X, color=pal()["fg"])
         a1.set_title(f"{b['id']}: along the flow (flow ->), 0 = ridge centerline", fontsize=9)
         a1.set_ylabel("Elev ft", fontsize=8)
         a1.legend(fontsize=6.5, ncol=6, loc="upper center", bbox_to_anchor=(0.5, -0.12), frameon=False)
@@ -1980,6 +2184,12 @@ def server(input, output, session):
         a2.plot(X, ex, color="#191919", lw=1, ls="--")
         a2.plot(X, de, color="#191919", lw=1.3)
         a2.axhline(wl, color=WATER, lw=1, ls=":")
+        if b.get("net"):                          # where the tile crosses under the ridge
+            dd2, iv2 = ag.tile_on_line(T, b["net"], b["x"], b["y"], b["v"], b["tL"] - 15, b["tR"] + 15, lateral_m=1.5)
+            if len(dd2):
+                a2.plot(dd2 * FT, iv2 * FT, "o", ms=5, mfc="none", mec=pal()["fg"], mew=1.4)
+                a2.text(dd2.mean() * FT, iv2.min() * FT, f"  {b['tile_in']} in tile", fontsize=7, va="top",
+                        color=pal()["fg"])
         a2.text(X[0], wl, " water full", color=WATER, fontsize=7, va="bottom")
         a2.set_title("along the ridge top (looking downstream)", fontsize=9)
         a2.set_xlabel("ft", fontsize=8)
@@ -2186,7 +2396,37 @@ def server(input, output, session):
             (x0, y0), (x1, y1) = centerline(b)
             feats.append({"type": "Feature", "properties": r,
                           "geometry": {"type": "LineString", "coordinates": [list(tf(x0, y0)), list(tf(x1, y1))]}})
+        net = designs()[0].get("net") if designs() else None
+        if net:
+            T = F["T"]
+            for r_ in net["reaches"]:
+                xs_, ys_ = ag.cell_xy(T, np.array(r_["cells"]))
+                feats.append({"type": "Feature", "properties": {
+                    "item": "tile", "size_in": r_["size_in"], "length_ft": round(r_["len_ft"]),
+                    "grade_pct": round(r_["grade_min"] * 100, 2), "invert_start_ft": round(r_["inv0"] * FT, 2),
+                    "invert_end_ft": round(r_["inv1"] * FT, 2), "carries": " + ".join(r_["basins"])},
+                    "geometry": {"type": "LineString", "coordinates": [list(tf(float(a), float(c)))
+                                                                       for a, c in zip(xs_, ys_)]}})
+            for r_ in net["risers"]:
+                feats.append({"type": "Feature", "properties": {"item": "riser", "basin": r_["id"],
+                                                                "invert_ft": round(r_["inv"] * FT, 2),
+                                                                "top_ft": round(r_["top"] * FT, 2)},
+                              "geometry": {"type": "Point", "coordinates": list(tf(r_["x"], r_["y"]))}})
         yield json.dumps({"type": "FeatureCollection", "features": feats})
+
+    @render.download(filename=lambda: f"wascob_tile_{time.strftime('%Y%m%d_%H%M')}.csv")
+    def dl_tile():
+        D = designs()
+        if not D or not D[0].get("net"):
+            yield "no basins\n"
+            return
+        import tempfile
+        fd, tmp = tempfile.mkstemp(suffix=".csv")
+        os.close(fd)
+        ag.write_tile_csv(tmp, [("layout", D[0]["net"])], FIELD.get()["T"])
+        with open(tmp) as fh:
+            yield fh.read()
+        os.remove(tmp)
 
     @reactive.effect
     @reactive.event(input.export)
