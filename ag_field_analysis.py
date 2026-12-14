@@ -100,8 +100,8 @@ def find_dem(directory, prefix, names=("dtm.tif", "dsm.tif")):
     return found[0] if found else paths[0]
 
 
-DOWNLOADS_DIR = r"C:\Users\Kevin\Downloads"
-TASK_PREFIX = "Task-of-2026-07-06T050521206Z"
+DOWNLOADS_DIR = r"C:\Users\Kevin\Downloads\Drones"
+TASK_PREFIX = "Astor-Lane-11-14-2025"
 FIELD_NAME = "Field 1"
 CROP_NAME = "Corn"
 ORTHO_PATH = find_input(DOWNLOADS_DIR, TASK_PREFIX, ["orthophoto.tif"])
@@ -185,7 +185,7 @@ WASCOB_FARMABLE_SLOPE = 5.0
 # edge. WASCOB ridges are laid parallel to the passes with their centerline on a pass center (the planter
 # straddles the ridge) or on a pass boundary (one pass half on the front slope, the next half on the back slope).
 PLANTER_WIDTH_FT = 30.0       # e.g. 12 rows x 30 in
-PASS_DIRECTION_DEG = None     # bearing of the passes, degrees clockwise from north; None = auto (see below)
+PASS_DIRECTION_DEG = 0.0      # bearing of the passes, degrees clockwise from north; None = auto (see below)
 ALIGN_WASCOBS_TO_PASSES = True
 PASS_EDGE_MAX_ANGLE = 35.0    # auto: use the long straight field edge closest to across-the-flow within this angle
 WASCOB_FREEBOARD_FT = 1.0
