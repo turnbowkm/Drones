@@ -1,0 +1,20 @@
+# Files Posit Connect leaves out of the WASCOB Designer bundle (rsconnect-python reads this)
+*.R
+*.ipynb
+*.html
+*.log
+__pycache__/
+.ipynb_checkpoints/
+Rooftopreport.py
+odm.py
+roof_face_detection_marimo.py
+roofdetector.py
+solar_compare.py
+solar_estimate.py
+videoimagextraction.py
+webodm.py
+write_manifest.py
+DEPLOY_POSIT_CONNECT.md
+*.laz
+*.zip
+Astor-Lane-*
