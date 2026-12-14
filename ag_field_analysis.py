@@ -170,6 +170,7 @@ SETTLEMENT = 0.10         # Fill is built 10% higher than the settled design
 SHRINK = 0.20             # Compacted fill needs 20% more cut
 BORROW_DEPTH_FT = 1.0     # Fill is borrowed from the basin floor, this deep
 BORROW_MAX_DEPTH_FT = 3.0 # ...or up to this deep when the floor is small (cut always supplies all the fill: no haul-in)
+BORROW_SIDE_SLOPE = 10.0  # H:V. Borrow areas are smooth, shallow dishes: depth rises from 0 at their edge at this slope
 SEDIMENT_YEARS = 10       # Basin also stores this many years of sediment
 SEDIMENT_DELIVERY = 0.3   # Share of eroded soil that reaches the basin
 DRAIN_HOURS = 24          # Tile outlet empties the basin in about this long
@@ -186,7 +187,8 @@ WW_FREEBOARD_FT = 0.3
 WW_MIN_TOP_FT = 10
 WW_MAX_TOP_FT = 100
 WW_REACH_M = 100          # Design reach length
-WW_TIE_M = 3.0            # Shaping blends into the field over this distance
+WW_TIE_M = 3.0            # Shaping blends into the field over at least this distance...
+WW_TIE_SLOPE = 10.0       # ...and wide enough that the blend is no steeper than this (H:V), eased at both ends
 WW_SPREAD_MAX_FT = 0.5    # Extra cut is spread (or missing fill borrowed) in a band beside the waterway, at most this
                           # thick, so cut and fill balance: nothing hauled in or out
 WW_SECTION_EVERY_FT = 100 # Waterway cross section spacing
@@ -976,28 +978,41 @@ def std_tile(d_in):
 
 
 def allocate_borrow(need, d, pool_ok, other_ok, behind_ok, cell):
-    """Borrow depth per cell supplying exactly `need` m3 (bank volume). Basin floor first, nearest the
-    embankment; then the field just upstream of the pool; then the field behind the embankment. Each is dug
-    BORROW_DEPTH_FT deep, deeper (up to BORROW_MAX_DEPTH_FT) only when there isn't room. Whatever still can't be found
-    is left for the caller to flag."""
+    """Borrow depth per cell supplying exactly `need` m3 (bank volume) as a smooth, shallow dish: no steps or
+    pits. Depth rises from 0 at the edge of the borrow area at BORROW_SIDE_SLOPE (H:V) to BORROW_DEPTH_FT
+    (deeper, up to BORROW_MAX_DEPTH_FT, only when there isn't room), then is smoothed. The area is taken
+    nearest the embankment first: basin floor, then the field just upstream, then the field behind it.
+    If even the whole eligible area at the maximum depth is not enough, the caller flags the shortfall."""
     a = cell * cell
+    elig = pool_ok | other_ok | behind_ok
+    if need <= 0 or not elig.any():
+        return np.zeros(d.shape)
+    key = np.where(pool_ok, 0.0, np.where(other_ok, 1e6, 2e6)) + np.abs(d)
+    ii, jj = np.nonzero(elig)
+    order = np.argsort(key[ii, jj])
+    N = len(ii)
+
+    def dish(n, dmax):
+        R = np.zeros(d.shape, bool)
+        R[ii[order[:n]], jj[order[:n]]] = True
+        inside = ndi.distance_transform_edt(np.pad(R, 1))[1:-1, 1:-1] * cell
+        return ndi.gaussian_filter(np.minimum(dmax, inside / BORROW_SIDE_SLOPE), 1.0) * R
+
     bd, bmax = BORROW_DEPTH_FT / M_TO_FT, BORROW_MAX_DEPTH_FT / M_TO_FT
-    borrow = np.zeros(d.shape)
-    rem = need
-    for mask in (pool_ok, other_ok, behind_ok):
-        ii, jj = np.nonzero(mask)
-        if rem <= 1e-6 or not len(ii):
-            continue
-        depth = min(bmax, max(bd, rem / (len(ii) * a)))  # deeper only where there's little room
-        order = np.argsort(np.abs(d[ii, jj]))             # nearest the embankment first
-        n = min(len(ii), int(rem // (depth * a)))
-        borrow[ii[order[:n]], jj[order[:n]]] = depth
-        rem -= n * depth * a
-        if rem > 1e-6 and n < len(ii):
-            k = order[n]
-            borrow[ii[k], jj[k]] = min(depth, rem / a)
-            rem -= borrow[ii[k], jj[k]] * a
-    return borrow
+    for dmax in np.arange(bd, bmax + 1e-9, 0.5 / M_TO_FT):
+        if dish(N, dmax).sum() * a >= need:
+            break
+    if dish(N, dmax).sum() * a < need:
+        return dish(N, dmax)
+    lo, hi = 0, N
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if dish(mid, dmax).sum() * a >= need:
+            hi = mid
+        else:
+            lo = mid
+    b = dish(hi, dmax)
+    return b * (need / (b.sum() * a))
 
 
 def basin_axis(T, c, z0full):
@@ -1106,6 +1121,19 @@ def design_basin(T, c, area_m2, P10, sed_rate_tac, cut_existing=None, H_cap=None
     Hmax = WASCOB_MAX_FILL_FT / M_TO_FT / (1 + SETTLEMENT) - fb
     if H_cap is not None:
         Hmax = min(Hmax, H_cap)
+    def earthwork(H, borrow):
+        """Embankment fill at water depth H and a borrow surface that supplies it (fill + shrink)."""
+        S = surface(H, borrow)
+        fill_c = S["fill_s"] * (1 + SETTLEMENT)
+        fill_v = float(fill_c.sum()) * cell * cell
+        need = fill_v * (1 + SHRINK)
+        # borrow from the basin floor nearest the embankment (stay clear of the toe)
+        toe = tw / 2 + fs * float(fill_c.max()) + 3.0
+        free = (S["fill_s"] <= 0) & T["field"][rows, cols]
+        ok = free & (d < -toe)
+        behind = free & (d > tw / 2 + bs * float(fill_c.max()) + 3.0)
+        return S, fill_v, need, allocate_borrow(need, d, S["pool"] & ok, ok & ~S["pool"], behind, cell=cell)
+
     borrow = None
     for it in range(2):
         lo, hi = 0.05, max(Hmax, 0.1)
@@ -1120,21 +1148,20 @@ def design_basin(T, c, area_m2, P10, sed_rate_tac, cut_existing=None, H_cap=None
                 else:
                     lo = mid
             H = hi
-        S = surface(H, borrow)
-        fill_c = S["fill_s"] * (1 + SETTLEMENT)
-        fill_v = float(fill_c.sum()) * cell * cell
-        need = fill_v * (1 + SHRINK)
-        # borrow from the basin floor nearest the embankment (stay clear of the toe)
-        toe = tw / 2 + fs * float(fill_c.max()) + 3.0
-        free = (S["fill_s"] <= 0) & T["field"][rows, cols]
-        ok = free & (d < -toe)
-        behind = free & (d > tw / 2 + bs * float(fill_c.max()) + 3.0)
-        borrow = allocate_borrow(need, d, S["pool"] & ok, ok & ~S["pool"], behind, cell=cell)
+        S, fill_v, need, borrow = earthwork(H, borrow)
     cut_v = float(borrow.sum()) * cell * cell
     imported = max(0.0, need - cut_v)
     if imported > 1.0:
-        flags.append(f"only {cut_v / need:.0%} of the fill can be borrowed inside the field: "
-                     f"{imported * M3_TO_CY:,.0f} cy short")
+        # No haul-in: lower the embankment until the field can supply all of its fill.
+        H0, need0, cut0 = H, need, cut_v
+        while imported > 1.0 and H > 0.3:
+            H = max(0.3, H - 0.25 / M_TO_FT)
+            S, fill_v, need, borrow = earthwork(H, None)
+            cut_v = float(borrow.sum()) * cell * cell
+            imported = max(0.0, need - cut_v)
+        flags.append(f"lowered {(H0 - H) * (1 + SETTLEMENT) * M_TO_FT:.1f} ft so the fill can all be borrowed in the "
+                     f"field (full height needs {need0 * M3_TO_CY:,.0f} cy, only {cut0 * M3_TO_CY:,.0f} cy available)"
+                     + (f"; still {imported * M3_TO_CY:,.0f} cy short" if imported > 1.0 else ""))
     S = surface(H, borrow)
     fill_c = S["fill_s"] * (1 + SETTLEMENT)
     if S["storage"] < V_req * 0.98:
@@ -1373,7 +1400,10 @@ def waterway(T, sysd, depths):
         bot = np.minimum.accumulate(bot)
         top_e = bot + Dd
         # shape the cells near the line
-        half = Tw.max() / 2 + WW_TIE_M
+        # tie-in width per station: at least WW_TIE_M, and enough that the blend is no steeper than WW_TIE_SLOPE
+        gap = np.nanmax(np.abs(np.vstack([eL - top_e, eR - top_e])), axis=0)
+        tieW = np.clip(np.nan_to_num(gap) * WW_TIE_SLOPE, WW_TIE_M, 30.0)
+        half = Tw.max() / 2 + tieW.max()
         bb = line.buffer(half).bounds
         r0, r1 = max(0, int((T["y1"] - bb[3]) / cell)), min(h, int((T["y1"] - bb[1]) / cell) + 1)
         c0, c1 = max(0, int((bb[0] - T["x0"]) / cell)), min(w, int((bb[2] - T["x0"]) / cell) + 1)
@@ -1386,9 +1416,11 @@ def waterway(T, sysd, depths):
         ex = zfull[r0:r1, c0:c1].ravel()
         xr = dist / np.maximum(Ti / 2, 1e-6)
         zd = np.where(xr <= 1, b_i + D_i * xr ** 2, np.nan)
-        tie = (xr > 1) & (dist <= Ti / 2 + WW_TIE_M)
-        fr = (dist - Ti / 2) / WW_TIE_M
-        zd = np.where(tie, te_i + (ex - te_i) * fr, zd)
+        tw_i = np.interp(pos, st, tieW)
+        tie = (xr > 1) & (dist <= Ti / 2 + tw_i)
+        fr = np.clip((dist - Ti / 2) / tw_i, 0, 1)
+        ease = fr * fr * (3 - 2 * fr)                      # smooth start and finish, no sharp break
+        zd = np.where(tie, te_i + (ex - te_i) * ease, zd)
         cur = design[r0:r1, c0:c1].ravel()
         design[r0:r1, c0:c1] = np.fmin(cur, zd).reshape(r1 - r0, c1 - c0)
         lines.append({"line": line, "st": st, "T": Tw, "D": Dd, "bot": bot, "thal": thal, "edge": edge})
@@ -2326,7 +2358,8 @@ def wascob_plan_page(pdf, T, s, wascob_dz, CTX):
     flags = [f"{b_['id']}: " + "; ".join(b_["flags"]) for b_ in B if b_["flags"]]
     txt = [f"Recommended for system {s['id']}: {'YES' if s['choice'] == 'wascob' else 'no'} - {s['why']}.",
            f"Fill = compacted embankment incl. {SETTLEMENT:.0%} settlement; cut = borrow from the basin floor "
-           f"({BORROW_DEPTH_FT:g}-{BORROW_MAX_DEPTH_FT:g} ft deep, then just upstream of the pool) = fill + {SHRINK:.0%} "
+           f"(smooth dish up to {BORROW_DEPTH_FT:g}-{BORROW_MAX_DEPTH_FT:g} ft deep, edges at {BORROW_SIDE_SLOPE:g}:1; "
+           f"then just upstream of the pool) = fill + {SHRINK:.0%} "
            "shrink, so the earthwork balances with no haul-in. Elevations are in the survey's datum (feet)."]
     txt += flags[:5]
     fig.text(0.05, 0.53 - hh - 0.02, "\n".join(textwrap.fill("• " + t_, 135, subsequent_indent="   ") for t_ in txt),
