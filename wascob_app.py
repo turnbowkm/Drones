@@ -275,7 +275,7 @@ def design_all(F, placements, P):
     pkey = json.dumps(P, sort_keys=True) + f"|edge{F.get('edge_ver', 0)}"
     out = []
     for p in placements:
-        c = p["cell"]
+        c = p["cell"]                               # the flow-path cell the berm drains
         inc = max(float(acc[c] - sum(acc[k] for k in cells if down[k] == c)), cell * cell)
         bt = P["default_type"] if p["type"] == "default" else p["type"]
         key = (c, round(inc), bt, pkey)
@@ -312,6 +312,27 @@ def design_all(F, placements, P):
                 a.setdefault("overlaps", []).append(b["id"])
                 b.setdefault("overlaps", []).append(a["id"])
     return out
+
+
+def shifted_cell(T, b, dx, dy, min_m2):
+    """Flow-path cell where this basin's ridge line, shifted by (dx, dy) m, crosses a flow path.
+
+    Along the ridge line the berm centres on the swale's low point (the cell draining the most)."""
+    h, w = T["shape"]
+    cell = T["cell"]
+    v = np.asarray(b["v"], float)
+    half = max(abs(b["tL"]), abs(b["tR"]), 15.0)
+    t = np.arange(-half, half + cell / 2, cell / 2)
+    xs, ys = b["x"] + dx + t * v[0], b["y"] + dy + t * v[1]
+    i = np.floor((T["y1"] - ys) / cell).astype(int)
+    j = np.floor((xs - T["x0"]) / cell).astype(int)
+    ok = (i >= 0) & (i < h) & (j >= 0) & (j < w)
+    if not ok.any():
+        return None
+    k = i[ok] * w + j[ok]
+    a = T["acc"][k]
+    best = int(np.argmax(a))
+    return int(k[best]) if a[best] >= min_m2 else None
 
 
 def to_full(T, b, arr, fill=0):
@@ -590,7 +611,11 @@ table.table tr.sel-row td { background:var(--ag-sel-row); }
          box-shadow:0 1px 3px rgba(0,0,0,.4); }
 .e-pin.sel { width:20px; height:20px; background:#ff3fb4; border-color:#fff; }
 .e-pin.first { background:#ff3fb4; }
-.leaflet-marker-icon:has(.e-pin) { pointer-events:none !important; }
+.mvrow { display:flex; align-items:center; gap:4px; flex-wrap:nowrap; }
+.mvrow .btn.mv { padding:2px 8px; }
+.e-pin, .e-mid { cursor:grab; touch-action:none; }
+.e-mid { width:12px; height:12px; border-radius:50%; background:rgba(255,255,255,.75); border:2px dashed #ff3fb4; }
+.e-pin.drag, .e-mid.drag { cursor:grabbing; background:#ff3fb4; }
 .pop { font-size:12.5px; min-width:250px; color:#1f3b2f; }
 .pop h6 { margin:0 0 2px; font-weight:700; font-size:14px; }
 .pop .sub { color:#5f6f68; font-size:11.5px; margin-bottom:6px; }
@@ -603,6 +628,7 @@ table.table tr.sel-row td { background:var(--ag-sel-row); }
 .pop button { border:1px solid #cfd8d3; background:#fff; border-radius:6px; padding:2px 8px; font-size:12px; cursor:pointer; }
 .pop button:hover { background:#eef4f1; }
 .pop button.danger { color:#b42318; border-color:#f1b5ae; }
+.pop .step { color:#6b7a72; font-size:11px; margin-left:2px; }
 .pop button.on { background:#2f6b4f; color:#fff; border-color:#2f6b4f; }
 .pop select { font-size:12px; padding:1px 4px; border-radius:6px; border:1px solid #cfd8d3; }
 .pop .flag { background:#fff4e5; color:#8a4b00; border-radius:6px; padding:3px 6px; margin-top:5px; font-size:11.5px; }
@@ -611,8 +637,57 @@ table.table tr.sel-row td { background:var(--ag-sel-row); }
 
 HINT_NORMAL = ("Click a light-blue flow line to place a WASCOB; click a basin to change, resize or delete it. "
                "Scroll to zoom, drag to pan.")
-HINT_EDGE = ("Move a corner: click it, then click where it should go. Click on the pink line to add a corner. "
-             "Redraw starts a new outline. Then press Apply edge.")
+# Dragging the edge corners is done here, not by Leaflet's marker dragging: the page moves the handle while the
+# mouse is down and on release tells the server which corner moved and by how many screen pixels.
+EDGE_DRAG_JS = """
+(function () {
+  let st = null;
+  const pt = e => (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]) || e;
+  function down(e) {
+    const h = e.target.closest && e.target.closest('.e-pin, .e-mid');
+    if (!h || (e.button !== undefined && e.button !== 0 && e.type === 'mousedown')) return;
+    e.stopPropagation(); e.preventDefault();
+    const icon = h.closest('.leaflet-marker-icon') || h, p = pt(e);
+    st = {h, icon, x: p.clientX, y: p.clientY, ml: icon.style.marginLeft, mt: icon.style.marginTop,
+          bl: parseFloat(icon.style.marginLeft) || 0, bt: parseFloat(icon.style.marginTop) || 0};
+    h.classList.add('drag');
+  }
+  function move(e) {
+    if (!st) return;
+    e.stopPropagation(); e.preventDefault();
+    const p = pt(e);
+    st.icon.style.marginLeft = (st.bl + p.clientX - st.x) + 'px';
+    st.icon.style.marginTop = (st.bt + p.clientY - st.y) + 'px';
+  }
+  function up(e) {
+    if (!st) return;
+    e.stopPropagation(); e.preventDefault();
+    const p = pt(e), dx = p.clientX - st.x, dy = p.clientY - st.y, h = st.h;
+    h.classList.remove('drag');
+    st = null;
+    window.__edgeDragAt = Date.now();
+    Shiny.setInputValue('edge_drag', {kind: h.classList.contains('e-mid') ? 'mid' : 'pin', k: +h.dataset.k,
+                        dx: dx, dy: dy, t: Date.now()}, {priority: 'event'});
+  }
+  function click(e) {                       // the click that ends a drag must not reach the map
+    if ((e.target.closest && e.target.closest('.e-pin, .e-mid')) || Date.now() - (window.__edgeDragAt || 0) < 300) {
+      e.stopPropagation(); e.preventDefault();
+    }
+  }
+  document.addEventListener('mousedown', down, true);
+  document.addEventListener('touchstart', down, {capture: true, passive: false});
+  document.addEventListener('mousemove', move, true);
+  document.addEventListener('touchmove', move, {capture: true, passive: false});
+  document.addEventListener('mouseup', up, true);
+  document.addEventListener('touchend', up, true);
+  document.addEventListener('click', click, true);
+  document.addEventListener('dblclick', click, true);
+})();
+"""
+
+HINT_EDGE = ("Drag the pink corners to where the edge should be; drag a dashed dot in the middle of a side to add "
+             "a corner there (or click the pink line). Click a corner, then Remove corner to delete it. Redraw starts "
+             "a new outline. Then press Apply edge.")
 HINT_REDRAW = ("Click the corners of the field in order (at least 3). Click the first corner (filled) to close the "
                "outline, then press Apply edge.")
 
@@ -705,7 +780,7 @@ app_ui = ui.page_sidebar(
         ),
         width=330,
     ),
-    ui.tags.head(ui.tags.style(CSS)),
+    ui.tags.head(ui.tags.style(CSS), ui.tags.script(EDGE_DRAG_JS)),
     ui.layout_column_wrap(
         ui.value_box(ui.span(icon_svg("layer-group", height="0.95em"), " WASCOBs"), ui.output_text("vb_n"), ui.output_text("vb_n_sub")),
         ui.value_box(ui.span(icon_svg("ruler-horizontal", height="0.95em"), " Ridge"), ui.output_text("vb_len"), "total length"),
@@ -754,9 +829,14 @@ app_ui = ui.page_sidebar(
                 ui.input_select("sel_type", "Ridge type", {"default": "Use default", **TYPE_CHOICES}),
                 num("move_ft", "Move step ft", 10, 5, 1),
                 col_widths=(7, 5), gap="0.5rem"),
-            ui.div(ibtn("up", "Upstream", "arrow-up"), ibtn("dn", "Downstream", "arrow-down"),
+            ui.div(ibtn("up", "Upstream", "angles-up"), ibtn("dn", "Downstream", "angles-down"),
                    ui.div(class_="spacer"),
-                   ibtn("del_sel", "Delete", "trash", cls="btn-outline-danger"), class_="toolbar mb-2"),
+                   ibtn("del_sel", "Delete", "trash", cls="btn-outline-danger"), class_="toolbar mb-1"),
+            ui.div(ui.span("Move", class_="small fw-semibold me-1"),
+                   *[ui.input_action_button(i, None, icon=icon_svg(ic), class_="btn-sm btn-light mv", title=t)
+                     for i, ic, t in (("mv_w", "arrow-left", "West"), ("mv_n", "arrow-up", "North"),
+                                      ("mv_s", "arrow-down", "South"), ("mv_e", "arrow-right", "East"))],
+                   class_="mvrow mb-2"),
             ui.navset_underline(
                 ui.nav_panel("Summary", ui.output_ui("sel_info")),
                 ui.nav_panel("Sections", ui.output_plot("sections", height="470px")),
@@ -1043,6 +1123,8 @@ def server(input, output, session):
             return f"Shiny.setInputValue('pop',{{a:'{a}'{vv},t:Date.now()}},{{priority:'event'}})"
 
         cur = next((q["type"] for q in placements.get() if q["id"] == b["id"]), "default")
+        with reactive.isolate():
+            step = input.move_ft() or 10
         opts = "".join(f'<option value="{k}"{" selected" if k == cur else ""}>{v}</option>'
                        for k, v in {"default": "Use default", **TYPE_CHOICES}.items())
         kv = [("Length", f"{L:,.0f} ft"), ("Height", f"{b['height_ft']:.1f} ft"),
@@ -1060,9 +1142,15 @@ def server(input, output, session):
                f'title="Back to the length the design storage needs">Auto</button></div>',
              f'<div class="row2"><span class="lbl">Type</span><select onchange="{act("type", "this.value")}">'
              f'{opts}</select></div>',
-             f'<div class="row2"><span class="lbl">Move</span><button onclick="{act("up")}">↑ Upstream</button>'
-             f'<button onclick="{act("down")}">↓ Downstream</button>'
-             f'<button class="danger" onclick="{act("delete")}" style="margin-left:auto">Delete</button></div>']
+             f'<div class="row2"><span class="lbl">Flow</span><button onclick="{act("up")}">Upstream</button>'
+             f'<button onclick="{act("down")}">Downstream</button></div>',
+             '<div class="row2"><span class="lbl">Move</span>'
+             + "".join(f'<button onclick="{act("nudge", repr(k))}" title="{t}">{g}</button>'
+                       for k, g, t in (("W", "◀ W", "West"), ("N", "▲ N", "North"), ("S", "▼ S", "South"),
+                                       ("E", "▶ E", "East")))
+             + f'<span class="step">{step:g} ft</span></div>',
+             f'<div class="row2"><button class="danger" onclick="{act("delete")}" style="margin-left:auto">'
+             f'Delete basin</button></div>']
         h += [f'<div class="flag">{f}</div>' for f in flags[:3]] or ['<div class="ok">All checks pass</div>']
         h.append("</div>")
         return "".join(h)
@@ -1119,6 +1207,9 @@ def server(input, output, session):
             ui.update_select("sel_type", selected=a.get("v", "default"))
         elif kind in ("up", "down"):
             move(kind == "up")
+        elif kind == "nudge":
+            nudge(a.get("v", ""))
+
 
     @reactive.effect
     @reactive.event(input.del_sel)
@@ -1150,6 +1241,55 @@ def server(input, output, session):
                 p = dict(p, cell=int(c))
             new.append(p)
         set_placements(new)
+
+    def nudge(d):
+        """Move the selected berm east/west/north/south by the move step.
+
+        The berm stays on a flow path: it goes to where its ridge line, shifted by the step, crosses one (centred on
+        the low point there). When that lands on the same spot (sliding along the ridge, or snapping back to the same
+        planter pass line) it keeps stepping, up to 8 steps."""
+        F = FIELD.get()
+        if F is None or d not in ("N", "S", "E", "W"):
+            return
+        T = F["T"]
+        bid = selected.get()
+        b = dmap().get(bid)
+        pl = placements.get()
+        p = next((q for q in pl if q["id"] == bid), None)
+        if b is None or p is None:
+            return
+        step = (input.move_ft() or 10) / FT
+        ux, uy = {"N": (0, 1), "S": (0, -1), "E": (1, 0), "W": (-1, 0)}[d]
+        P = params()
+        others = [q for q in pl if q["id"] != bid]
+        taken = {q["cell"] for q in others}
+        min_m2 = 0.05 * ag.M2_PER_AC
+        for k in range(1, 9):
+            c = shifted_cell(T, b, ux * step * k, uy * step * k, min_m2)
+            if c is None:
+                break
+            if c == p["cell"] or c in taken:
+                continue
+            q = dict(p, cell=int(c))
+            nb = design_all(F, others + [q], P)[-1]
+            moved = (nb["x"] - b["x"]) * ux + (nb["y"] - b["y"]) * uy
+            if moved > 0.5 * T["cell"]:
+                set_placements([q if r["id"] == bid else r for r in pl])
+                return
+        along = abs(ux * b["v"][0] + uy * b["v"][1]) > 0.7
+        ui.notification_show(
+            "The ridge can't slide along its length: it stays centred on the swale's low point and its ends are "
+            "set where it meets higher ground. Use the length buttons to change it." if along else
+            f"No spot to move it {dict(N='north', S='south', E='east', W='west')[d]} within "
+            f"{8 * step * FT:.0f} ft: it would leave the flow path or the field.", type="warning", duration=6)
+
+    for _d, _id in (("N", "mv_n"), ("S", "mv_s"), ("E", "mv_e"), ("W", "mv_w")):
+        def _mk(d=_d, iid=_id):
+            @reactive.effect
+            @reactive.event(input[iid])
+            def _nudge_btn():
+                nudge(d)
+        _mk()
 
     @reactive.effect
     @reactive.event(input.up)
@@ -1402,6 +1542,41 @@ def server(input, output, session):
             hint.set("Click a corner to pick it, or click on the pink line to add a corner there.")
 
     @reactive.effect
+    @reactive.event(input.edge_drag)
+    def _edge_drag():
+        F, d = FIELD.get(), input.edge_drag() or {}
+        if F is None or not edge_on.get():
+            return
+        pts = list(corners.get())
+        k = int(d.get("k", -1))
+        if not 0 <= k < len(pts):
+            return
+        mpp = mpp_now(F)
+        dx, dy = float(d.get("dx", 0)), float(d.get("dy", 0))
+        clicked = math.hypot(dx, dy) < 4
+        if d.get("kind") == "mid":
+            (xa, ya), (xb, yb) = pts[k], pts[(k + 1) % len(pts)]
+            q = ((xa + xb) / 2 + (0 if clicked else dx * mpp), (ya + yb) / 2 - (0 if clicked else dy * mpp))
+            set_corners(pts[:k + 1] + [q] + pts[k + 1:])
+            hint.set("Corner added.")
+            return
+        if clicked:                                   # a click on a corner picks it (or closes a new outline)
+            if redraw.get() and k == 0 and len(pts) >= 3:
+                redraw.set(False)
+                hint.set("Outline closed. Press Apply edge, or drag its corners.")
+            elif sel_corner.get() == k:
+                sel_corner.set(None)
+                hint.set("")
+            else:
+                sel_corner.set(k)
+                hint.set("Corner picked: press Remove corner to delete it, or click where it should go.")
+            return
+        pts[k] = (pts[k][0] + dx * mpp, pts[k][1] - dy * mpp)
+        set_corners(pts)
+        sel_corner.set(None)
+        hint.set("")
+
+    @reactive.effect
     def _layer_editor():
         if not map_ready():
             return
@@ -1422,12 +1597,21 @@ def server(input, output, session):
                 st["dashArray"] = "6 4"
             layers.append(GeoJSON(data=fc([feat(to_ll(F, LineString(ring)))]), name="New edge", style=st))
         sk = sel_corner.get()
+        if len(pts) >= 3 and not redraw.get():
+            for k in range(len(pts)):
+                (xa, ya), (xb, yb) = pts[k], pts[(k + 1) % len(pts)]
+                lon, lat = F["to_ll"].transform((xa + xb) / 2, (ya + yb) / 2)
+                layers.append(Marker(location=(lat, lon), draggable=False, keyboard=False, pane="pz_edge",
+                                     icon=DivIcon(html=f'<div class="e-mid" data-k="{k}" '
+                                                       f'title="Drag to add a corner here"></div>',
+                                                  icon_size=[12, 12], icon_anchor=[6, 6])))
         for k, (x, y) in enumerate(pts):
             lon, lat = F["to_ll"].transform(x, y)
             big = k == sk
             layers.append(Marker(location=(lat, lon), draggable=False, keyboard=False, pane="pz_edge",
                                  icon=DivIcon(html=f'<div class="e-pin{" sel" if big else ""}'
-                                                   f'{" first" if redraw.get() and k == 0 else ""}"></div>',
+                                                   f'{" first" if redraw.get() and k == 0 else ""}" data-k="{k}" '
+                                                   f'title="Drag to move; click to pick"></div>',
                                               icon_size=[20, 20] if big else [14, 14],
                                               icon_anchor=[10, 10] if big else [7, 7])))
         G["editor"].layers = layers
