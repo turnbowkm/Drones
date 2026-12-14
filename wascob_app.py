@@ -719,7 +719,12 @@ table.table tr.sel-row td { background:var(--ag-sel-row); }
          box-shadow:0 1px 3px rgba(0,0,0,.4); }
 .e-pin.sel { width:20px; height:20px; background:#ff3fb4; border-color:#fff; }
 .e-pin.first { background:#ff3fb4; }
-.b-move { pointer-events:none; }
+.b-move, .e-all { pointer-events:none; }
+.leaflet-marker-icon:has(> .e-all) { pointer-events:none !important; background:transparent !important;
+  border:none !important; }
+.e-all svg { overflow:visible; }
+.e-all .hd { pointer-events:all; cursor:move; }
+.e-all.drag .ol { stroke-opacity:1; }
 .leaflet-marker-icon:has(> .b-move) { pointer-events:none !important; background:transparent !important;
   border:none !important; }
 .b-move svg { overflow:visible; }
@@ -757,7 +762,7 @@ EDGE_DRAG_JS = """
 (function () {
   let st = null;
   const pt = e => (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]) || e;
-  const SEL = '.e-pin, .e-mid, .b-move';
+  const SEL = '.e-pin, .e-mid, .b-move, .e-all';
   function springBack(icon, ml, mt) {          // once the server is done, put a handle it did not replace back
     const t0 = Date.now();
     const tick = () => {
@@ -799,7 +804,8 @@ EDGE_DRAG_JS = """
       springBack(s0.icon, s0.ml, s0.mt);
       return;
     }
-    Shiny.setInputValue('edge_drag', {kind: h.classList.contains('e-mid') ? 'mid' : 'pin', k: +h.dataset.k,
+    const kind = h.classList.contains('e-mid') ? 'mid' : (h.classList.contains('e-all') ? 'all' : 'pin');
+    Shiny.setInputValue('edge_drag', {kind: kind, k: +(h.dataset.k || 0),
                         dx: dx, dy: dy, t: Date.now()}, {priority: 'event'});
     springBack(s0.icon, s0.ml, s0.mt);
   }
@@ -819,7 +825,8 @@ EDGE_DRAG_JS = """
 })();
 """
 
-HINT_EDGE = ("Drag the pink corners to where the edge should be; drag a dashed dot in the middle of a side to add "
+HINT_EDGE = ("Drag the pink handle in the middle to shift the whole edge. Drag the pink corners to where the edge "
+             "should be; drag a dashed dot in the middle of a side to add "
              "a corner there (or click the pink line). Click a corner, then Remove corner to delete it. Redraw starts "
              "a new outline. Then press Apply edge.")
 HINT_REDRAW = ("Click the corners of the field in order (at least 3). Click the first corner (filled) to close the "
@@ -1779,12 +1786,19 @@ def server(input, output, session):
         if F is None or not edge_on.get():
             return
         pts = list(corners.get())
-        k = int(d.get("k", -1))
-        if not 0 <= k < len(pts):
-            return
         mpp = mpp_now(F)
         dx, dy = float(d.get("dx", 0)), float(d.get("dy", 0))
         clicked = math.hypot(dx, dy) < 4
+        if d.get("kind") == "all":                    # the whole outline, shifted as dragged
+            if not clicked and len(pts) >= 3:
+                set_corners([(x + dx * mpp, y - dy * mpp) for x, y in pts])
+                sel_corner.set(None)
+                hint.set(f"Edge moved {math.hypot(dx, dy) * mpp * ag.M_TO_FT:.0f} ft. Press Apply edge to use it, "
+                         "or Undo.")
+            return
+        k = int(d.get("k", -1))
+        if not 0 <= k < len(pts):
+            return
         if d.get("kind") == "mid":
             (xa, ya), (xb, yb) = pts[k], pts[(k + 1) % len(pts)]
             q = ((xa + xb) / 2 + (0 if clicked else dx * mpp), (ya + yb) / 2 - (0 if clicked else dy * mpp))
@@ -1836,6 +1850,27 @@ def server(input, output, session):
                                      icon=DivIcon(html=f'<div class="e-mid" data-k="{k}" '
                                                        f'title="Drag to add a corner here"></div>',
                                                   icon_size=[12, 12], icon_anchor=[6, 6])))
+        if len(pts) >= 3 and not redraw.get():
+            # move-all handle at the middle: dragging it carries a dashed copy of the whole outline
+            zoom_rv.get()
+            mpp = mpp_now(F)
+            cxy = Polygon(pts).representative_point()
+            rel = [((x - cxy.x) / mpp, (y - cxy.y) / mpp) for x, y in pts]
+            hw = int(max(abs(q[0]) for q in rel)) + 16
+            hh = int(max(abs(q[1]) for q in rel)) + 16
+            ring = " ".join(f"{hw + q[0]:.1f},{hh - q[1]:.1f}" for q in rel)
+            svg = (f'<svg width="{2 * hw}" height="{2 * hh}"><polygon class="ol" points="{ring}" fill="none" '
+                   f'stroke="#ff3fb4" stroke-width="2" stroke-dasharray="6 4" stroke-opacity="0" '
+                   f'style="pointer-events:none"/>'
+                   f'<g class="hd" transform="translate({hw},{hh})"><circle r="13" fill="#ff3fb4" stroke="#fff" '
+                   f'stroke-width="2"/><path d="M0,-9 L3.5,-4.5 L1.2,-4.5 L1.2,-1.2 L4.5,-1.2 L4.5,-3.5 L9,0 '
+                   f'L4.5,3.5 L4.5,1.2 L1.2,1.2 L1.2,4.5 L3.5,4.5 L0,9 L-3.5,4.5 L-1.2,4.5 L-1.2,1.2 L-4.5,1.2 '
+                   f'L-4.5,3.5 L-9,0 L-4.5,-3.5 L-4.5,-1.2 L-1.2,-1.2 L-1.2,-4.5 L-3.5,-4.5 Z" fill="#fff"/>'
+                   f'<title>Drag to move the whole field edge</title></g></svg>')
+            lon, lat = F["to_ll"].transform(cxy.x, cxy.y)
+            layers.append(Marker(location=(lat, lon), draggable=False, keyboard=False, pane="pz_edge",
+                                 icon=DivIcon(html=f'<div class="e-all">{svg}</div>', icon_size=[2 * hw, 2 * hh],
+                                              icon_anchor=[hw, hh], class_name="e-all-icon")))
         for k, (x, y) in enumerate(pts):
             lon, lat = F["to_ll"].transform(x, y)
             big = k == sk
