@@ -34,8 +34,9 @@ import shapely                                        # noqa: E402
 from shapely.geometry import LineString, Point, Polygon, box, mapping, shape  # noqa: E402
 from shapely.ops import transform as shp_transform     # noqa: E402
 from faicons import icon_svg                          # noqa: E402
-from ipyleaflet import (DivIcon, GeoJSON, GeomanDrawControl, ImageOverlay, LayerGroup,  # noqa: E402
-                        LayersControl, Map, Marker, ScaleControl, TileLayer, basemaps)
+import ipywidgets as ipw                              # noqa: E402
+from ipyleaflet import (DivIcon, GeoJSON, ImageOverlay, LayerGroup, LayersControl, Map, Marker,  # noqa: E402
+                        Popup, ScaleControl, TileLayer, basemaps)
 from PIL import Image                                 # noqa: E402
 from rasterio import features as rfeatures           # noqa: E402
 from rasterio.transform import Affine                 # noqa: E402
@@ -193,6 +194,69 @@ def apply_params(P):
 _design_cache = {}
 
 
+def design_to_length(F, c, area, P10, sed, btype, target_ft, base=None):
+    """Design the basin so its ridge comes out target_ft long.
+    The design code sizes a ridge from the storage it must hold, and the length follows from where the ridge top
+    meets the ground. So the storage target is scaled up (longer, taller ridge) or down (shorter, lower ridge)
+    until the length matches; at the design's own length this is exactly the normal design. The storage the
+    drainage really needs is then put back, and the basin is flagged if it holds less."""
+    T = F["T"]
+
+    def run(k):
+        return ag.design_basin(T, c, area * k, P10, sed, btype=btype)
+
+    b1 = base if base is not None else run(1.0)
+    L1 = b1["length_ft"]
+    best = (abs(L1 - target_ft), 1.0, b1)
+    note = ""
+    if abs(L1 - target_ft) > 2:
+        lo, hi = (1.0, None) if target_ft > L1 else (None, 1.0)
+        k = 1.0
+        for _ in range(8):                       # bracket: double / halve the storage until the length passes
+            k = k * 2.5 if target_ft > L1 else k / 2.5
+            bk = run(k)
+            if abs(bk["length_ft"] - target_ft) < best[0]:
+                best = (abs(bk["length_ft"] - target_ft), k, bk)
+            if (bk["length_ft"] >= target_ft) if target_ft > L1 else (bk["length_ft"] <= target_ft):
+                lo, hi = (lo, k) if target_ft > L1 else (k, hi)
+                break
+            lo, hi = (k, hi) if target_ft > L1 else (lo, k)
+        else:
+            note = (f"can't reach {target_ft:.0f} ft within the {ag.WASCOB_MAX_FILL_FT:g} ft max fill"
+                    if target_ft > L1 else f"the ridge can't be much shorter than {best[2]['length_ft']:.0f} ft here")
+        if not note and lo is not None and hi is not None:
+            for _ in range(9):                   # bisect on the log of the storage scale
+                k = math.sqrt(lo * hi)
+                bk = run(k)
+                if abs(bk["length_ft"] - target_ft) < best[0]:
+                    best = (abs(bk["length_ft"] - target_ft), k, bk)
+                if best[0] <= 2:
+                    break
+                if bk["length_ft"] < target_ft:
+                    lo = k
+                else:
+                    hi = k
+    _, K, b = best
+    if not note and abs(b["length_ft"] - target_ft) > 15:
+        note = (f"{b['length_ft']:.0f} ft is the closest to {target_ft:.0f} ft the ground allows here (the ridge "
+                "ends jump where its top meets a rise or a dip)")
+    b = dict(b)
+    b["flags"] = list(b["flags"])
+    if K != 1.0:
+        for key in ("V_req", "V_run", "V_sed", "area_m2"):
+            b[key] = b[key] / K
+        b["flags"] = [f for f in b["flags"] if not f.startswith("short of storage") and "drains here (over" not in f]
+        if area / ag.M2_PER_AC > ag.WASCOB_MAX_AC:
+            b["flags"].append(f"{area / ag.M2_PER_AC:.0f} ac drains here (over {ag.WASCOB_MAX_AC:.0f} ac)")
+        if b["storage"] < b["V_req"] * 0.98:
+            b["flags"].append(f"short of storage at this length ({b['storage'] / b['V_req']:.0%} of the design "
+                              "runoff): make it longer")
+    if note:
+        b["flags"].append(note)
+    b["length_set_ft"] = target_ft
+    return b
+
+
 def design_all(F, placements, P):
     """Design every placed basin. Drainage to each = what reaches it minus what upstream basins catch."""
     T = F["T"]
@@ -221,7 +285,17 @@ def design_all(F, placements, P):
             if b.get("type_why") == "set by WASCOB_TYPE":
                 b["type_why"] = "type set for this basin" if p["type"] != "default" else "default type"
             _design_cache[key] = b
-        b = dict(_design_cache[key])
+        b = _design_cache[key]
+        if p.get("length_ft"):
+            key2 = key + (round(p["length_ft"], 1),)
+            if key2 not in _design_cache:
+                ag.WASCOB_TYPE = b["type"]
+                b2 = design_to_length(F, c, inc, P10, sed, b["type"], p["length_ft"],
+                                      base=b if b.get("type") == bt or bt == "auto" else None)
+                b2["type_why"] = "ridge length set for this basin"
+                _design_cache[key2] = b2
+            b = _design_cache[key2]
+        b = dict(b)
         b["id"], b["placed_type"] = p["id"], p["type"]
         b["total_area_m2"] = float(acc[c])
         b["down"] = next((q["id"] for q in placements if q["cell"] == down[c]), "")
@@ -512,15 +586,35 @@ table.table tr.sel-row td { background:var(--ag-sel-row); }
 [data-bs-theme=dark] .leaflet-control-attribution { background:rgba(26,32,30,.8); color:var(--ag-muted); }
 [data-bs-theme=dark] .leaflet-control-attribution a { color:var(--ag-green); }
 .leaflet-marker-icon:has(.b-label), .leaflet-marker-icon:has(.sys-pin) { pointer-events:none !important; }
+.e-pin { width:14px; height:14px; border-radius:50%; background:#fff; border:3px solid #ff3fb4;
+         box-shadow:0 1px 3px rgba(0,0,0,.4); }
+.e-pin.sel { width:20px; height:20px; background:#ff3fb4; border-color:#fff; }
+.e-pin.first { background:#ff3fb4; }
+.leaflet-marker-icon:has(.e-pin) { pointer-events:none !important; }
+.pop { font-size:12.5px; min-width:250px; color:#1f3b2f; }
+.pop h6 { margin:0 0 2px; font-weight:700; font-size:14px; }
+.pop .sub { color:#5f6f68; font-size:11.5px; margin-bottom:6px; }
+.pop .kv { display:grid; grid-template-columns:repeat(3,1fr); gap:4px; margin-bottom:6px; }
+.pop .kv div { background:#f3f6f4; border-radius:6px; padding:3px 6px; }
+.pop .kv b { display:block; font-size:12.5px; }
+.pop .kv span { font-size:10px; color:#5f6f68; text-transform:uppercase; }
+.pop .row2 { display:flex; flex-wrap:wrap; gap:4px; align-items:center; margin-top:5px; }
+.pop .row2 .lbl { font-weight:600; min-width:52px; }
+.pop button { border:1px solid #cfd8d3; background:#fff; border-radius:6px; padding:2px 8px; font-size:12px; cursor:pointer; }
+.pop button:hover { background:#eef4f1; }
+.pop button.danger { color:#b42318; border-color:#f1b5ae; }
+.pop button.on { background:#2f6b4f; color:#fff; border-color:#2f6b4f; }
+.pop select { font-size:12px; padding:1px 4px; border-radius:6px; border:1px solid #cfd8d3; }
+.pop .flag { background:#fff4e5; color:#8a4b00; border-radius:6px; padding:3px 6px; margin-top:5px; font-size:11.5px; }
+.pop .ok { background:#e9f7ef; color:#1d6b3f; border-radius:6px; padding:3px 6px; margin-top:5px; font-size:11.5px; }
 """
 
-MODE_HINT = {
-    "add": "Click a light-blue flow line to place a WASCOB. Scroll to zoom, drag to pan.",
-    "select": "Click a ridge to select it, then use the Selected basin panel to change or move it.",
-    "delete": "Click a ridge to delete it.",
-    "edge": "Drag the corners of the pink outline (or draw a new one with the polygon tool, top left), "
-            "then press Apply edge. Right-click a corner to remove it.",
-}
+HINT_NORMAL = ("Click a light-blue flow line to place a WASCOB; click a basin to change, resize or delete it. "
+               "Scroll to zoom, drag to pan.")
+HINT_EDGE = ("Move a corner: click it, then click where it should go. Click on the pink line to add a corner. "
+             "Redraw starts a new outline. Then press Apply edge.")
+HINT_REDRAW = ("Click the corners of the field in order (at least 3). Click the first corner (filled) to close the "
+               "outline, then press Apply edge.")
 
 app_ui = ui.page_sidebar(
     ui.sidebar(
@@ -624,23 +718,15 @@ app_ui = ui.page_sidebar(
         ui.card(
             ui.card_header(
                 ui.div(
-                    ui.input_radio_buttons("mode", None, {"add": "Add", "select": "Select", "delete": "Delete",
-                                                          "edge": "Draw edge"}, inline=True),
+                    ui.tooltip(ibtn("edge_mode", "Edit field edge", "draw-polygon"),
+                               "Move, add or remove corners of the field edge, or draw a new one"),
                     ui.div(class_="spacer"),
                     ui.tooltip(ibtn("auto", "Auto-place", "wand-magic-sparkles"),
                                "Lay out a WASCOB series on every flow system, like the report does."),
                     ibtn("unzoom", "Full field", "expand"),
                     ui.tooltip(ibtn("clear", "Clear", "trash"), "Remove all basins"),
                     class_="toolbar"),
-                ui.panel_conditional(
-                    "input.mode === 'edge'",
-                    ui.div(ui.span(icon_svg("draw-polygon"), " Drawing the field edge", style="font-weight:600"),
-                           ui.output_text("edge_count", inline=True),
-                           ui.div(class_="spacer"),
-                           ibtn("edge_undo", "Start over", "rotate-left"),
-                           ibtn("edge_cancel", "Cancel", "xmark"),
-                           ibtn("edge_finish", "Apply edge", "check", cls="btn-primary"),
-                           class_="toolbar edge-bar mt-2")),
+                ui.output_ui("edge_bar"),
             ),
             ui.card_body(output_widget("map", height="680px"), padding=0),
             ui.card_footer(
@@ -737,10 +823,15 @@ def server(input, output, session):
     placements = reactive.value([])
     selected = reactive.value(None)
     export_msg = reactive.value("")
-    edge_draft = reactive.value(None)        # edited field outline waiting for Apply edge
+    edge_on = reactive.value(False)          # editing the field edge
+    corners = reactive.value([])             # field edge corners being edited (UTM x, y)
+    redraw = reactive.value(False)           # drawing a new outline corner by corner
+    sel_corner = reactive.value(None)        # index of the corner picked to move
+    hint = reactive.value("")
+    pop_for = reactive.value(None)           # basin whose popup is open
+    EH = {"hist": []}                        # undo history for the edge editor
     field_key = reactive.value(0)            # a new map widget per loaded field
     hover = reactive.value(None)
-    edge_restart = reactive.value(0)
     MS = {}                                  # this session's map layers
     counter = {"n": 0}
 
@@ -789,8 +880,9 @@ def server(input, output, session):
                 ui.notification_show(f"Saved field edge not used: {e}", type="warning")
         _design_cache.clear()
         FIELD.set(F)
-        edge_draft.set(None)
-        ui.update_radio_buttons("mode", selected="add")
+        edge_on.set(False)
+        corners.set([])
+        pop_for.set(None)
         field_key.set(field_key.get() + 1)
         pl = []
         lp = layout_path()
@@ -859,11 +951,6 @@ def server(input, output, session):
         if any(p["id"] == sid and p["type"] != input.sel_type() for p in pl):
             set_placements([dict(p, type=input.sel_type()) if p["id"] == sid else p for p in pl])
 
-    @reactive.effect
-    @reactive.event(input.mode)
-    def _mode():
-        edge_draft.set(None)
-
     # ---- map clicks (Leaflet events arrive inside a reactive context) ----
     def on_map(**kw):
         F = FIELD.get()
@@ -874,7 +961,9 @@ def server(input, output, session):
         t = kw.get("type")
         if t == "click":
             with reactive.isolate():
-                if input.mode() != "edge":
+                if edge_on.get():
+                    edge_click(x, y)
+                else:
                     _click(x, y)
         elif t == "mousemove":
             now = time.time()
@@ -900,49 +989,148 @@ def server(input, output, session):
                     best, bd = b["id"], d
         return best
 
+    def basin_hit(F, x, y):
+        """The basin under a click: its label, its ridge line (within ~10 px) or its berm."""
+        bid = label_hit(F, x, y)
+        if bid is not None:
+            return bid
+        T = F["T"]
+        i, j = int((T["y1"] - y) / T["cell"]), int((x - T["x0"]) / T["cell"])
+        for b in designs():
+            r, c = b["rows"], b["cols"]
+            if r.start <= i < r.stop and c.start <= j < c.stop and b["footprint"][i - r.start, j - c.start]:
+                return b["id"]
+        return nearest_basin(designs(), x, y, max_m=10 * mpp_now(F))
+
+    def select(bid, popup=True):
+        selected.set(bid)
+        ui.update_select("sel", selected=bid)
+        p = next((q for q in placements.get() if q["id"] == bid), None)
+        if p:
+            ui.update_select("sel_type", selected=p["type"])
+        pop_for.set(bid if popup else None)
+
     def _click(x, y):
         F = FIELD.get()
         if F is None:
             return
-        mode = input.mode()
-        bid = label_hit(F, x, y)                 # a click on a basin's label picks that basin
+        bid = basin_hit(F, x, y)
         if bid is not None:
-            if mode == "delete":
-                set_placements([p for p in placements.get() if p["id"] != bid])
-            else:
-                selected.set(bid)
-                ui.update_select("sel", selected=bid)
+            select(bid)
+            hint.set("")
             return
-        if mode == "add":
-            c = snap_cell(F["T"], x, y, input.snap_ac() or 0.5)
-            if c is None:
-                ui.notification_show("No flow path near there. Click closer to a blue line, or lower the snap "
-                                      "threshold.", type="warning")
-                return
-            if any(p["cell"] == c for p in placements.get()):
-                return
-            p = {"id": new_id(), "cell": c, "type": "default"}
-            set_placements(placements.get() + [p])
-            selected.set(p["id"])
-        else:
-            bid = nearest_basin(designs(), x, y)
-            if bid is None:
-                return
-            if mode == "select":
-                selected.set(bid)
-                ui.update_select("sel", selected=bid)
-            else:
-                set_placements([p for p in placements.get() if p["id"] != bid])
+        c = snap_cell(F["T"], x, y, input.snap_ac() or 0.5)
+        if c is None:
+            pop_for.set(None)
+            hint.set("No flow path there: click on or next to a light-blue line to place a WASCOB "
+                     "(or lower the snap threshold in Basin design).")
+            return
+        hint.set("")
+        if any(q["cell"] == c for q in placements.get()):
+            return
+        p = {"id": new_id(), "cell": c, "type": "default"}
+        set_placements(placements.get() + [p])
+        select(p["id"])
+
+    # ---- basin popup ----
+    def popup_html(b):
+        L = b["length_ft"]
+        setlen = b.get("length_set_ft")
+        flags = list(b["flags"]) + ([f"overlaps {', '.join(b['overlaps'])}"] if b.get("overlaps") else [])
+
+        def act(a, v=None):
+            vv = "" if v is None else f",v:{v}"
+            return f"Shiny.setInputValue('pop',{{a:'{a}'{vv},t:Date.now()}},{{priority:'event'}})"
+
+        cur = next((q["type"] for q in placements.get() if q["id"] == b["id"]), "default")
+        opts = "".join(f'<option value="{k}"{" selected" if k == cur else ""}>{v}</option>'
+                       for k, v in {"default": "Use default", **TYPE_CHOICES}.items())
+        kv = [("Length", f"{L:,.0f} ft"), ("Height", f"{b['height_ft']:.1f} ft"),
+              ("Drains", f"{b['area_m2'] / ag.M2_PER_AC:.2f} ac"),
+              ("Storage", f"{b['storage'] / ag.M3_PER_ACFT:.2f} ac-ft"),
+              ("Needs", f"{b['V_req'] / ag.M3_PER_ACFT:.2f} ac-ft"),
+              ("Fill / cut", f"{b['fill_m3'] * ag.M3_TO_CY:,.0f} / {b['cut_m3'] * ag.M3_TO_CY:,.0f} cy")]
+        h = [f'<div class="pop"><h6>{b["id"]} · {ag.WASCOB_TYPES[b["type"]]["label"]}</h6>',
+             f'<div class="sub">{"ridge length set by you" if setlen else "ridge length from the design storage"}</div>',
+             '<div class="kv">' + "".join(f"<div><span>{k}</span><b>{v}</b></div>" for k, v in kv) + "</div>",
+             '<div class="row2"><span class="lbl">Length</span>'
+             + "".join(f'<button onclick="{act("len", d)}">{"+" if d > 0 else "−"}{abs(d)} ft</button>'
+                       for d in (-50, -10, 10, 50))
+             + f'<button class="{"" if setlen else "on"}" onclick="{act("autolen")}" '
+               f'title="Back to the length the design storage needs">Auto</button></div>',
+             f'<div class="row2"><span class="lbl">Type</span><select onchange="{act("type", "this.value")}">'
+             f'{opts}</select></div>',
+             f'<div class="row2"><span class="lbl">Move</span><button onclick="{act("up")}">↑ Upstream</button>'
+             f'<button onclick="{act("down")}">↓ Downstream</button>'
+             f'<button class="danger" onclick="{act("delete")}" style="margin-left:auto">Delete</button></div>']
+        h += [f'<div class="flag">{f}</div>' for f in flags[:3]] or ['<div class="ok">All checks pass</div>']
+        h.append("</div>")
+        return "".join(h)
+
+    @reactive.effect
+    def _popup():
+        if not map_ready():
+            return
+        bid = pop_for.get()
+        m = MS["map"]
+        b = dmap().get(bid) if bid else None
+        old = MS.get("popup")
+        if b is None:
+            if old is not None:
+                m.remove(old)
+                MS["popup"] = None
+            return
+        F = FIELD.get()
+        _, (x1, y1) = centerline(b)
+        lon, lat = F["to_ll"].transform(x1, y1)
+        html = popup_html(b)
+        if old is not None and MS.get("popup_id") == bid:
+            old.child.value = html                    # same basin redesigned: refresh in place
+            old.location = (lat, lon)
+            return
+        if old is not None:
+            m.remove(old)
+        pp = Popup(location=(lat, lon), child=ipw.HTML(value=html), close_button=True, auto_close=False,
+                   close_on_escape_key=True, auto_pan=True, max_width=340, min_width=270)
+        m.add(pp)
+        MS["popup"], MS["popup_id"] = pp, bid
+
+    @reactive.effect
+    @reactive.event(input.pop)
+    def _pop_action():
+        a = input.pop() or {}
+        bid = pop_for.get() or selected.get()
+        pl = placements.get()
+        p = next((q for q in pl if q["id"] == bid), None)
+        if p is None:
+            return
+        kind = a.get("a")
+        if kind == "delete":
+            set_placements([q for q in pl if q["id"] != bid])
+            pop_for.set(None)
+        elif kind == "len":
+            cur = dmap().get(bid, {}).get("length_ft", 100)
+            new = max(20.0, cur + float(a.get("v", 0)))
+            set_placements([dict(q, length_ft=new) if q["id"] == bid else q for q in pl])
+        elif kind == "autolen":
+            set_placements([{k: v for k, v in q.items() if k != "length_ft"} if q["id"] == bid else q for q in pl])
+        elif kind == "type":
+            set_placements([dict(q, type=a.get("v", "default")) if q["id"] == bid else q for q in pl])
+            ui.update_select("sel_type", selected=a.get("v", "default"))
+        elif kind in ("up", "down"):
+            move(kind == "up")
 
     @reactive.effect
     @reactive.event(input.del_sel)
     def _del():
         set_placements([p for p in placements.get() if p["id"] != selected.get()])
+        pop_for.set(None)
 
     @reactive.effect
     @reactive.event(input.clear)
     def _clear():
         set_placements([])
+        pop_for.set(None)
         _design_cache.clear()
 
     def move(up):
@@ -1155,45 +1343,151 @@ def server(input, output, session):
                                   name="Selected ridge", style={"color": "#f2a600", "weight": 5, "opacity": 1}))
         put("basins", layers + labels)
 
-    # field edge editing (Geoman draw control, only in Draw edge mode)
-    def on_draw(target, action=None, geo_json=None, **kw):
+    # ---- field edge editor: draggable corner handles, click the line to add a corner ----
+    def set_corners(pts, keep_hist=True):
+        if len(pts) != len(corners.get()):
+            sel_corner.set(None)
+        if keep_hist:
+            EH["hist"].append(list(corners.get()))
+            EH["hist"] = EH["hist"][-50:]
+        corners.set([(float(q[0]), float(q[1])) for q in pts])
+
+    def mpp_now(F):
+        m = MS.get("map")
+        return 156543.03 * math.cos(math.radians(F["lat"])) / 2 ** ((m.zoom if m else 17) or 17)
+
+    def edge_click(x, y):
         F = FIELD.get()
-        if F is None or action in (None, "vertexadded"):
+        pts = list(corners.get())
+        tol = mpp_now(F)
+        hit = None                                # the corner under the click (within ~10 px)
+        for k, q in enumerate(pts):
+            d = math.hypot(q[0] - x, q[1] - y)
+            if d <= 10 * tol and (hit is None or d < math.hypot(pts[hit][0] - x, pts[hit][1] - y)):
+                hit = k
+        if redraw.get():
+            if hit == 0 and len(pts) >= 3:
+                redraw.set(False)
+                hint.set("Outline closed. Press Apply edge, or keep editing its corners.")
+            else:
+                set_corners(pts + [(x, y)])
             return
-        feats = geo_json if isinstance(geo_json, list) else [geo_json]
-        polys = [shape(f["geometry"]) for f in feats if f and f.get("geometry", {}).get("type") == "Polygon"]
-        with reactive.isolate():
-            if action == "remove":
-                edge_draft.set(None)
-            elif polys:
-                g = shp_transform(F["from_ll"].transform, polys[-1])
-                edge_draft.set(g if g.is_valid else g.buffer(0))
+        sk = sel_corner.get()
+        if sk is not None and sk < len(pts):
+            if hit == sk:
+                sel_corner.set(None)
+                hint.set("")
+                return
+            pts[sk] = (x, y)                      # move the picked corner here
+            set_corners(pts)
+            sel_corner.set(None)
+            hint.set("")
+            return
+        if hit is not None:
+            sel_corner.set(hit)
+            hint.set("Corner picked: click where it should go (or press Remove corner).")
+            return
+        if len(pts) < 3:
+            set_corners(pts + [(x, y)])
+            return
+        best, bd = None, None                    # add a corner on the nearest side of the outline
+        for k in range(len(pts)):
+            d = LineString([pts[k], pts[(k + 1) % len(pts)]]).distance(Point(x, y))
+            if bd is None or d < bd:
+                best, bd = k, d
+        if bd is not None and bd <= 12 * tol:
+            set_corners(pts[:best + 1] + [(x, y)] + pts[best + 1:])
+            hint.set("Corner added.")
+        else:
+            hint.set("Click a corner to pick it, or click on the pink line to add a corner there.")
 
     @reactive.effect
-    def _edge_tool():
+    def _layer_editor():
         if not map_ready():
             return
-        mode = input.mode()
-        edge_restart.get()
-        m = MS["map"]
-        with reactive.isolate():
-            F = FIELD.get()
-        dc = MS.get("draw")
-        if dc is not None:
-            m.remove(dc)
-            MS["draw"] = None
-        if mode == "edge":
-            dc = GeomanDrawControl(polyline={}, circlemarker={}, marker={}, rectangle={}, circle={}, text={},
-                                   cut=False, rotate=False, drag=False, edit=True, remove=True,
-                                   polygon={"pathOptions": {"color": "#ff3fb4", "weight": 3, "fillOpacity": 0.05}})
-            outline = F["field"].simplify(EDGE_SIMPLIFY_M, preserve_topology=True)   # fewer corners to drag
-            dc.data = [dict(feat(to_ll(F, outline)), properties={"style": {"color": "#ff3fb4", "weight": 3,
-                                                                              "fillOpacity": 0.05}})]
-            dc.on_draw(on_draw)
-            m.add(dc)
-            MS["draw"] = dc
-            fit(F["field0"].union(F["field"]).buffer(0.25 * math.sqrt(F["field"].area)))
-        MS["edge_tool_ver"] = MS.get("edge_tool_ver", 0) + 1
+        F = FIELD.get()
+        G = MS["groups"]
+        if "editor" not in G:
+            G["editor"] = LayerGroup(name="Edge editor")
+            MS["map"].add(G["editor"])
+        if not edge_on.get():
+            G["editor"].layers = []
+            return
+        pts = corners.get()
+        layers = []
+        if len(pts) >= 2:
+            ring = pts + [pts[0]] if len(pts) >= 3 else pts
+            st = {"color": "#ff3fb4", "weight": 3, "opacity": 1}
+            if redraw.get():
+                st["dashArray"] = "6 4"
+            layers.append(GeoJSON(data=fc([feat(to_ll(F, LineString(ring)))]), name="New edge", style=st))
+        sk = sel_corner.get()
+        for k, (x, y) in enumerate(pts):
+            lon, lat = F["to_ll"].transform(x, y)
+            big = k == sk
+            layers.append(Marker(location=(lat, lon), draggable=False, keyboard=False, pane="pz_edge",
+                                 icon=DivIcon(html=f'<div class="e-pin{" sel" if big else ""}'
+                                                   f'{" first" if redraw.get() and k == 0 else ""}"></div>',
+                                              icon_size=[20, 20] if big else [14, 14],
+                                              icon_anchor=[10, 10] if big else [7, 7])))
+        G["editor"].layers = layers
+
+    @reactive.effect
+    @reactive.event(input.edge_mode)
+    def _edge_mode():
+        F = FIELD.get()
+        if F is None:
+            return
+        if edge_on.get():
+            edge_on.set(False)
+            corners.set([])
+            redraw.set(False)
+            return
+        outline = F["field"].simplify(EDGE_SIMPLIFY_M, preserve_topology=True)
+        EH["hist"] = []
+        corners.set([tuple(q) for q in list(outline.exterior.coords)[:-1]])
+        redraw.set(False)
+        sel_corner.set(None)
+        pop_for.set(None)
+        edge_on.set(True)
+        hint.set("")
+        fit(F["field0"].union(F["field"]).buffer(0.25 * math.sqrt(F["field"].area)))
+
+    @render.ui
+    def edge_bar():
+        if not edge_on.get():
+            return ui.div()
+        return ui.div(ui.span(icon_svg("draw-polygon"), " Editing the field edge", style="font-weight:600"),
+                      ui.output_text("edge_count", inline=True),
+                      ui.div(class_="spacer"),
+                      ibtn("edge_undo", "Undo", "rotate-left"),
+                      ibtn("edge_del", "Remove corner", "eraser"),
+                      ui.tooltip(ibtn("edge_redraw", "Redraw", "pen"), "Clear the outline and click new corners"),
+                      ibtn("edge_cancel", "Cancel", "xmark"),
+                      ibtn("edge_finish", "Apply edge", "check", cls="btn-primary"),
+                      class_="toolbar edge-bar mt-2")
+
+    @reactive.effect
+    @reactive.event(input.edge_redraw)
+    def _edge_redraw():
+        set_corners([])
+        sel_corner.set(None)
+        redraw.set(True)
+        hint.set("")
+
+    @reactive.effect
+    @reactive.event(input.edge_del)
+    def _edge_del():
+        sk, pts = sel_corner.get(), list(corners.get())
+        if sk is None or sk >= len(pts):
+            hint.set("Click a corner first to pick it, then press Remove corner.")
+            return
+        if len(pts) <= 3:
+            hint.set("An outline needs at least 3 corners.")
+            return
+        set_corners(pts[:sk] + pts[sk + 1:])
+        sel_corner.set(None)
+        hint.set("Corner removed.")
 
     @render.plot(alt="Sections through the selected basin")
     def sections():
@@ -1354,13 +1648,20 @@ def server(input, output, session):
 
     @render.text
     def mode_hint():
-        return MODE_HINT.get(input.mode(), "")
+        if hint.get():
+            return hint.get()
+        if edge_on.get():
+            return HINT_REDRAW if redraw.get() else HINT_EDGE
+        return HINT_NORMAL
 
     @render.text
     def edge_count():
-        g = edge_draft.get()
-        return f" · new outline {g.area / ag.M2_PER_AC:.2f} ac, not applied yet" if g is not None else \
-            " · drag the pink corners or draw a new outline"
+        pts = corners.get()
+        if len(pts) < 3:
+            return f" · {len(pts)} corner{'s' if len(pts) != 1 else ''}: click the field corners in order"
+        g = Polygon(pts)
+        a = (g if g.is_valid else g.buffer(0)).area / ag.M2_PER_AC
+        return f" · {len(pts)} corners · {a:.2f} ac" + ("" if g.is_valid else " (outline crosses itself)")
 
     @render.ui
     def field_badge():
@@ -1447,35 +1748,48 @@ def server(input, output, session):
         _design_cache.clear()
         FIELD.set(G)
         save_edge(G)
-        edge_draft.set(None)
-        ui.update_radio_buttons("mode", selected="add")
+        edge_on.set(False)
+        corners.set([])
+        redraw.set(False)
         ui.notification_show(f"{msg}: {G['field'].area / ag.M2_PER_AC:.2f} ac. {note}", duration=8,
                              type="warning" if note else "message")
 
     @reactive.effect
     @reactive.event(input.edge_finish)
     def _edge_finish():
-        g = edge_draft.get()
-        if g is None or g.is_empty or g.area < 100:
-            ui.notification_show("Change the pink outline on the map first: drag its corners, or draw a new "
-                                 "polygon with the tool at the top left.", type="warning")
+        hint.set("")
+        pts = corners.get()
+        if len(pts) < 3:
+            ui.notification_show("The outline needs at least 3 corners.", type="warning")
             return
+        g = Polygon(pts)
+        if not g.is_valid:
+            g = g.buffer(0)
         if g.geom_type != "Polygon":
             g = max(getattr(g, "geoms", [g]), key=lambda q: q.area)
+        if g.is_empty or g.area < 100:
+            ui.notification_show("That outline is too small.", type="warning")
+            return
         new_edge(Polygon(g.exterior), "New field edge")
 
     @reactive.effect
     @reactive.event(input.edge_undo)
     def _edge_undo():
-        # start over from the current edge: rebuild the draw control
-        edge_draft.set(None)
-        edge_restart.set(edge_restart.get() + 1)
+        sel_corner.set(None)
+        hint.set("")
+        if EH["hist"]:
+            prev = EH["hist"].pop()
+            corners.set(prev)
+            if redraw.get() and len(prev) >= 3 and not EH["hist"]:
+                redraw.set(False)
 
     @reactive.effect
     @reactive.event(input.edge_cancel)
     def _edge_cancel():
-        edge_draft.set(None)
-        ui.update_radio_buttons("mode", selected="add")
+        edge_on.set(False)
+        corners.set([])
+        redraw.set(False)
+        hint.set("")
 
     @reactive.effect
     @reactive.event(input.edge_reset)
