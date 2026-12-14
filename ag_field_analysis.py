@@ -128,7 +128,10 @@ PRESCRIPTIONS_CROP_ON = [
     {"name": "N sidedress", "product": "UAN 28%", "units": "gal/ac", "rates": [40, 35, 30]},
 ]
 PRESCRIPTIONS_CROP_OFF = [
-    {"name": "Seeding rate", "product": "Corn seed", "units": "seeds/ac", "rates": [30000, 32000, 34000]},
+    # Cover crop for southern Illinois: cereal rye, drilled. Most seed on the light, eroded zone 1 for more cover.
+    # Seed after harvest, ideally by early November (rye still establishes into mid-November down south);
+    # add 5-10 lb/ac crimson clover ahead of corn if you want a legume.
+    {"name": "Cover crop seeding rate", "product": "Cereal rye (drilled)", "units": "lb/ac", "rates": [70, 60, 50]},
 ]
 SPOT_SPRAY = {"product": "Burndown herbicide", "units": "gal/ac", "rate": 15}   # crop off: green plants
 SPRAY_CELL_M = 3.0        # Spray section width
@@ -2006,7 +2009,7 @@ def main():
     for s in systems:
         if "mesh" in s:
             rows, cols = s["win"]
-            col = design_colors(T, s, rows, cols)
+            col = design_3d(T, s, rows, cols, fill_nearest(T["z"])[rows, cols])[1].reshape(-1, 3)
             ok = np.isfinite((zbase + wascob_dz)[rows, cols]).ravel()
             write_ply(out(f"system_{s['id']}_wascob_3d.ply"), s["mesh"][0], s["mesh"][1], col[ok], ve=1.0)
             outputs.append(f"system_{s['id']}_wascob_3d.ply")
@@ -2161,26 +2164,32 @@ def main():
     print(f"Files in {OUT_DIR}: " + ", ".join(outputs))
 
 
-def design_colors(T, s, rows, cols):
-    """Per-cell colors for the proposed 3D surface: imagery, fill brown, borrow darker, water blue."""
+BERM_RGB = np.array([0.60, 0.40, 0.20])
+WATER_RGB = np.array([0.12, 0.45, 0.85])
+
+
+def design_3d(T, s, rows, cols, zb):
+    """Proposed 3D surface and colors: existing ground (aerial image), the berm (fill) in brown and the water
+    at the full design level as a flat blue surface. Borrow cuts are left out (they're on the plan page)."""
     col = T["rgb"][:, rows, cols].transpose(1, 2, 0).copy()
     fill = np.zeros(col.shape[:2])
-    cut = np.zeros(col.shape[:2], bool)
-    pool = np.zeros(col.shape[:2], bool)
+    wl = np.full(col.shape[:2], -np.inf)
     for bsn in s["B"]:
         r0, c0 = bsn["rows"].start - rows.start, bsn["cols"].start - cols.start
         H, W = bsn["dz"].shape
         rs, cs = slice(max(r0, 0), min(r0 + H, col.shape[0])), slice(max(c0, 0), min(c0 + W, col.shape[1]))
         br, bc = slice(rs.start - r0, rs.stop - r0), slice(cs.start - c0, cs.stop - c0)
         fill[rs, cs] = np.maximum(fill[rs, cs], np.maximum(bsn["dz"][br, bc], 0))
-        cut[rs, cs] |= bsn["borrow"][br, bc]
-        pool[rs, cs] |= bsn["pool"][br, bc]
-    soil = np.array([0.69, 0.53, 0.31])
-    a = np.clip(fill / 0.3, 0, 1)[..., None]
-    col = col * (1 - a) + soil * a
-    col[cut] = col[cut] * 0.4 + np.array([0.45, 0.33, 0.2]) * 0.6
-    col[pool] = col[pool] * 0.35 + np.array([0.15, 0.49, 0.88]) * 0.65
-    return col.reshape(-1, 3)
+        pw = bsn["pool"][br, bc]
+        wl[rs, cs] = np.where(pw, np.maximum(wl[rs, cs], bsn["WL"]), wl[rs, cs])
+    zp = zb + fill
+    berm = fill > 0.03
+    water = np.isfinite(wl) & (wl > zp) & ~berm
+    zp = np.where(water, wl, zp)
+    a = np.clip(fill / 0.15, 0, 1)[..., None]
+    col = col * (1 - a) + BERM_RGB * a
+    col[water] = WATER_RGB
+    return zp, col
 
 
 # ==========================================
@@ -2529,25 +2538,24 @@ def wascob_3d_page(pdf, T, s, wascob_dz):
     import mpl_toolkits.mplot3d  # noqa: F401  (registers the 3D projection)
     rows, cols = s["win"]
     zb = fill_nearest(T["z"])[rows, cols]
-    zd = zb + wascob_dz[rows, cols]
+    zd, col_de = design_3d(T, s, rows, cols, zb)
     ny, nx = zb.shape
     stp = max(1, int(max(ny, nx) / 140))
     X = (np.arange(cols.start, cols.stop) + 0.5) * T["cell"] * M_TO_FT
     Y = -(np.arange(rows.start, rows.stop) + 0.5) * T["cell"] * M_TO_FT
     X, Y = np.meshgrid(X - X.min(), Y - Y.min())
     col_ex = T["rgb"][:, rows, cols].transpose(1, 2, 0)
-    col_de = design_colors(T, s, rows, cols).reshape(ny, nx, 3)
     zmin = np.nanmin(zb) * M_TO_FT
     big = max(s["B"], key=lambda b_: b_["fill_m3"])
     az = math.degrees(math.atan2(big["u"][1], big["u"][0])) + 35
     VE = 3.0
     fig = page(f"System {s['id']}: WASCOB Series in 3D",
                f"{len(s['B'])} water and sediment control basins, before (top) and after (bottom), vertical scale x{VE:g}. "
-               "Brown = embankment fill, dark = borrow area on the basin floor, blue = water at the design storm "
-               f"(10-yr, 24-hr). system_{s['id']}_wascob_3d.ply opens in Windows 3D Viewer / Blender; the .xml is "
+               "The proposed view shows only the new berms and the water at its full design level; borrow areas are "
+               f"on the layout page. system_{s['id']}_wascob_3d.ply opens in Windows 3D Viewer / Blender; the .xml is "
                "LandXML for GPS machine control.")
-    for k_, (zz, cc, ttl) in enumerate([(zb, col_ex, "Existing ground (gully)"), (zd, col_de, "Proposed (WASCOBs)")]):
-        ax = fig.add_axes([0.03, 0.50 - k_ * 0.44, 0.94, 0.42], projection="3d")
+    for k_, (zz, cc, ttl) in enumerate([(zb, col_ex, "Existing ground (gully)"), (zd, col_de, "Proposed: berms and full water level")]):
+        ax = fig.add_axes([0.03, 0.50 - k_ * 0.43, 0.94, 0.41], projection="3d")
         Z = zz * M_TO_FT - zmin
         ax.plot_surface(X[::stp, ::stp], Y[::stp, ::stp], Z[::stp, ::stp], facecolors=cc[::stp, ::stp],
                         rstride=1, cstride=1, linewidth=0, antialiased=False, shade=False)
@@ -2562,6 +2570,10 @@ def wascob_3d_page(pdf, T, s, wascob_dz):
         ax.view_init(elev=32, azim=az)
         ax.set_axis_off()
         ax.set_title(ttl, fontsize=10, color=NAVY, fontweight="bold", y=0.95)
+    fig.legend(handles=[Patch(facecolor=(0.55, 0.6, 0.45), label="Existing ground (aerial image)"),
+                        Patch(facecolor=BERM_RGB, label="Proposed berm (compacted fill)"),
+                        Patch(facecolor=WATER_RGB, label="Water at full level (10-yr 24-hr storm + sediment)")],
+               loc="lower center", bbox_to_anchor=(0.5, 0.035), ncol=3, fontsize=8, frameon=False)
     pdf.savefig(fig, dpi=200)
     plt.close(fig)
 
