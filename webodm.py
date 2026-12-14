@@ -269,8 +269,11 @@ def read_gcp_csv(path, crs=None, near=None):
     if header:
         names = [re.sub(r"[^a-z_]", "", c.lower().replace(" ", "_")) for c in rows[0]]
         for i, h in enumerate(names):
+            if any(w in h for w in ("precision", "accuracy", "rms", "sigma", "std", "error", "quality")):
+                continue                                        # HPrecision, VAccuracy ... are not coordinates
             for k, keys in list(KEYS.items()) + [("name", NAME_KEYS)]:
-                if k not in cols and (h in keys or any(h.startswith(x) for x in keys if len(x) > 2)):
+                if k not in cols and (h in keys or any(h.startswith(x) for x in keys if len(x) > 2)
+                                      or k == "z" and any(w in h for w in ("height", "elev", "msl", "ortho"))):
                     cols[k] = i
                     break
         rows = rows[1:]
@@ -389,10 +392,13 @@ def prepare_gcps(path, crs, work_dir, task_name, near=None):
                 f.write(f"{p['x']:.3f} {p['y']:.3f} {p['z']:.3f} {p['px']:.1f} {p['py']:.1f} {p['img']} {p['name']}\n")
         print(f"GCPs: {len(tagged)} image tags of {len({p['name'] for p in tagged})} points -> {out}")
         return out, None
-    names = {}
+    if len({p["name"] for p in pts}) < len(pts):          # same name on several points: number them
+        seen = {}
+        for p in pts:
+            seen[p["name"]] = seen.get(p["name"], 0) + 1
+            p["name"] = f"{p['name'].strip()} {seen[p['name']]}"
     for p in pts:
-        names.setdefault(p["name"], p)
-    pts = list(names.values())
+        p["name"] = re.sub(r"\s+", "_", p["name"].strip())
     out = os.path.join(work_dir, f"{task_name}-gcp_points.txt")
     with open(out, "w") as f:
         f.write(f"EPSG:{epsg}\n")
