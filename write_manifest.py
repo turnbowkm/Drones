@@ -11,13 +11,14 @@ Same result as `rsconnect write-manifest shiny . --entrypoint wascob_app:app`, w
 import hashlib
 import json
 import os
-import platform
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP_FILES = ["wascob_app.py", "ag_field_analysis.py", "requirements.txt"]
 # data/ (optional): {prefix}-orthophoto.tif and {prefix}-dtm.tif / -dsm.tif, plus the {prefix}-field/cache folder
 # (saves the USGS lidar / NOAA downloads and the first slow terrain build on the server)
 DATA_EXT = (".tif", ".tiff", ".json", ".geojson", ".npy", ".pkl")
+# The Python version on the Connect server (Connect matches it by major.minor); requirements.txt must support it.
+PYTHON_VERSION = os.environ.get("CONNECT_PYTHON", "3.11")
 
 
 def md5(path):
@@ -48,7 +49,7 @@ def main():
         "version": 1,
         "locale": "en_US.UTF-8",
         "metadata": {"appmode": "python-shiny", "entrypoint": "wascob_app:app"},
-        "python": {"version": platform.python_version(),
+        "python": {"version": PYTHON_VERSION,
                    "package_manager": {"name": "pip", "version": pip_version, "package_file": "requirements.txt"}},
         "files": files,
     }

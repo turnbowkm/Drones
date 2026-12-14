@@ -6,7 +6,7 @@
     "entrypoint": "wascob_app:app"
   },
   "python": {
-    "version": "3.13.5",
+    "version": "3.11",
     "package_manager": {
       "name": "pip",
       "version": "25.1",
@@ -15,13 +15,13 @@
   },
   "files": {
     "wascob_app.py": {
-      "checksum": "a3384de1ff27f13ba465cb99dc0708bb"
+      "checksum": "8fa21d18539cb8e655f3a9d303d8f9f0"
     },
     "ag_field_analysis.py": {
-      "checksum": "82da11bf16089c2c83acd372f328ef3a"
+      "checksum": "ba44f6276908685eeab86b92dd86609b"
     },
     "requirements.txt": {
-      "checksum": "f6965440b1cdebd8d98ca956c719f47d"
+      "checksum": "a2e72bafa0ce178f4a70eca73c2e0358"
     }
   }
 }
