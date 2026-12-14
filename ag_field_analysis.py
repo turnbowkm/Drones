@@ -138,7 +138,9 @@ SPRAY_CELL_M = 3.0        # Spray section width
 WEED_MIN_COVER = 0.01     # A spray cell is sprayed when this share of it is green
 
 # ---- TERRAIN / HYDROLOGY ----
-USE_USGS_LIDAR = True     # Bare ground under a crop, and the land around the field (US only, free)
+USE_USGS_LIDAR = True     # Download USGS lidar of the field and the land around it (US only, free)
+USGS_FOR_ANALYSIS = False # False: every design and number uses the drone terrain only; the USGS lidar is drawn
+                          # for reference. True: also use it under a crop and to fill in beyond the flight
 BASIN_WINDOW_PADS_M = (40.0, 160.0, 400.0)   # margin around a basin's catchment it is designed in; widened
                                              # when its pool reaches the window edge
 WATERSHED_BUFFER_M = 300  # Land around the field included for drainage areas (needs USGS lidar)
@@ -206,6 +208,7 @@ DRAIN_HOURS = 24          # Tile outlet empties the basin in about this long
 TILE_GRADE = 0.005        # Outlet tile grade (ft/ft)
 TILE_N = 0.015            # Manning n of the tile
 EDGE_SETBACK_M = 15.0     # Lowest basin at least this far inside the field edge
+SEAM_BLEND_M = 6.0        # Drone terrain is blended into the USGS lidar over this distance where the drone data ends
 SPLIT_BRANCHES = True     # A WASCOB whose ridge crosses two branches of the flow path is replaced by one smaller
                           # basin on each branch, upstream where they are apart, when that costs less
 
@@ -719,7 +722,17 @@ def build_terrain(field, O, state, lat, lon):
             near = ndi.distance_transform_edt(holes) * cell < 6          # small gaps between points only
             usgs = np.where(holes & near, inpaint(usgs, holes & near, 30), usgs)
 
-    if state == "on" and usgs is not None:
+    ref = None
+    if usgs is not None and not USGS_FOR_ANALYSIS:
+        z = drone.copy()
+        both = np.isfinite(drone) & np.isfinite(usgs) & ~tall
+        off = float(np.median((drone - usgs)[both])) if both.sum() > 500 else 0.0
+        ref = usgs + off
+        src_note += f"; USGS lidar ({usgs_name}) drawn for reference only, not used in the analysis"
+        if state == "on":
+            warn("Crop on: the drone terrain is the top of the crop, so gully depths and small flow paths are "
+                 "unreliable. Fly the field again after harvest for designs.")
+    elif state == "on" and usgs is not None:
         z = usgs.copy()
         src_note = f"USGS lidar bare ground ({usgs_name}); the drone surface is the top of the crop"
     elif state == "on":
@@ -734,9 +747,16 @@ def build_terrain(field, O, state, lat, lon):
                 off = float(np.median((drone - usgs)[both]))
                 fillm = ~np.isfinite(z) & np.isfinite(usgs)
                 z[fillm] = usgs[fillm] + off
+                # Feather the seam. Drone cells next to where its ground data ends (a tree line, the edge of the
+                # flight) are pulled up by the canopy and don't meet the lidar: a false wall that stops water
+                # and flow paths in a straight line. Ramp from the lidar to the drone over SEAM_BLEND_M.
+                dgap = ndi.distance_transform_edt(~fillm) * cell
+                wgt = np.clip((dgap - cell) / SEAM_BLEND_M, 0.0, 1.0)
+                blend = np.isfinite(drone) & np.isfinite(usgs) & (wgt < 1)
+                z[blend] = wgt[blend] * drone[blend] + (1 - wgt[blend]) * (usgs[blend] + off)
                 src_note += f"; USGS lidar ({usgs_name}) around the field, shifted {off * M_TO_FT:+.1f} ft to match"
     return {"z": z, "tr": tr, "cell": cell, "x0": b[0], "y1": b[3], "src": src_note, "drone": drone,
-            "usgs": usgs, "usgs_name": usgs_name, "tall": tall}
+            "usgs": usgs, "usgs_name": usgs_name, "tall": tall, "ref": ref}
 
 
 def priority_flood(z):
@@ -1169,15 +1189,17 @@ def split_sites(T, b, net):
     return sites if len(set(sites)) == len(sites) else None
 
 
-def allocate_borrow(need, dist, pool_ok, other_ok, behind_ok, cell):
+def allocate_borrow(need, dist, pool_ok, other_ok, behind_ok, cell, dist_out=None):
     """Borrow depth per cell supplying exactly `need` m3 (bank volume) as a smooth, shallow dish: no steps or
     pits. Depth rises from 0 at the edge of the borrow area at BORROW_SIDE_SLOPE (H:V) to BORROW_DEPTH_FT
     (deeper, up to BORROW_MAX_DEPTH_FT, only when there isn't room), then is smoothed.
 
     The borrow comes from uphill, where the basin will be: the basin floor first, then the field just upslope,
     nearest the embankment first (`dist` is the distance to the embankment itself, so it does not run off past
-    its ends). Only when that is not enough even at the maximum depth does it also take from the field below the
-    embankment. If even that is not enough, the caller flags the shortfall."""
+    its ends). Upslope of the pool it spreads out from the pool's edge (`dist_out`, the distance to the pool), so
+    it is a rim around the basin rather than a strip along the ridge. Only when that is not enough even at the
+    maximum depth does it also take from the field below the embankment. If even that is not enough, the caller
+    flags the shortfall."""
     a = cell * cell
     bd, bmax = BORROW_DEPTH_FT / M_TO_FT, BORROW_MAX_DEPTH_FT / M_TO_FT
 
@@ -1210,7 +1232,8 @@ def allocate_borrow(need, dist, pool_ok, other_ok, behind_ok, cell):
     up = pool_ok | other_ok
     if need <= 0 or not (up | behind_ok).any():
         return np.zeros(dist.shape)
-    key = np.where(pool_ok, 0.0, np.where(other_ok, 1e6, 2e6)) + dist
+    out_ = dist if dist_out is None else dist_out
+    key = np.where(pool_ok, dist, np.where(other_ok, 1e6 + out_, 2e6 + dist))
     if up.any():
         b, ok = solve(up, key)
         if ok or not behind_ok.any():
@@ -1389,10 +1412,13 @@ def design_basin(T, c, area_m2, P10, sed_rate_tac, cut_existing=None, H_cap=None
     It is worked out in a window around the basin's catchment. When the water backs up to the window's edge the
     pool would be cut off there in a straight line (and its storage counted short), so the basin is designed
     again in a wider window."""
+    def at_edge(m):
+        return m[0, :].any() or m[-1, :].any() or m[:, 0].any() or m[:, -1].any()
+
     for pad_m in BASIN_WINDOW_PADS_M:
         b = _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_cap, btype, pad_m)
-        pm = b["pool"]
-        if not (pm[0, :].any() or pm[-1, :].any() or pm[:, 0].any() or pm[:, -1].any()):
+        # the pool, or the borrow area that supplies the fill, reaches the window edge: it would be cut off there
+        if not (at_edge(b["pool"]) or at_edge(b["borrow"])):
             break
     return b
 
@@ -1426,8 +1452,11 @@ def _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_ca
     fs, bs = bt["front"], bt["back"]
     fb = WASCOB_FREEBOARD_FT / M_TO_FT
     up_cells = chain(T, c, int(80 / cell), True)[2:]
+    has_z = np.isfinite(T["z"][rows, cols])             # measured ground (the drone terrain)
     up_rc = [(k // w - r0, k % w - c0) for k in up_cells]
     up_rc = [(a, b_) for a, b_ in up_rc if 0 <= a < z0.shape[0] and 0 <= b_ < z0.shape[1]]
+    dn_rc = [(k // w - r0, k % w - c0) for k in chain(T, c, int(80 / cell), False)[1:]]
+    dn_rc = [(a, b_) for a, b_ in dn_rc if 0 <= a < z0.shape[0] and 0 <= b_ < z0.shape[1]]
     flags = []
 
     def surface(H, borrow=None):
@@ -1447,13 +1476,28 @@ def _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_ca
         des = z0 + fill_s
         if borrow is not None:
             des = des - borrow
-        low = (des < WL) & (d < -tw / 2)
-        lab, _ = ndi.label(low, np.ones((3, 3), bool))
-        ids = {int(lab[a, b_]) for a, b_ in up_rc if lab[a, b_] > 0}
+        # The water: ground below the water level that connects to the flow path just above the embankment. Only
+        # the fill holds it back (past the ends of the ridge there is no wall), and water doesn't pass diagonally
+        # between two cells of fill (4-connected). A pond further up the flow path that this water doesn't reach
+        # is not part of the basin.
+        low = (des < WL) & has_z
+        lab, _ = ndi.label(low)
+        ids, started = set(), False
+        for a, b_ in up_rc:
+            k = int(lab[a, b_])
+            if k:
+                ids.add(k)
+                started = True
+            elif started:
+                break
         pool = np.isin(lab, list(ids)) if ids else np.zeros_like(low)
+        # It spills when that water reaches the flow path below the embankment (around an end of the ridge).
+        spill = any(pool[a, b_] and fill_s[a, b_] <= 0 and d[a, b_] > 0 for a, b_ in dn_rc)
+        # the water reaches the end of the drone terrain: it may spread (or spill) beyond what was flown
+        off_map = bool((pool & ndi.binary_dilation(~has_z)).any())
         stor = float(np.sum((WL - des)[pool])) * cell * cell
         return dict(WL=WL, top=top, tL=tL, tR=tR, tie=tie, toe_gap=toe_gap, fill_s=fill_s, pool=pool, storage=stor,
-                    des=des)
+                    des=des, spill=spill, off_map=off_map)
 
     runoff = runoff_in(P10, CURVE_NUMBER)
     V_run = runoff / 12 / M_TO_FT * area_m2
@@ -1474,11 +1518,26 @@ def _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_ca
         ok = free & (d < -toe)
         behind = free & (d > tw / 2 + bs * float(fill_c.max()) + 3.0)
         dseg = np.hypot(d, t - np.clip(t, S["tL"], S["tR"]))      # distance to the embankment itself
-        return S, fill_v, need, allocate_borrow(need, dseg, S["pool"] & ok, ok & ~S["pool"], behind, cell=cell)
+        dpool = (ndi.distance_transform_edt(~S["pool"]) * cell if S["pool"].any() else dseg) + 0.25 * dseg
+        return S, fill_v, need, allocate_borrow(need, dseg, S["pool"] & ok, ok & ~S["pool"], behind, cell=cell,
+                                                dist_out=dpool)
 
     borrow = None
+    spill_cap = None
     for it in range(2):
         lo, hi = 0.05, max(Hmax, 0.1)
+        if surface(hi, borrow)["spill"]:
+            # Water would run around an end of the ridge before it is this deep: the highest level it holds.
+            a_, b2 = 0.0, hi
+            for _ in range(16):
+                m_ = (a_ + b2) / 2
+                if surface(m_, borrow)["spill"]:
+                    b2 = m_
+                else:
+                    a_ = m_
+            hi = spill_cap = max(a_, 0.05)
+        else:
+            spill_cap = None
         S_hi = surface(hi, borrow)
         if S_hi["storage"] < V_req:
             H = hi
@@ -1506,7 +1565,11 @@ def _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_ca
                      + (f"; still {imported * M3_TO_CY:,.0f} cy short" if imported > 1.0 else ""))
     S = surface(H, borrow)
     fill_c = S["fill_s"] * (1 + SETTLEMENT)
-    if S["storage"] < V_req * 0.98:
+    if S["storage"] < V_req * 0.98 and spill_cap is not None and H >= spill_cap - 1e-6:
+        flags.append(f"water spills around an end of the embankment above {(zc + spill_cap) * M_TO_FT:.1f} ft "
+                     f"({spill_cap * M_TO_FT:.1f} ft deep): it holds {S['storage'] / V_req:.0%} of the design runoff. "
+                     "Lengthen the ridge or move it")
+    elif S["storage"] < V_req * 0.98:
         need_ft = None
         for hh_ in np.arange(H, 15 / M_TO_FT, 0.1):
             if surface(hh_, borrow)["storage"] >= V_req:
@@ -1515,6 +1578,8 @@ def _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_ca
         flags.append(f"short of storage at the {WASCOB_MAX_FILL_FT:g} ft limit ({S['storage'] / V_req:.0%} of the design "
                      "runoff); " + (f"needs about {need_ft:.0f} ft" if need_ft else "needs over 15 ft"))
     flags += [f"{bt['label']}: {m}" for m in wascob_type_checks(btype)]
+    if S.get("off_map"):
+        flags.append("the pool reaches the edge of the drone terrain: check the ground beyond what was flown")
     if S["tie"] == "open":
         flags.append("embankment doesn't tie into high ground within 150 m each side")
     elif S["tie"] == "crosses":
@@ -2184,7 +2249,8 @@ def main():
             wascob_dz[bsn["rows"], bsn["cols"]] += bsn["dz"]
         if s["edge_limited"]:
             s["why"] += ("; NOTE: water comes from beyond the mapped area, so the drainage area is a minimum"
-                         + (" - set USE_USGS_LIDAR or a bigger WATERSHED_BUFFER_M" if not T["usgs_name"] else ""))
+                         + (" - fly a bigger area around the field" if not USGS_FOR_ANALYSIS else
+                            " - set a bigger WATERSHED_BUFFER_M"))
     zbase = fill_nearest(T["z"])
     if systems:
         write_geotiff(out("design_wascob_surface.tif"), np.where(T["valid"], zbase + wascob_dz, np.nan), T["tr"], crs)

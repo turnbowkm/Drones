@@ -51,7 +51,7 @@ TYPES0 = {k: dict(v) for k, v in ag.WASCOB_TYPES.items()}
 TYPE_CHOICES = {"auto": "Auto (first that fits)", "broad": "Broad base", "grassback": "Grass back",
                 "narrow": "Narrow base"}
 BERM, WATER, BORROW = np.array([0.60, 0.40, 0.20]), np.array([0.12, 0.45, 0.85]), np.array([0.95, 0.55, 0.25])
-APP_CACHE_VERSION = 1
+APP_CACHE_VERSION = 3
 HOVER_EVERY_S = 0.12     # the hover readout updates at most this often
 EDGE_SIMPLIFY_M = 2.0    # the field outline offered for editing is simplified this much (m)
 PANES = {"pz_edge": {"zIndex": 650}}   # basin labels and outlet pins above everything
@@ -443,6 +443,92 @@ def basin_rows(designs):
 # UI
 # ==========================================
 # ==========================================
+# PDF REPORT (the report script's own pages, for the layout drawn here)
+# ==========================================
+def write_report(F, D, P, C, path, field_name=""):
+    """A PDF of this layout: summary and costs, the basins in 3D, then plan, sections and quantities (4 basins a
+    page), drawn with the same pages as the field report."""
+    from matplotlib.backends.backend_pdf import PdfPages
+    T = F["T"]
+    apply_params(P)
+    apply_costs(C)
+    T["rgb"] = F["rgb"].transpose(2, 0, 1)
+    dz = np.zeros(T["shape"])
+    for b in D:
+        dz[b["rows"], b["cols"]] += b["dz"]
+    CTX = {"rgb": F["rgb"], "rgb_ext": ag.grid_ext(T), "field": F["field"]}
+    fb = F["field"].bounds
+    pad = 0.04 * max(fb[2] - fb[0], fb[3] - fb[1])
+    CTX["ext"] = [fb[0] - pad, fb[2] + pad, fb[1] - pad, fb[3] + pad]
+    total = sum(b["cost"]["total"] for b in D) + C["mob"]
+    drains = sum(b["area_m2"] for b in D) / ag.M2_PER_AC
+
+    def window(B):
+        m = np.zeros(T["shape"], bool)
+        for b in B:
+            m[b["rows"], b["cols"]] |= b["pool"] | b["footprint"] | b["borrow"]
+        ii, jj = np.nonzero(m)
+        pd_ = int(20 / T["cell"])
+        h, w = T["shape"]
+        return (slice(max(0, ii.min() - pd_), min(h, ii.max() + pd_ + 1)),
+                slice(max(0, jj.min() - pd_), min(w, jj.max() + pd_ + 1)))
+
+    def system(B, sid):
+        return {"id": sid, "B": B, "area_ac": sum(b["area_m2"] for b in B) / ag.M2_PER_AC, "choice": "wascob",
+                "why": "the layout drawn in the WASCOB Designer", "cost_b": total, "cost_w": None, "berr": "",
+                "win": window(B)}
+
+    with PdfPages(path) as pdf:
+        fig = ag.page("WASCOB Layout" + (f": {field_name}" if field_name else ""),
+                      f"{len(D)} basins drawn in the WASCOB Designer, {time.strftime('%B %d, %Y')}. Terrain: "
+                      f"{T.get('src', 'drone')}.")
+        ax = ag.mapax(fig, [0.06, 0.50, 0.88, 0.40], CTX, alpha=0.75)
+        lim = max(1.0, float(np.nanpercentile(np.abs(dz[dz != 0]), 98)) * ag.M_TO_FT) if (dz != 0).any() else 1
+        ax.imshow(np.where(dz != 0, dz * ag.M_TO_FT, np.nan), extent=ag.grid_ext(T), origin="upper",
+                  cmap=ag.CUTFILL, norm=ag.TwoSlopeNorm(0, -lim, lim), zorder=3, interpolation="nearest")
+        for b in D:
+            pm = np.zeros(T["shape"], bool)
+            pm[b["rows"], b["cols"]] = b["pool"] & ~b["footprint"]
+            ax.imshow(np.where(pm, 1.0, np.nan), extent=ag.grid_ext(T), origin="upper", cmap=mcolors.ListedColormap(
+                ["#1f73d9"]), alpha=0.45, zorder=4, interpolation="nearest")
+            p1 = (b["x"] + b["tR"] * b["v"][0], b["y"] + b["tR"] * b["v"][1])
+            ax.plot([b["x"] + b["tL"] * b["v"][0], p1[0]], [b["y"] + b["tL"] * b["v"][1], p1[1]], color="#191919",
+                    lw=1, zorder=6)
+            ax.text(p1[0], p1[1], " " + b["id"], fontsize=7, fontweight="bold", zorder=7,
+                    bbox=dict(facecolor="white", edgecolor="none", alpha=0.75, pad=0.8))
+        ag.cbar(fig, [0.30, 0.475, 0.40, 0.008], ag.CUTFILL, ag.TwoSlopeNorm(0, -lim, lim),
+                "Cut (-) / fill (+), ft; blue = water at the design storm")
+        rows = [[b["id"], ag.WASCOB_TYPES[b["type"]]["label"], f"{b['area_m2'] / ag.M2_PER_AC:.1f}",
+                 f"{b['length_ft']:.0f}", f"{b['fill_m3'] * ag.M3_TO_CY:,.0f}",
+                 ag.usd(b["cost"]["earthwork"]), ag.usd(b["cost"]["riser"]),
+                 f"{b['tile_in']} in x {b['cost']['tile_ft']:,.0f} ft = {ag.usd(b['cost']['tile'])}",
+                 ag.usd(b["cost"]["seeding"]), ag.usd(b["cost"]["total"]),
+                 "review" if b["flags"] or b.get("overlaps") else "OK"] for b in D]
+        rows.append(["Mobilization", "", "", "", "", "", "", "", "", ag.usd(C["mob"]), ""])
+        rows.append(["Total", "", f"{drains:.1f}", f"{sum(b['length_ft'] for b in D):,.0f}",
+                     f"{sum(b['fill_m3'] for b in D) * ag.M3_TO_CY:,.0f}", "", "", "", "", ag.usd(total), ""])
+        tax = fig.add_axes([0.05, 0.08, 0.90, 0.34])
+        tax.axis("off")
+        ag.table(tax, rows, ["Basin", "Type", "Drains\nac", "Length\nft", "Fill\ncy", "Earthwork", "Riser",
+                             "Outlet tile", "Seeding", "Est. cost", "Checks"], [0, 1 - min(1, 0.06 * (len(rows) + 1)), 1,
+                                                                               min(1, 0.06 * (len(rows) + 1))],
+                 [0.11, 0.10, 0.06, 0.07, 0.06, 0.09, 0.07, 0.19, 0.08, 0.09, 0.06], fs=6.6)
+        ag.foot(fig, f"Unit prices: fill {ag.usd(C['earth'])}/cy, riser {ag.usd(C['riser'])}, tile at "
+                     f"{C['tile_pct']:.0f}% of the standard price list, seeding {ag.usd(C['seed'])}/ac, mobilization "
+                     f"{ag.usd(C['mob'])}. Installed contractor prices, before cost-share. The tile runs to the next basin "
+                     "down or to where the water leaves the field. Quantities are planning estimates from the drone "
+                     "terrain; a construction survey sets the final numbers.")
+        pdf.savefig(fig, dpi=200)
+        plt.close(fig)
+        ag.wascob_3d_page(pdf, T, system(D, "layout"), dz)
+        n = (len(D) + 3) // 4
+        for k in range(n):
+            B = D[4 * k:4 * k + 4]
+            ag.wascob_plan_page(pdf, T, system(B, f"layout ({k + 1} of {n})" if n > 1 else "layout"), dz, CTX)
+    return path
+
+
+# ==========================================
 # MAP GEOMETRY (grid -> Leaflet)
 # ==========================================
 def geo_setup(F):
@@ -476,6 +562,16 @@ def geo_setup(F):
     buf = io.BytesIO()
     Image.fromarray((np.clip(img, 0, 1) * 255).astype(np.uint8)).save(buf, format="png", optimize=True)
     F["photo_url"] = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    F["ref_url"] = None
+    if T.get("ref") is not None:                 # USGS lidar relief: a picture only, never used in the design
+        rh = ag.hillshade(T["ref"], T["cell"])
+        ra = np.isfinite(rh).astype(np.float32) * 0.85
+        rh = np.nan_to_num(rh, nan=0.0) * 0.85 + 0.1
+        rimg = np.dstack([rh, rh, rh * 0.96, ra])[i, j]
+        rimg[~ok] = 0
+        buf = io.BytesIO()
+        Image.fromarray((np.clip(rimg, 0, 1) * 255).astype(np.uint8)).save(buf, format="png", optimize=True)
+        F["ref_url"] = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
     lon0, lat0 = Transformer.from_crs("EPSG:3857", "EPSG:4326", always_xy=True).transform(
         [xs[0] - step / 2, xs[-1] + step / 2], [ys[-1] - step / 2, ys[0] + step / 2])
     F["photo_bounds"] = ((lat0[0], lon0[0]), (lat0[1], lon0[1]))
@@ -819,8 +915,9 @@ app_ui = ui.page_sidebar(
             ),
             ui.accordion_panel(
                 "Export",
+                ui.download_button("dl_pdf", "PDF report", icon=icon_svg("file-pdf"), class_="btn-primary w-100"),
                 ui.download_button("dl_csv", "Quantities (.csv)", icon=icon_svg("file-export"),
-                                   class_="btn-light w-100"),
+                                   class_="btn-light w-100 mt-1"),
                 ui.download_button("dl_geojson", "Ridge centerlines (.geojson)", icon=icon_svg("file-export"),
                                    class_="btn-light w-100 mt-1"),
                 ui.input_action_button("export", "LandXML + GeoTIFF for machine control", icon=icon_svg("truck-moving"),
@@ -1411,7 +1508,9 @@ def server(input, output, session):
                                   max_native_zoom=19, max_zoom=22),
                 center=(F["lat"], F["lon"]), zoom=17, max_zoom=22, zoom_snap=0.25, zoom_delta=0.5,
                 scroll_wheel_zoom=True, double_click_zoom=False, panes=PANES, layout={"height": "680px"})
-        m.add(ImageOverlay(url=F["photo_url"], bounds=F["photo_bounds"], name="Drone photo + relief"))
+        if F.get("ref_url"):
+            m.add(ImageOverlay(url=F["ref_url"], bounds=F["photo_bounds"], name="USGS lidar relief (reference only)"))
+        m.add(ImageOverlay(url=F["photo_url"], bounds=F["photo_bounds"], name="Drone photo + relief (used for design)"))
         groups = {}
         for k, name in (("paths", "Flow paths"), ("passes", "Planter passes"), ("basins", "WASCOBs"),
                         ("edge", "Field edge")):
@@ -1916,6 +2015,20 @@ def server(input, output, session):
                 cells.append(ui.tags.td(v))
             rows.append(ui.tags.tr(*cells, class_="sel-row" if r["Basin"] == selected.get() else None))
         return ui.tags.table(ui.tags.thead(head), ui.tags.tbody(*rows), class_="table table-sm table-hover mb-0")
+
+    @render.download(filename=lambda: f"wascob_report_{time.strftime('%Y%m%d_%H%M')}.pdf")
+    def dl_pdf():
+        F = FIELD.get()
+        D = designs()
+        if F is None or not D:
+            ui.notification_show("Place some basins first.", type="warning")
+            return
+        path = os.path.join(F["out_dir"], "wascob_app_report.pdf")
+        with ui.Progress() as pg:
+            pg.set(0.3, message="Drawing the report pages...")
+            write_report(F, D, params(), cost_params(), path, field_name=input.prefix() or "")
+        with open(path, "rb") as fh:
+            yield fh.read()
 
     @render.download(filename=lambda: f"wascob_design_{time.strftime('%Y%m%d_%H%M')}.csv")
     def dl_csv2():
