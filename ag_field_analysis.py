@@ -1006,42 +1006,53 @@ def std_tile(d_in):
     return 36
 
 
-def allocate_borrow(need, d, pool_ok, other_ok, behind_ok, cell):
+def allocate_borrow(need, dist, pool_ok, other_ok, behind_ok, cell):
     """Borrow depth per cell supplying exactly `need` m3 (bank volume) as a smooth, shallow dish: no steps or
     pits. Depth rises from 0 at the edge of the borrow area at BORROW_SIDE_SLOPE (H:V) to BORROW_DEPTH_FT
-    (deeper, up to BORROW_MAX_DEPTH_FT, only when there isn't room), then is smoothed. The area is taken
-    nearest the embankment first: basin floor, then the field just upstream, then the field behind it.
-    If even the whole eligible area at the maximum depth is not enough, the caller flags the shortfall."""
+    (deeper, up to BORROW_MAX_DEPTH_FT, only when there isn't room), then is smoothed.
+
+    The borrow comes from uphill, where the basin will be: the basin floor first, then the field just upslope,
+    nearest the embankment first (`dist` is the distance to the embankment itself, so it does not run off past
+    its ends). Only when that is not enough even at the maximum depth does it also take from the field below the
+    embankment. If even that is not enough, the caller flags the shortfall."""
     a = cell * cell
-    elig = pool_ok | other_ok | behind_ok
-    if need <= 0 or not elig.any():
-        return np.zeros(d.shape)
-    key = np.where(pool_ok, 0.0, np.where(other_ok, 1e6, 2e6)) + np.abs(d)
-    ii, jj = np.nonzero(elig)
-    order = np.argsort(key[ii, jj])
-    N = len(ii)
-
-    def dish(n, dmax):
-        R = np.zeros(d.shape, bool)
-        R[ii[order[:n]], jj[order[:n]]] = True
-        inside = ndi.distance_transform_edt(np.pad(R, 1))[1:-1, 1:-1] * cell
-        return ndi.gaussian_filter(np.minimum(dmax, inside / BORROW_SIDE_SLOPE), 1.0) * R
-
     bd, bmax = BORROW_DEPTH_FT / M_TO_FT, BORROW_MAX_DEPTH_FT / M_TO_FT
-    for dmax in np.arange(bd, bmax + 1e-9, 0.5 / M_TO_FT):
-        if dish(N, dmax).sum() * a >= need:
-            break
-    if dish(N, dmax).sum() * a < need:
-        return dish(N, dmax)
-    lo, hi = 0, N
-    while hi - lo > 1:
-        mid = (lo + hi) // 2
-        if dish(mid, dmax).sum() * a >= need:
-            hi = mid
-        else:
-            lo = mid
-    b = dish(hi, dmax)
-    return b * (need / (b.sum() * a))
+
+    def solve(elig, key):
+        ii, jj = np.nonzero(elig)
+        order = np.argsort(key[ii, jj])
+        N = len(ii)
+
+        def dish(n, dmax):
+            R = np.zeros(dist.shape, bool)
+            R[ii[order[:n]], jj[order[:n]]] = True
+            inside = ndi.distance_transform_edt(np.pad(R, 1))[1:-1, 1:-1] * cell
+            return ndi.gaussian_filter(np.minimum(dmax, inside / BORROW_SIDE_SLOPE), 1.0) * R
+
+        for dmax in np.arange(bd, bmax + 1e-9, 0.5 / M_TO_FT):
+            if dish(N, dmax).sum() * a >= need:
+                break
+        if dish(N, dmax).sum() * a < need:
+            return dish(N, dmax), False
+        lo, hi = 0, N
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if dish(mid, dmax).sum() * a >= need:
+                hi = mid
+            else:
+                lo = mid
+        b = dish(hi, dmax)
+        return b * (need / (b.sum() * a)), True
+
+    up = pool_ok | other_ok
+    if need <= 0 or not (up | behind_ok).any():
+        return np.zeros(dist.shape)
+    key = np.where(pool_ok, 0.0, np.where(other_ok, 1e6, 2e6)) + dist
+    if up.any():
+        b, ok = solve(up, key)
+        if ok or not behind_ok.any():
+            return b
+    return solve(up | behind_ok, key)[0]
 
 
 def basin_axis(T, c, z0full):
@@ -1299,7 +1310,8 @@ def _design_basin_in_window(T, c, area_m2, P10, sed_rate_tac, cut_existing, H_ca
         free = (S["fill_s"] <= 0) & T["field"][rows, cols]
         ok = free & (d < -toe)
         behind = free & (d > tw / 2 + bs * float(fill_c.max()) + 3.0)
-        return S, fill_v, need, allocate_borrow(need, d, S["pool"] & ok, ok & ~S["pool"], behind, cell=cell)
+        dseg = np.hypot(d, t - np.clip(t, S["tL"], S["tR"]))      # distance to the embankment itself
+        return S, fill_v, need, allocate_borrow(need, dseg, S["pool"] & ok, ok & ~S["pool"], behind, cell=cell)
 
     borrow = None
     for it in range(2):
