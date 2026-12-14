@@ -147,6 +147,7 @@ WATERSHED_BUFFER_M = 300  # Land around the field included for drainage areas (n
 HYDRO_CELL_M = None       # Terrain grid; None = 1 m, coarser for very big areas
 TALL_OBJECT_M = 1.0       # DSM: things this much taller than their surroundings (trees, buildings) are removed
 CHANNEL_MIN_AC = 1.0      # Flow paths draining at least this much are concentrated flow
+HEADWATER_MIN_AC = 0.1    # Each flow path is drawn on up toward its headwaters, until less than this drains to it
 GULLY_MIN_DEPTH_FT = 0.4  # A flow path cut this deep into the surface is a gully
 GULLY_MIN_LEN_FT = 40
 GULLY_WINDOW_M = 9.0      # Gullies narrower than this are measured (wider swales are terrain)
@@ -987,6 +988,19 @@ def flow_systems(T):
             segs.append(seg)
         if not segs:
             continue
+        # carry each path on up its swale toward the headwaters (the biggest donor each step), inside the field
+        donor = T["donor"]
+        for seg in segs:
+            if donors_in.get(seg[0], 0) == 0:
+                up_, c, guard = [], seg[0], set(seg)
+                while len(up_) < 5000:
+                    d_ = int(donor[c])
+                    if d_ == c or d_ in guard or not fieldf[d_] or acc[d_] < HEADWATER_MIN_AC * M2_PER_AC:
+                        break
+                    up_.append(d_)
+                    guard.add(d_)
+                    c = d_
+                seg[:0] = up_[::-1]
         gl = np.unique(T["gully_lab"].ravel()[cells])
         gl = gl[gl > 0]
         gully_len = float(gully[cells].sum() * T["cell"])
@@ -1102,6 +1116,7 @@ def ridge_crossings(T, b, net, tol_m=None):
     cell = T["cell"]
     h, w = T["shape"]
     tol = tol_m or 1.5 * cell
+    amin = CHANNEL_MIN_AC * M2_PER_AC                    # headwater ends of the paths are not branches
     tt = np.arange(b["tL"], b["tR"] + 1e-9, cell / 2)
     xs, ys = b["x"] + tt * b["v"][0], b["y"] + tt * b["v"][1]
     r = 2
@@ -1112,7 +1127,7 @@ def ridge_crossings(T, b, net, tol_m=None):
         for di in range(-r, r + 1):
             for dj in range(-r, r + 1):
                 ii, jj = i + di, j + dj
-                if 0 <= ii < h and 0 <= jj < w and net[ii * w + jj]:
+                if 0 <= ii < h and 0 <= jj < w and net[ii * w + jj] and T["acc"][ii * w + jj] >= amin:
                     cx_, cy_ = T["x0"] + (jj + 0.5) * cell, T["y1"] - (ii + 0.5) * cell
                     if math.hypot(cx_ - x, cy_ - y) <= tol and (best is None or T["acc"][ii * w + jj] > T["acc"][best]):
                         best = ii * w + jj
@@ -2645,7 +2660,7 @@ def draw_systems(ax, T, systems, lw=1.6):
 
 def terrain_page(pdf, T, CTX, systems):
     fig = page("Terrain, Flow Paths and Gullies",
-               f"Shaded relief with 1 ft contours. Blue = concentrated flow (over {CHANNEL_MIN_AC:g} ac draining); "
+               f"Shaded relief with 1 ft contours. Blue = concentrated flow (over {CHANNEL_MIN_AC:g} ac draining), traced up to its headwaters ({HEADWATER_MIN_AC:g} ac); "
                f"yellow = gullies (cut {GULLY_MIN_DEPTH_FT:g} ft or more into the surface); circles = where each flow "
                f"system leaves the field. Terrain: {T['src']}.")
     ax = mapax(fig, [0.06, 0.40, 0.88, 0.50], CTX, alpha=0.0)

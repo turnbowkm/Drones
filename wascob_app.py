@@ -51,7 +51,7 @@ TYPES0 = {k: dict(v) for k, v in ag.WASCOB_TYPES.items()}
 TYPE_CHOICES = {"auto": "Auto (first that fits)", "broad": "Broad base", "grassback": "Grass back",
                 "narrow": "Narrow base"}
 BERM, WATER, BORROW = np.array([0.60, 0.40, 0.20]), np.array([0.12, 0.45, 0.85]), np.array([0.95, 0.55, 0.25])
-APP_CACHE_VERSION = 3
+APP_CACHE_VERSION = 4
 HOVER_EVERY_S = 0.12     # the hover readout updates at most this often
 EDGE_SIMPLIFY_M = 2.0    # the field outline offered for editing is simplified this much (m)
 PANES = {"pz_edge": {"zIndex": 650}}   # basin labels and outlet pins above everything
