@@ -19,15 +19,15 @@ import time
 import matplotlib
 
 matplotlib.use("Agg")
+import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt                       # noqa: E402
 import numpy as np                                    # noqa: E402
 import pandas as pd                                   # noqa: E402
-from matplotlib.lines import Line2D                   # noqa: E402
-from matplotlib.patches import Patch                  # noqa: E402
 from pyproj import CRS, Transformer                   # noqa: E402
 import shapely                                        # noqa: E402
 from shapely.geometry import LineString, Point, Polygon, box, mapping, shape  # noqa: E402
 from shapely.ops import transform as shp_transform     # noqa: E402
+from faicons import icon_svg                          # noqa: E402
 from shiny import App, reactive, render, ui           # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -39,6 +39,8 @@ TYPE_CHOICES = {"auto": "Auto (first that fits)", "broad": "Broad base", "grassb
                 "narrow": "Narrow base"}
 BERM, WATER, BORROW = np.array([0.60, 0.40, 0.20]), np.array([0.12, 0.45, 0.85]), np.array([0.95, 0.55, 0.25])
 APP_CACHE_VERSION = 1
+CLICK_HOLD_S = 0.45      # clicks wait this long in case they are the start of a zoom drag
+BRUSH_QUIET_S = 1.5      # clicks this soon after a zoom drag are its mouse-up
 
 
 # ==========================================
@@ -288,8 +290,9 @@ def basin_rows(designs):
     rows = []
     for b in designs:
         flags = list(b["flags"])
-        if b.get("type_why") not in (None, "", "fits", "default type", "type set for this basin"):
-            flags.append(b["type_why"])
+        why = b.get("type_why") or ""
+        if why in ("fits", "default type"):
+            why = ""
         if b.get("overlaps"):
             flags.append("overlaps " + ", ".join(b["overlaps"]))
         imp = b["import_m3"] * ag.M3_TO_CY
@@ -311,6 +314,7 @@ def basin_rows(designs):
             "Planter pass": b["pass_pos"][0],
             "Drains to": b["down"] or "outlet",
             "Checks": "; ".join(flags) or "OK",
+            "Why this type": why,
         })
     return pd.DataFrame(rows)
 
@@ -318,119 +322,324 @@ def basin_rows(designs):
 # ==========================================
 # UI
 # ==========================================
-def num(id_, label, value, step=None, min=None, max=None):
-    return ui.input_numeric(id_, label, value, step=step, min=min, max=max)
+def num(id_, label, value, step=None, min=None, max=None, tip=None):
+    lab = label if tip is None else ui.tooltip(ui.span(label, " ", icon_svg("circle-info", height="0.8em",
+                                                                              fill="#8a9a92")), tip)
+    return ui.input_numeric(id_, lab, value, step=step, min=min, max=max)
 
 
 def type_dims(k):
     t = TYPES0[k]
-    return ui.layout_columns(num(f"{k}_front", "Front H:V", t["front"], 0.5, 1),
-                             num(f"{k}_back", "Back H:V", t["back"], 0.5, 1),
-                             num(f"{k}_top", "Top ft", t["top_ft"], 0.5, 1), col_widths=(4, 4, 4))
+    return ui.div(
+        ui.div(t["label"], class_="dim-title"),
+        ui.layout_columns(num(f"{k}_front", "Front", t["front"], 0.5, 1),
+                          num(f"{k}_back", "Back", t["back"], 0.5, 1),
+                          num(f"{k}_top", "Top ft", t["top_ft"], 0.5, 1), col_widths=(4, 4, 4), gap="0.4rem"),
+        class_="dim-block")
 
+
+def ibtn(id_, label, icon, cls="btn-light", **kw):
+    return ui.input_action_button(id_, label, icon=icon_svg(icon), class_=f"btn-sm {cls}", **kw)
+
+
+CSS = """
+:root, [data-bs-theme=light] {
+  --ag-green:#2f6b4f; --ag-green-d:#24553e; --ag-bg:#f3f5f4; --ag-card:#ffffff; --ag-line:#e2e7e4;
+  --ag-text:#1f3b2f; --ag-muted:#5f6f68; --ag-soft:#f6f8f7; --ag-accent-bg:#eef4f1; --ag-seg:#eef1ef;
+  --ag-warn-bg:#fff4e5; --ag-warn-fg:#8a4b00; --ag-warn-line:#ffd7a3; --ag-ok-bg:#e9f7ef; --ag-ok-fg:#1d6b3f;
+  --ag-ok-line:#bfe6cf; --ag-edge-bg:#fff0f8; --ag-edge-line:#ffc2e3; --ag-sel-row:#fff8e1;
+}
+[data-bs-theme=dark] {
+  --ag-green:#4fae80; --ag-green-d:#3f936b; --ag-bg:#111614; --ag-card:#1a201e; --ag-line:#2b3531;
+  --ag-text:#e3ebe7; --ag-muted:#9db0a7; --ag-soft:#212927; --ag-accent-bg:#1e2c26; --ag-seg:#242d2a;
+  --ag-warn-bg:#3a2a14; --ag-warn-fg:#ffcf8a; --ag-warn-line:#6b4a1c; --ag-ok-bg:#16301f; --ag-ok-fg:#8fe0b0;
+  --ag-ok-line:#2b5a3d; --ag-edge-bg:#3a1a2c; --ag-edge-line:#7a3a5e; --ag-sel-row:#3a3218;
+}
+body { background: var(--ag-bg); }
+.navbar, .bslib-page-sidebar > .navbar { background:var(--ag-card) !important; border-bottom:1px solid var(--ag-line); }
+.navbar-brand, .bslib-page-title { font-weight:700; letter-spacing:.2px; color:var(--ag-text); }
+.bslib-sidebar-layout > .sidebar { background:var(--ag-card); border-right:1px solid var(--ag-line); }
+.bslib-sidebar-layout > .main { background:var(--ag-bg); }
+.card { background:var(--ag-card); border:1px solid var(--ag-line); border-radius:14px;
+        box-shadow:0 1px 3px rgba(20,40,30,.06); }
+.card-header { background:var(--ag-card); border-bottom:1px solid var(--ag-line); font-weight:600;
+               display:flex !important; flex-direction:column !important; align-items:stretch !important; }
+.card-footer { background:var(--ag-card); border-top:1px solid var(--ag-line); }
+.card-header > .shiny-panel-conditional { width:100%; }
+.btn-primary { background:var(--ag-green); border-color:var(--ag-green); color:#fff; }
+.btn-primary:hover, .btn-primary:focus { background:var(--ag-green-d); border-color:var(--ag-green-d); }
+.btn-light { background:var(--ag-soft); border-color:var(--ag-line); color:var(--ag-text); }
+.btn-light:hover { background:var(--ag-accent-bg); color:var(--ag-text); }
+.accordion { --bs-accordion-bg: var(--ag-card); }
+.accordion-button { font-weight:600; font-size:.93rem; background:var(--ag-card); color:var(--ag-text); }
+.accordion-button:not(.collapsed) { background:var(--ag-accent-bg) !important; color:var(--ag-text) !important; box-shadow:none; }
+.accordion-button::after { filter: var(--ag-chevron, none); }
+[data-bs-theme=dark] { --ag-chevron: invert(0.8); }
+.accordion-button svg { margin-right:.5rem; fill:currentColor; }
+.form-label, .control-label { font-size:.82rem; color:var(--ag-muted); margin-bottom:.15rem; }
+.form-control, .form-select { font-size:.88rem; }
+.dim-title { font-size:.8rem; font-weight:700; color:var(--ag-green); margin:.2rem 0 .1rem; }
+.hint { font-size:.8rem; color:var(--ag-muted); }
+/* segmented mode control */
+#mode .shiny-options-group { display:flex; flex-wrap:wrap; gap:0; background:var(--ag-seg); border-radius:10px; padding:3px; }
+#mode label.radio-inline { margin:0; padding:0; }
+#mode input[type=radio] { display:none; }
+#mode span { display:inline-block; padding:5px 12px; border-radius:8px; font-size:.85rem; cursor:pointer;
+             color:var(--ag-muted); user-select:none; }
+#mode input:checked + span { background:var(--ag-card); color:var(--ag-green); font-weight:600;
+                             box-shadow:0 1px 2px rgba(0,0,0,.18); }
+#mode .control-label { display:none; }
+.toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem; }
+.toolbar .spacer { flex:1; }
+.edge-bar { background:var(--ag-edge-bg); border:1px solid var(--ag-edge-line); border-radius:10px; padding:.35rem .5rem; }
+.legend-chips { display:flex; flex-wrap:wrap; gap:.8rem; font-size:.78rem; color:var(--ag-muted); }
+.chip { display:inline-flex; align-items:center; gap:.35rem; }
+.sw { width:14px; height:10px; border-radius:3px; display:inline-block; }
+.sw-line { height:3px; width:16px; border-radius:2px; }
+.hoverbar { font-size:.8rem; color:var(--ag-text); min-height:1.2em; }
+.stat-grid { display:grid; grid-template-columns:repeat(3, 1fr); gap:.5rem; }
+.stat { background:var(--ag-soft); border:1px solid var(--ag-line); border-radius:10px; padding:.45rem .6rem; }
+.stat .k { font-size:.7rem; color:var(--ag-muted); text-transform:uppercase; letter-spacing:.04em; }
+.stat .v { font-size:1.02rem; font-weight:700; color:var(--ag-text); }
+.badge-check { display:inline-block; background:var(--ag-warn-bg); color:var(--ag-warn-fg); border:1px solid var(--ag-warn-line);
+               border-radius:999px; padding:.15rem .6rem; font-size:.75rem; margin:.15rem .2rem 0 0; }
+.badge-ok { background:var(--ag-ok-bg); color:var(--ag-ok-fg); border-color:var(--ag-ok-line); }
+.badge-ok svg { fill:currentColor; }
+.bslib-value-box { background:var(--ag-card) !important; color:var(--ag-text) !important;
+                   border:1px solid var(--ag-line) !important; border-radius:14px !important; }
+.bslib-value-box .value-box-area { padding:.7rem 1rem !important; }
+.bslib-value-box .value-box-title { font-size:.78rem; color:var(--ag-muted); margin-bottom:.1rem; }
+.bslib-value-box .value-box-title svg { fill:var(--ag-green) !important; }
+.bslib-value-box .value-box-value { font-size:1.3rem; font-weight:700; color:var(--ag-text); margin-bottom:0; }
+.bslib-value-box p { font-size:.75rem; color:var(--ag-muted); margin:0; }
+table.table { font-size:.82rem; --bs-table-bg: var(--ag-card); --bs-table-color: var(--ag-text); }
+table.table th { background:var(--ag-soft); color:var(--ag-text); position:sticky; top:0; }
+table.table tr.sel-row td { background:var(--ag-sel-row); }
+.empty { text-align:center; color:var(--ag-muted); padding:1.2rem; }
+.empty ol { display:inline-block; text-align:left; margin:0; }
+.field-badge { background:var(--ag-accent-bg); color:var(--ag-green); font-weight:600; font-size:.8rem; }
+.theme-toggle { margin-left:auto; }
+"""
+
+MODE_HINT = {
+    "add": "Click a light-blue flow line to place a WASCOB. Drag a box to zoom in, double-click to zoom out.",
+    "select": "Click a ridge to select it, then use the Selected basin panel to change or move it.",
+    "delete": "Click a ridge to delete it.",
+    "edge": "Click the corners of the field in order, then press Finish. Undo removes the last point.",
+}
 
 app_ui = ui.page_sidebar(
     ui.sidebar(
         ui.accordion(
             ui.accordion_panel(
-                "Field",
+                "Field", 
                 ui.input_text("folder", "Data folder", ag.DOWNLOADS_DIR),
                 ui.input_text("prefix", "WebODM file prefix", ag.TASK_PREFIX),
-                ui.input_action_button("load", "Load field", class_="btn-primary w-100"),
+                ui.input_action_button("load", "Load field", icon=icon_svg("folder-open"), class_="btn-primary w-100"),
+                ui.div(ui.output_text("edge_info"), class_="hint mt-2"),
+                icon=icon_svg("map"),
             ),
             ui.accordion_panel(
-                "Map clicks",
-                ui.input_radio_buttons("mode", None, {"add": "Add WASCOB", "select": "Select", "delete": "Delete",
-                                        "edge": "Draw field edge"},
-                                       inline=True),
-                num("snap_ac", "Snap to flow paths draining at least (ac)", 0.5, 0.1, 0.05),
-                ui.layout_columns(ui.input_action_button("auto", "Auto-place"),
-                                  ui.input_action_button("clear", "Clear all"), col_widths=(6, 6)),
-                ui.layout_columns(ui.input_action_button("zoom", "Zoom to box"),
-                                  ui.input_action_button("unzoom", "Full field"), col_widths=(6, 6)),
-                ui.help_text("Drag a box on the map, then Zoom to box."),
-            ),
-            ui.accordion_panel(
-                "Field edge",
-                ui.help_text("Pick 'Draw field edge' above, click the corners around the field on the map, then "
-                             "Finish. Flow paths, erosion and passes are redone for the new edge."),
-                ui.layout_columns(ui.input_action_button("edge_finish", "Finish edge", class_="btn-primary"),
-                                  ui.input_action_button("edge_undo", "Undo point"), col_widths=(6, 6)),
-                ui.layout_columns(ui.input_action_button("edge_cancel", "Cancel drawing"),
-                                  ui.input_action_button("edge_reset", "Photo edge"), col_widths=(6, 6)),
-                ui.layout_columns(num("edge_buf", "Grow (+) / shrink (-) ft", 0, 5),
-                                  ui.input_action_button("edge_apply_buf", "Apply", class_="mt-4"), col_widths=(8, 4)),
-                ui.input_file("edge_upload", "Or load a boundary (.geojson)", accept=[".geojson", ".json"]),
-                ui.download_button("dl_edge", "Download field edge (.geojson)", class_="w-100"),
-                ui.output_text("edge_info"),
-            ),
-            ui.accordion_panel(
-                "Selected basin",
-                ui.input_select("sel", "Basin", []),
-                ui.input_select("sel_type", "Ridge type", {"default": "Default (below)", **TYPE_CHOICES}),
-                ui.layout_columns(ui.input_action_button("up", "Upstream"),
-                                  ui.input_action_button("dn", "Downstream"), col_widths=(6, 6)),
-                num("move_ft", "Move step (ft)", 10, 5, 1),
-                ui.input_action_button("del_sel", "Delete basin", class_="btn-outline-danger w-100"),
-            ),
-            ui.accordion_panel(
-                "Basin design (NRCS 638)",
+                "Basin design",
                 ui.input_select("default_type", "Default ridge type", TYPE_CHOICES, selected=ag.WASCOB_TYPE),
-                ui.layout_columns(num("freeboard", "Freeboard ft", ag.WASCOB_FREEBOARD_FT, 0.25, 0),
-                                  num("max_fill", "Max fill ft", ag.WASCOB_MAX_FILL_FT, 0.5, 1), col_widths=(6, 6)),
-                ui.layout_columns(num("settle", "Settlement %", ag.SETTLEMENT * 100, 1, 0),
-                                  num("shrink", "Shrink %", ag.SHRINK * 100, 1, 0), col_widths=(6, 6)),
-                ui.layout_columns(num("cn", "Curve number", ag.CURVE_NUMBER, 1, 30, 98),
-                                  num("drain_h", "Drain time h", ag.DRAIN_HOURS, 1, 1), col_widths=(6, 6)),
-                ui.layout_columns(num("sed_years", "Sediment years", ag.SEDIMENT_YEARS, 1, 0),
-                                  num("sed_deliv", "Sed. delivery", ag.SEDIMENT_DELIVERY, 0.05, 0, 1),
-                                  col_widths=(6, 6)),
+                ui.layout_columns(
+                    num("freeboard", "Freeboard ft", ag.WASCOB_FREEBOARD_FT, 0.25, 0,
+                        tip="Height of the ridge top above the full design water level."),
+                    num("max_fill", "Max fill ft", ag.WASCOB_MAX_FILL_FT, 0.5, 1,
+                        tip="Ridges taller than this are flagged; the basin is held to this height."),
+                    col_widths=(6, 6), gap="0.5rem"),
+                ui.layout_columns(
+                    num("settle", "Settlement %", ag.SETTLEMENT * 100, 1, 0,
+                        tip="The ridge is built this much higher so it settles to the design height."),
+                    num("shrink", "Shrink %", ag.SHRINK * 100, 1, 0,
+                        tip="Compacted fill needs this much more cut. Cut = fill x (1 + shrink)."),
+                    col_widths=(6, 6), gap="0.5rem"),
+                ui.layout_columns(
+                    num("cn", "Curve number", ag.CURVE_NUMBER, 1, 30, 98,
+                        tip="Runoff curve number. Row crop: soil group B ~78, C ~85, D ~89."),
+                    num("drain_h", "Drain time h", ag.DRAIN_HOURS, 1, 1,
+                        tip="The tile riser empties the basin in about this long; sets the orifice."),
+                    col_widths=(6, 6), gap="0.5rem"),
+                ui.layout_columns(
+                    num("sed_years", "Sediment yr", ag.SEDIMENT_YEARS, 1, 0,
+                        tip="The basin also stores this many years of sediment."),
+                    num("sed_deliv", "Delivery", ag.SEDIMENT_DELIVERY, 0.05, 0, 1,
+                        tip="Share of the eroded soil (RUSLE) that reaches the basin."),
+                    col_widths=(6, 6), gap="0.5rem"),
+                num("snap_ac", "Snap clicks to flow paths draining at least (ac)", 0.5, 0.1, 0.05,
+                    tip="Light-blue lines on the map: where a click can place a basin."),
+                icon=icon_svg("sliders"),
             ),
             ui.accordion_panel(
                 "Ridge dimensions",
-                ui.tags.b("Broad base"), type_dims("broad"),
-                ui.tags.b("Grass back"), type_dims("grassback"),
-                ui.tags.b("Narrow base"), type_dims("narrow"),
-                ui.help_text(f"638 checks: front + back >= {ag.WASCOB_MIN_COMBINED_SLOPE:g}:1, nothing steeper than "
-                             f"{ag.WASCOB_STEEPEST_SLOPE:g}:1, farmed slopes {ag.WASCOB_FARMABLE_SLOPE:g}:1 or flatter."),
+                ui.div("Slopes are horizontal : 1 vertical.", class_="hint mb-1"),
+                type_dims("broad"), type_dims("grassback"), type_dims("narrow"),
+                ui.div(f"NRCS 638: front + back at least {ag.WASCOB_MIN_COMBINED_SLOPE:g}:1, nothing steeper than "
+                       f"{ag.WASCOB_STEEPEST_SLOPE:g}:1, farmed slopes {ag.WASCOB_FARMABLE_SLOPE:g}:1 or flatter.",
+                       class_="hint mt-1"),
+                icon=icon_svg("mountain"),
             ),
             ui.accordion_panel(
                 "Planter passes",
                 num("planter_ft", "Planter width (ft)", ag.PLANTER_WIDTH_FT, 2.5, 5),
-                ui.input_checkbox("auto_dir", "Auto direction (straight field edge across the flow)",
-                                  ag.PASS_DIRECTION_DEG is None),
-                num("bearing", "Pass bearing (deg from north)", ag.PASS_DIRECTION_DEG or 0.0, 1, 0, 180),
-                ui.input_checkbox("align", "Line ridges up with the passes", ag.ALIGN_WASCOBS_TO_PASSES),
-                ui.input_checkbox("show_passes", "Show passes on the map", True),
+                ui.input_switch("auto_dir", "Pick the direction for me", ag.PASS_DIRECTION_DEG is None),
+                ui.panel_conditional("!input.auto_dir",
+                                     num("bearing", "Pass bearing (deg from north)", ag.PASS_DIRECTION_DEG or 0.0,
+                                         1, 0, 180)),
+                ui.input_switch("align", "Line ridges up with the passes", ag.ALIGN_WASCOBS_TO_PASSES),
+                ui.input_switch("show_passes", "Show passes on the map", True),
+                icon=icon_svg("tractor"),
+            ),
+            ui.accordion_panel(
+                "Field edge",
+                ui.div("Draw a new edge with the Draw edge tool on the map, or:", class_="hint mb-1"),
+                ui.layout_columns(num("edge_buf", "Grow (+) / shrink (-) ft", 0, 5),
+                                  ui.input_action_button("edge_apply_buf", "Apply", class_="btn-sm btn-light mt-4"),
+                                  col_widths=(8, 4)),
+                ui.input_file("edge_upload", "Load a boundary (.geojson)", accept=[".geojson", ".json"]),
+                ui.layout_columns(ibtn("edge_reset", "Photo edge", "rotate-left"),
+                                  ui.download_button("dl_edge", "Save edge", icon=icon_svg("file-export"),
+                                                     class_="btn-sm btn-light"), col_widths=(6, 6)),
+                icon=icon_svg("draw-polygon"),
             ),
             ui.accordion_panel(
                 "Export",
-                ui.download_button("dl_csv", "Quantities (.csv)", class_="w-100"),
-                ui.download_button("dl_geojson", "Ridge centerlines (.geojson)", class_="w-100 mt-1"),
-                ui.input_action_button("export", "Write LandXML + cut/fill GeoTIFF", class_="w-100 mt-1"),
-                ui.output_text("export_note"),
+                ui.download_button("dl_csv", "Quantities (.csv)", icon=icon_svg("file-export"),
+                                   class_="btn-light w-100"),
+                ui.download_button("dl_geojson", "Ridge centerlines (.geojson)", icon=icon_svg("file-export"),
+                                   class_="btn-light w-100 mt-1"),
+                ui.input_action_button("export", "LandXML + GeoTIFF for machine control", icon=icon_svg("truck-moving"),
+                                       class_="btn-primary w-100 mt-2"),
+                ui.div(ui.output_text("export_note"), class_="hint mt-1"),
+                icon=icon_svg("file-export"),
             ),
-            id="acc", open=["Field", "Map clicks", "Selected basin"], multiple=True,
+            id="acc", open=["Field", "Basin design"], multiple=True,
         ),
-        width=360,
+        width=330,
+    ),
+    ui.tags.head(ui.tags.style(CSS)),
+    ui.layout_column_wrap(
+        ui.value_box(ui.span(icon_svg("layer-group", height="0.95em"), " WASCOBs"), ui.output_text("vb_n"), ui.output_text("vb_n_sub")),
+        ui.value_box(ui.span(icon_svg("ruler-horizontal", height="0.95em"), " Ridge"), ui.output_text("vb_len"), "total length"),
+        ui.value_box(ui.span(icon_svg("trowel", height="0.95em"), " Fill / cut"), ui.output_text("vb_fc"), "cubic yards"),
+        ui.value_box(ui.span(icon_svg("scale-balanced", height="0.95em"), " Earthwork"), ui.output_text("vb_bal"), ui.output_text("vb_bal_sub")),
+        ui.value_box(ui.span(icon_svg("triangle-exclamation", height="0.95em"), " Checks"), ui.output_text("vb_chk"), "basins to review"),
+        width="170px", fill=False, heights_equal="row",
     ),
     ui.layout_columns(
-        ui.card(ui.card_header(ui.output_text("map_title")),
-                ui.output_plot("map", height="720px", click=True,
-                               brush=ui.brush_opts(reset_on_new=True, fill="#f2a600", stroke="#f2a600"))),
-        ui.card(ui.card_header("Selected basin: sections"), ui.output_plot("sections", height="520px"),
-                ui.output_ui("sel_info")),
-        col_widths=(7, 5),
+        ui.card(
+            ui.card_header(
+                ui.div(
+                    ui.input_radio_buttons("mode", None, {"add": "Add", "select": "Select", "delete": "Delete",
+                                                          "edge": "Draw edge"}, inline=True),
+                    ui.div(class_="spacer"),
+                    ui.tooltip(ibtn("auto", "Auto-place", "wand-magic-sparkles"),
+                               "Lay out a WASCOB series on every flow system, like the report does."),
+                    ibtn("unzoom", "Full field", "expand"),
+                    ui.tooltip(ibtn("clear", "Clear", "trash"), "Remove all basins"),
+                    class_="toolbar"),
+                ui.panel_conditional(
+                    "input.mode === 'edge'",
+                    ui.div(ui.span(icon_svg("draw-polygon"), " Drawing the field edge", style="font-weight:600"),
+                           ui.output_text("edge_count", inline=True),
+                           ui.div(class_="spacer"),
+                           ibtn("edge_undo", "Undo", "rotate-left"),
+                           ibtn("edge_cancel", "Cancel", "xmark"),
+                           ibtn("edge_finish", "Finish edge", "check", cls="btn-primary"),
+                           class_="toolbar edge-bar mt-2")),
+            ),
+            ui.output_plot("map", height="680px", click=True, dblclick=True,
+                           hover=ui.hover_opts(delay=120, delay_type="throttle"),
+                           brush=ui.brush_opts(reset_on_new=True, fill="#2f6b4f", stroke="#2f6b4f", opacity=0.15)),
+            ui.card_footer(
+                ui.div(ui.output_text("mode_hint"), class_="hint"),
+                ui.div(ui.output_text("hover_info"), class_="hoverbar mt-1"),
+                ui.div(
+                    ui.span(ui.span(class_="sw sw-line", style="background:#257de0"), "Main flow path", class_="chip"),
+                    ui.span(ui.span(class_="sw", style="background:#9ecbff"), "Can take a basin", class_="chip"),
+                    ui.span(ui.span(class_="sw", style="background:#99663a"), "Berm (fill)", class_="chip"),
+                    ui.span(ui.span(class_="sw", style="background:#1f73d9;opacity:.6"), "Water, full", class_="chip"),
+                    ui.span(ui.span(class_="sw", style="background:#f28c40;opacity:.5"), "Borrow (cut)",
+                            class_="chip"),
+                    ui.span(ui.span(class_="sw sw-line", style="background:#f2a600"), "Selected", class_="chip"),
+                    ui.span(ui.span(class_="sw sw-line", style="background:#fff;border:1px solid #999"), "Field edge",
+                            class_="chip"),
+                    class_="legend-chips mt-2"),
+            ),
+        ),
+        ui.card(
+            ui.card_header(
+                ui.div(ui.span("Selected basin"), ui.div(class_="spacer"),
+                       ui.div(ui.input_select("sel", None, [], width="110px"), style="margin-bottom:-1rem"),
+                       class_="toolbar")),
+            ui.layout_columns(
+                ui.input_select("sel_type", "Ridge type", {"default": "Use default", **TYPE_CHOICES}),
+                num("move_ft", "Move step ft", 10, 5, 1),
+                col_widths=(7, 5), gap="0.5rem"),
+            ui.div(ibtn("up", "Upstream", "arrow-up"), ibtn("dn", "Downstream", "arrow-down"),
+                   ui.div(class_="spacer"),
+                   ibtn("del_sel", "Delete", "trash", cls="btn-outline-danger"), class_="toolbar mb-2"),
+            ui.navset_underline(
+                ui.nav_panel("Summary", ui.output_ui("sel_info")),
+                ui.nav_panel("Sections", ui.output_plot("sections", height="470px")),
+            ),
+        ),
+        col_widths={"sm": (12, 12), "lg": (8, 4)},
     ),
-    ui.card(ui.card_header(ui.output_text("totals")), ui.div(ui.output_table("table"), style="overflow-x:auto; font-size:0.85rem")),
-    title="WASCOB Designer",
+    ui.card(
+        ui.card_header(ui.div(ui.span("Quantities"), ui.div(class_="spacer"),
+                              ui.download_button("dl_csv2", "CSV", icon=icon_svg("file-export"),
+                                                 class_="btn-sm btn-light"), class_="toolbar")),
+        ui.div(ui.output_ui("table"), style="overflow-x:auto"),
+    ),
+    title=ui.div(ui.span("WASCOB Designer"), ui.output_ui("field_badge", inline=True),
+                 ui.div(ui.tooltip(ui.input_dark_mode(id="theme", mode="light"), "Light / dark theme"),
+                        class_="theme-toggle"),
+                 style="display:flex; align-items:center; gap:.6rem; width:100%"),
     fillable=False,
+    window_title="WASCOB Designer",
 )
 
 
 # ==========================================
 # SERVER
 # ==========================================
+DARK = dict(bg="#1a201e", fg="#e3ebe7", muted="#9db0a7", grid="#3a4642", ink="#e3ebe7")
+LIGHT = dict(bg="#ffffff", fg="#1f3b2f", muted="#5f6f68", grid="#c9d2ce", ink="#191919")
+
+
+def _hex(c):
+    try:
+        return mcolors.to_hex(c)
+    except (ValueError, TypeError):
+        return ""
+
+
+def style_fig(fig, pal):
+    """Recolor a matplotlib figure for the light or dark theme."""
+    fig.set_facecolor(pal["bg"])
+    for a in fig.axes:
+        a.set_facecolor(pal["bg"])
+        a.tick_params(colors=pal["muted"])
+        for sp in a.spines.values():
+            sp.set_color(pal["grid"])
+        a.title.set_color(pal["fg"])
+        a.xaxis.label.set_color(pal["muted"])
+        a.yaxis.label.set_color(pal["muted"])
+        a.grid(color=pal["grid"], alpha=0.5)
+        for ln in a.get_lines():
+            if _hex(ln.get_color()) == "#191919":
+                ln.set_color(pal["ink"])
+        for t in a.texts:
+            if _hex(t.get_color()) == "#000000":
+                t.set_color(pal["fg"])
+        lg = a.get_legend()
+        if lg:
+            for t in lg.get_texts():
+                t.set_color(pal["fg"])
+    return fig
+
+
 def server(input, output, session):
     FIELD = reactive.value(None)
     placements = reactive.value([])
@@ -438,6 +647,9 @@ def server(input, output, session):
     zoom = reactive.value(None)
     export_msg = reactive.value("")
     edge_pts = reactive.value([])
+    pending = reactive.value(None)
+    last_click = {}
+    last_brush = {}
     counter = {"n": 0}
 
     def layout_path():
@@ -556,19 +768,45 @@ def server(input, output, session):
     @reactive.effect
     @reactive.event(input.mode)
     def _mode():
-        if input.mode() == "edge":
-            ui.update_accordion("acc", show=["Field edge"])
-            ui.notification_show("Click the corners of the field on the map, then press Finish edge "
-                                 "(Field edge panel).", duration=6)
+        if input.mode() != "edge":
+            edge_pts.set([])
 
     # ---- map clicks ----
     @reactive.effect
     @reactive.event(input.map_click)
-    def _click():
-        F, ck = FIELD.get(), input.map_click()
-        if F is None or not ck:
+    def _click_in():
+        ck = input.map_click()
+        if not ck:
             return
-        x, y = ck["x"], ck["y"]
+        if last_brush.get("t") and time.time() - last_brush["t"] < BRUSH_QUIET_S:
+            return                                   # the mouse-up of a zoom drag, not a click
+        pending.set((ck["x"], ck["y"], time.time()))
+
+    def on_corner(x, y, br):
+        tol = 0.03 * max(br["xmax"] - br["xmin"], br["ymax"] - br["ymin"], 1)
+        return (min(abs(x - br["xmin"]), abs(x - br["xmax"])) < tol
+                and min(abs(y - br["ymin"]), abs(y - br["ymax"])) < tol)
+
+    @reactive.effect
+    def _click_commit():
+        # a drag (zoom box) also sends a click: hold clicks briefly and drop them if a box arrives
+        p = pending.get()
+        if p is None:
+            return
+        wait = CLICK_HOLD_S - (time.time() - p[2])
+        if wait > 0:
+            reactive.invalidate_later(wait)
+            return
+        with reactive.isolate():
+            pending.set(None)
+            last_click.update(x=p[0], y=p[1], t=time.time(), pl=placements.get(), ep=edge_pts.get(),
+                              sel=selected.get())
+            _click(p[0], p[1])
+
+    def _click(x, y):
+        F = FIELD.get()
+        if F is None:
+            return
         mode = input.mode()
         if mode == "edge":
             edge_pts.set(edge_pts.get() + [(x, y)])
@@ -652,38 +890,52 @@ def server(input, output, session):
 
     # ---- zoom ----
     @reactive.effect
-    @reactive.event(input.zoom)
+    @reactive.event(input.map_brush)
     def _zoom():
         br = input.map_brush()
+        pending.set(None)
         if br:
+            last_brush.update(box=br, t=time.time())
+        # the drag started with a click that already went through: take it back
+        if br and last_click.get("t") and time.time() - last_click["t"] < 15:
+            if on_corner(last_click["x"], last_click["y"], br):
+                if placements.get() != last_click["pl"]:
+                    set_placements(last_click["pl"])
+                edge_pts.set(last_click["ep"])
+                selected.set(last_click["sel"])
+                last_click.clear()
+        if br and (br["xmax"] - br["xmin"]) > 3 and (br["ymax"] - br["ymin"]) > 3:
             zoom.set((br["xmin"], br["xmax"], br["ymin"], br["ymax"]))
+
+    @reactive.effect
+    @reactive.event(input.map_dblclick)
+    def _dbl():
+        zoom.set(None)
 
     @reactive.effect
     @reactive.event(input.unzoom)
     def _unzoom():
         zoom.set(None)
 
-    # ---- outputs ----
-    @render.text
-    def map_title():
-        F = FIELD.get()
-        if F is None:
-            return "Load a field"
-        T = F["T"]
-        P = T.get("passes")
-        s = f"{os.path.basename(F['out_dir']).replace('-field', '')}: {F['field'].area / ag.M2_PER_AC:.1f} ac"
-        if P:
-            s += f"  |  {input.planter_ft():g} ft passes at {P['bearing']:.1f} deg"
-        return s + f"  |  click mode: {input.mode()}"
+    def pal():
+        try:
+            return DARK if input.theme() == "dark" else LIGHT
+        except Exception:
+            return LIGHT
 
+    # ---- outputs ----
     @render.plot(alt="Field map with WASCOBs")
     def map():
         F = FIELD.get()
-        fig, ax = plt.subplots(figsize=(8, 8))
+        cw = session.clientdata.output_width("map") or 700
+        ch = session.clientdata.output_height("map") or 680
+        fig, ax = plt.subplots(figsize=(cw / 100, ch / 100), dpi=100)
         fig.subplots_adjust(0, 0, 1, 1)
         ax.set_axis_off()
+        fig.set_facecolor(pal()["bg"])
         if F is None:
-            ax.text(0.5, 0.5, "Loading the field...", ha="center", va="center", transform=ax.transAxes)
+            ax.text(0.5, 0.5, "Loading the field...", ha="center", va="center", transform=ax.transAxes,
+                    color=pal()["fg"])
             return fig
         T, field = F["T"], F["field"]
         D = designs()
@@ -733,31 +985,31 @@ def server(input, output, session):
         if ep:
             xs, ys = zip(*(ep + [ep[0]] if len(ep) > 2 else ep))
             ax.plot(xs, ys, color="#ff3fb4", lw=1.8, ls="--", marker="o", ms=5, zorder=9)
-        ax.legend(handles=[Line2D([0], [0], color=ag.BLUE, lw=2, label="Main flow path"),
-                           Patch(facecolor="#9ecbff", label="Click to place a basin"),
-                           Patch(facecolor=BERM, label="Berm (fill)"), Patch(facecolor=WATER, alpha=0.6,
-                                                                              label="Water, full level"),
-                           Patch(facecolor=BORROW, alpha=0.45, label="Borrow (cut)"),
-                           Line2D([0], [0], color="#f2a600", lw=3, label="Selected ridge"),
-                           Line2D([0], [0], color="white", lw=1.6, label="Field edge"),
-                           Line2D([0], [0], color="#ff3fb4", lw=1.8, ls="--", marker="o", label="New edge (drawing)")],
-                  loc="lower left", fontsize=7.5, framealpha=0.85)
         z = zoom.get()
-        if input.mode() == "edge" and not z:
-            e = ag.grid_ext(T)
+        if z:
+            x0, x1, y0, y1 = z
+        elif input.mode() == "edge":
             x0, y0, x1, y1 = F["field0"].union(field).bounds
             m = 0.35 * max(x1 - x0, y1 - y0)
-            ax.set_xlim(max(e[0], x0 - m), min(e[1], x1 + m))
-            ax.set_ylim(max(e[2], y0 - m), min(e[3], y1 + m))
-        elif z:
-            ax.set_xlim(z[0], z[1])
-            ax.set_ylim(z[2], z[3])
-        if not z and input.mode() != "edge":
+            x0, y0, x1, y1 = x0 - m, y0 - m, x1 + m, y1 + m
+        else:
             x0, y0, x1, y1 = field.bounds
             m = 0.06 * max(x1 - x0, y1 - y0)
-            ax.set_xlim(x0 - m, x1 + m)
-            ax.set_ylim(y0 - m, y1 + m)
-        ax.set_aspect("equal", adjustable="datalim")
+            x0, y0, x1, y1 = x0 - m, y0 - m, x1 + m, y1 + m
+        # grow the short side so the view matches the plot's shape (true scale, nothing clipped)
+        cx, cy, sx, sy = (x0 + x1) / 2, (y0 + y1) / 2, x1 - x0, y1 - y0
+        asp = cw / ch
+        if sx / sy < asp:
+            sx = sy * asp
+        else:
+            sy = sx / asp
+        ax.set_xlim(cx - sx / 2, cx + sx / 2)
+        ax.set_ylim(cy - sy / 2, cy + sy / 2)
+        ax.set_aspect("equal", adjustable="box")
+        # Shiny applies a tight layout: keep the layers (which reach far past the view) out of it,
+        # or the map shrinks into a corner when zoomed in
+        for a in ax.get_children():
+            a.set_in_layout(False)
         return fig
 
     @render.plot(alt="Sections through the selected basin")
@@ -770,7 +1022,7 @@ def server(input, output, session):
             for a in (a1, a2):
                 a.set_axis_off()
             a1.text(0.5, 0.5, "Place or select a basin", ha="center", transform=a1.transAxes)
-            return fig
+            return style_fig(fig, pal())
         T = F["T"]
         zf = ag.fill_nearest(T["z"])
         zd = zf + to_full(T, b, b["dz"].astype(np.float64))
@@ -803,49 +1055,156 @@ def server(input, output, session):
         a2.set_ylabel("Elev ft", fontsize=8)
         for a in (a1, a2):
             a.tick_params(labelsize=7)
-            a.grid(alpha=0.3)
-        return fig
+        return style_fig(fig, pal())
 
     @render.ui
     def sel_info():
         b = dmap().get(selected.get())
         if b is None:
-            return ui.p()
+            return ui.div(icon_svg("arrow-pointer"), " Place a basin on the map, or pick one with Select.",
+                          class_="empty")
         t = ag.WASCOB_TYPES[b["type"]]
         flags = list(b["flags"]) + ([f"overlaps {', '.join(b['overlaps'])}"] if b.get("overlaps") else [])
         why = b.get("type_why", "")
+
+        def stat(k, v):
+            return ui.div(ui.div(k, class_="k"), ui.div(v, class_="v"), class_="stat")
+
+        full = b["storage"] >= 0.995 * b["V_req"]
         return ui.div(
-            ui.p(ui.tags.b(f"{b['id']}: {t['label']}"), f" ({t['front']:g}:1 front / {t['back']:g}:1 back, "
-                 f"{t['top_ft']:g} ft top){' - ' + why if why and why not in ('fits',) else ''}"),
-            ui.p(f"Drains {b['area_m2'] / ag.M2_PER_AC:.2f} ac (of {b['total_area_m2'] / ag.M2_PER_AC:.2f} ac total). "
-                 f"Stores {b['storage'] / ag.M3_PER_ACFT:.2f} of {b['V_req'] / ag.M3_PER_ACFT:.2f} ac-ft needed. "
-                 f"{b['height_ft']:.1f} ft high, {b['length_ft']:.0f} ft long, base {b['base_ft']:.0f} ft. "
-                 f"Fill {b['fill_m3'] * ag.M3_TO_CY:,.0f} cy, cut {b['cut_m3'] * ag.M3_TO_CY:,.0f} cy. "
-                 f"{b['orifice_in']:g} in orifice, {b['tile_in']} in tile. "
-                 + (f"Centerline on {b['pass_pos'][0]}." if b["pass_pos"][0] else "")),
-            ui.p(ui.tags.b("Checks: "), "; ".join(flags) or "OK",
-                 style="color:#a32d2d" if flags else "color:#2e7d32"),
+            ui.div(ui.tags.b(f"{b['id']} · {t['label']}"),
+                   ui.span(f"  {t['front']:g}:1 front / {t['back']:g}:1 back · {t['top_ft']:g} ft top",
+                           class_="hint"), class_="mb-1"),
+            ui.div(why, class_="hint mb-2") if why and why not in ("fits", "default type") else None,
+            ui.div(
+                stat("Drains", f"{b['area_m2'] / ag.M2_PER_AC:.2f} ac"),
+                stat("Storage", f"{b['storage'] / ag.M3_PER_ACFT:.2f} ac-ft" + ("" if full else " !")),
+                stat("Needs", f"{b['V_req'] / ag.M3_PER_ACFT:.2f} ac-ft"),
+                stat("Height", f"{b['height_ft']:.1f} ft"),
+                stat("Length", f"{b['length_ft']:.0f} ft"),
+                stat("Base", f"{b['base_ft']:.0f} ft"),
+                stat("Fill", f"{b['fill_m3'] * ag.M3_TO_CY:,.0f} cy"),
+                stat("Cut", f"{b['cut_m3'] * ag.M3_TO_CY:,.0f} cy"),
+                stat("Top elev", f"{b['top_c'] * FT:.1f} ft"),
+                stat("Orifice", f"{b['orifice_in']:g} in"),
+                stat("Tile", f"{b['tile_in']} in"),
+                stat("Grassed", f"{b['grass_ac']:.2f} ac"),
+                class_="stat-grid"),
+            ui.div(ui.span("Planter: ", class_="hint"), b["pass_pos"][0] or "passes off", class_="mt-2")
+            if b["pass_pos"][0] else None,
+            ui.div(ui.span("Drains to: ", class_="hint"), b["down"] or "field outlet", class_="mt-1"),
+            ui.div(*([ui.span(f, class_="badge-check") for f in flags] or
+                     [ui.span(icon_svg("check"), " All checks OK", class_="badge-check badge-ok")]), class_="mt-2"),
         )
 
-    @render.text
-    def totals():
-        D = designs()
-        if not D:
-            return "Quantities"
-        f = sum(b["fill_m3"] for b in D) * ag.M3_TO_CY
-        c = sum(b["cut_m3"] for b in D) * ag.M3_TO_CY
-        imp = sum(b["import_m3"] for b in D) * ag.M3_TO_CY
-        nflag = sum(1 for b in D if b["flags"] or b.get("overlaps"))
-        return (f"{len(D)} WASCOBs: {sum(b['length_ft'] for b in D):,.0f} ft of ridge, fill {f:,.0f} cy, cut {c:,.0f} cy"
-                + (f", {imp:,.0f} cy short (import)" if imp > 1 else ", balanced (no haul-in)")
-                + (f"  |  {nflag} with checks to look at" if nflag else ""))
-
-    @render.table(index=False, classes="table table-sm table-striped table-hover")
+    @render.ui
     def table():
         D = designs()
         if not D:
-            return pd.DataFrame({"": ["No basins yet: click a flow path on the map."]})
-        return basin_rows(D)
+            return ui.div(ui.tags.b("No basins yet."), ui.tags.ol(
+                ui.tags.li("Press Auto-place for a starting layout, or click a light-blue flow line (Add)."),
+                ui.tags.li("Change ridge types and settings on the left; every basin redesigns."),
+                ui.tags.li("Export quantities and LandXML for machine control.")), class_="empty")
+        df = basin_rows(D)
+        head = ui.tags.tr(*[ui.tags.th(c) for c in df.columns])
+        rows = []
+        for r in df.to_dict("records"):
+            cells = []
+            for c, v in r.items():
+                if c == "Checks":
+                    v = ui.span(icon_svg("check"), " OK", class_="badge-check badge-ok") if v == "OK" else \
+                        ui.div(*[ui.span(x, class_="badge-check") for x in v.split("; ")])
+                elif c == "Why this type":
+                    v = ui.span(v, class_="hint")
+                elif c == "Basin":
+                    v = ui.tags.b(v)
+                cells.append(ui.tags.td(v))
+            rows.append(ui.tags.tr(*cells, class_="sel-row" if r["Basin"] == selected.get() else None))
+        return ui.tags.table(ui.tags.thead(head), ui.tags.tbody(*rows), class_="table table-sm table-hover mb-0")
+
+    @render.download(filename=lambda: f"wascob_design_{time.strftime('%Y%m%d_%H%M')}.csv")
+    def dl_csv2():
+        yield basin_rows(designs()).to_csv(index=False)
+
+    # ---- summary tiles, hints, hover ----
+    def tot():
+        D = designs()
+        f = sum(b["fill_m3"] for b in D) * ag.M3_TO_CY
+        c = sum(b["cut_m3"] for b in D) * ag.M3_TO_CY
+        imp = sum(b["import_m3"] for b in D) * ag.M3_TO_CY
+        return D, f, c, imp
+
+    @render.text
+    def vb_n():
+        return f"{len(designs())}"
+
+    @render.text
+    def vb_n_sub():
+        D = designs()
+        if not D:
+            return "none placed"
+        return ", ".join(f"{sum(1 for b in D if b['type'] == k)} {ag.WASCOB_TYPES[k]['label'].split()[0].lower()}"
+                         for k in ag.WASCOB_TYPES if any(b["type"] == k for b in D))
+
+    @render.text
+    def vb_len():
+        return f"{sum(b['length_ft'] for b in designs()):,.0f} ft"
+
+    @render.text
+    def vb_fc():
+        _, f, c, _ = tot()
+        return f"{f:,.0f} / {c:,.0f}"
+
+    @render.text
+    def vb_bal():
+        D, f, c, imp = tot()
+        return "—" if not D else ("Balanced" if imp <= 1 else f"{imp:,.0f} cy short")
+
+    @render.text
+    def vb_bal_sub():
+        D, f, c, imp = tot()
+        return "no haul-in" if D and imp <= 1 else ("needs import" if D else "")
+
+    @render.text
+    def vb_chk():
+        return f"{sum(1 for b in designs() if b['flags'] or b.get('overlaps'))}"
+
+    @render.text
+    def mode_hint():
+        return MODE_HINT.get(input.mode(), "")
+
+    @render.text
+    def edge_count():
+        n = len(edge_pts.get())
+        return f" · {n} point{'s' if n != 1 else ''}" if n else " · click the first corner"
+
+    @render.ui
+    def field_badge():
+        F = FIELD.get()
+        if F is None:
+            return ui.span()
+        P = F["T"].get("passes")
+        txt = f"{os.path.basename(F['out_dir']).replace('-field', '')} · {F['field'].area / ag.M2_PER_AC:.1f} ac"
+        if P:
+            txt += f" · passes {P['bearing']:.0f}°"
+        return ui.span(txt, class_="badge rounded-pill field-badge")
+
+    @render.text
+    def hover_info():
+        F, hv = FIELD.get(), input.map_hover()
+        if F is None or not hv:
+            return " "
+        T = F["T"]
+        h, w = T["shape"]
+        i, j = int((T["y1"] - hv["y"]) / T["cell"]), int((hv["x"] - T["x0"]) / T["cell"])
+        if not (0 <= i < h and 0 <= j < w) or not np.isfinite(T["z"][i, j]):
+            return " "
+        k = i * w + j
+        s = (f"Elev {T['z'][i, j] * FT:,.1f} ft · slope {T['slope_pct'][i, j]:.1f}% · "
+             f"drains {T['acc'][k] / ag.M2_PER_AC:,.2f} ac")
+        if not F["field"].contains(Point(hv["x"], hv["y"])):
+            s += " · outside the field"
+        return s
 
     @render.download(filename=lambda: f"wascob_design_{time.strftime('%Y%m%d_%H%M')}.csv")
     def dl_csv():
