@@ -238,6 +238,28 @@ The script uploads the images, waits for processing, and downloads
 At the end it prints the `DOWNLOADS_DIR` / `TASK_PREFIX` values for
 `Rooftopreport.py`. The task also shows up in the WebODM website, ready for step 6.
 
+**Accuracy / survey work (farm fields, earthwork) with ground control points:**
+```bash
+pip install requests pyproj rasterio pillow
+```
+```bash
+python webodm.py --images "I:/drone/Hay_Nov 2025/100_0048" --gcp "I:/drone/Hay_Nov_2025 GCP.csv" --profile survey --project Hay --ag --field Hay --crop Hay
+```
+`--profile survey` turns on the bare-ground model (`dtm.tif`), full-resolution features and
+more tie points (slower). `--gcp` takes either:
+
+- a WebODM `gcp_list.txt` (targets tagged in the photos): uploaded with the photos, so the model is
+  tied to your survey.
+- a CSV of surveyed points (`name, lat, lon, elevation` or a surveyor's `P,N,E,Z,D` file; add
+  `--gcp-crs EPSG:xxxx` for northing/easting). The points aren't tagged in the photos, so they
+  can't steer the processing: they become **check points**. `<task>-check_points.csv` gives the
+  elevation error at each one, and the DSM / DTM are shifted to the survey's elevations (the
+  originals are kept as `*_raw.tif`). To tie the model to them fully, tag the targets in WebODM's
+  GCP Interface or GCP Editor Pro using `<task>-gcp_points.txt`, then rerun with the saved
+  `gcp_list.txt`.
+
+`--ag` runs `ag_field_analysis.py` (step 9) on the results.
+
 `odm.py` is an older version that skips the WebODM website and sends images
 straight to NodeODM (`docker run -p 3000:3000 opendronemap/nodeodm`). Tasks
 it runs don't appear in the WebODM website, so you can't trace roof faces on them there.
