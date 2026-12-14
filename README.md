@@ -21,13 +21,15 @@ flowchart TD
     E -->|LAZ + orthophoto| S["8 · Solar (optional, standalone)<br/><b>solar_estimate.py</b>"]
     F -.->|measurements.geojson<br/>or auto faces| S
     S --> SO["solar_estimate_report.pdf<br/>roof layout + best ground site"]
+    E -->|orthophoto + DSM/DTM| AG["9 · Farm field (optional, standalone)<br/><b>ag_field_analysis.py</b>"]
+    AG --> AGO["field_report.pdf<br/>health, Rx maps, WASCOB / waterway designs"]
 
     classDef tool fill:#e8f1ff,stroke:#3b6fd8,color:#111;
     classDef field fill:#fff4e0,stroke:#d9901a,color:#111;
     classDef out fill:#e9f8ec,stroke:#2f9e44,color:#111;
-    class A,D,E,F,G,S tool;
+    class A,D,E,F,G,S,AG tool;
     class B,C field;
-    class H,SO out;
+    class H,SO,AGO out;
 ```
 
 Blue steps run on your computer, orange steps happen on the drone and its
@@ -43,6 +45,7 @@ controller, and green is the final output.
 | 6 | WebODM map, measure tool | Processed task | `measurements.geojson` (one polygon per roof face) |
 | 7 | `Rooftopreport.py` | GeoJSON + LAZ + orthophoto | PDF report + CSVs |
 | 8 | `solar_estimate.py` (optional, runs on its own) | LAZ (+ GeoJSON, orthophoto) | Solar PDF + panel / ground-site CSVs |
+| 9 | `ag_field_analysis.py` (optional, runs on its own) | Orthophoto + DSM or DTM | Field PDF, prescription shapefiles, design surfaces, cut/fill CSV |
 
 ---
 
@@ -495,6 +498,48 @@ the drone roof (built, rebuilt or added to since the scan), the roof comparison 
 and the report says so. The change map and the ground-site shade still apply. USGS lidar is
 usually flown leaf-off, so it can understate summer tree shade. Set `LIDAR_PROJECT` to use
 a specific USGS project instead of the newest one.
+
+## 9. Farm field analysis (optional): `ag_field_analysis.py`
+
+For an ag field flown with the usual grid. It runs on its own from the WebODM orthophoto and
+elevation model (`dtm.tif` if you have one, otherwise `dsm.tif`):
+
+    pip install numpy scipy rasterio shapely pyproj matplotlib requests "laspy[lazrs]"
+    python ag_field_analysis.py
+
+Set `DOWNLOADS_DIR`, `TASK_PREFIX` and `FIELD_NAME` at the top. The field boundary is the
+mapped area, or set `FIELD_GEOJSON` to a boundary polygon (draw it in WebODM like a roof face).
+`CROP_STATE = "auto"` decides crop on / off from the green cover; set `"on"` or `"off"` to force it.
+
+**Crop on:** plant health map (VARI from a normal camera; set `BANDS` for NDVI / NDRE from a
+multispectral camera), scouting points at the weakest patches (`scouting_points.gpx` / `.csv`),
+management zones and a variable-rate prescription (`rx_*.shp`, rate in the `RATE` column).
+
+**Crop off:** soil-color zones with a seeding prescription, and a weed / volunteer spot-spray map
+(`rx_spot_spray.shp`).
+
+**Both:** flow paths, gullies (measured from the 3D surface), RUSLE erosion, wet spots and
+conservation practice recommendations with NRCS codes. For every gully or concentrated-flow
+path it designs both:
+
+- a **WASCOB** series (NRCS 638): embankment location, height, length, storage, riser orifice and
+  tile size, a 3D before / after model, sections and a cut / fill table
+- a **grassed waterway** (NRCS 412): width, depth and velocity per reach, profile, cut / fill
+
+The designs are also saved as GeoTIFF surfaces and cut/fill grids, LandXML (for GPS machine
+control), a 3D mesh (`system_X_wascob_3d.ply`, opens in Windows 3D Viewer / Blender),
+`bmp_plan.geojson` and `earthwork.csv`.
+
+With a crop on, the drone only sees the top of the crop, so the bare ground comes from USGS
+lidar (free, fetched automatically for most of the US, no key). The lidar also covers
+`WATERSHED_BUFFER_M` around the field, so drainage areas include water from the neighbors.
+10-year rainfall comes from NOAA Atlas 14 automatically, or set `RAIN_10YR_24HR_IN`. Set the RUSLE
+factors (`RUSLE_K` from the soil survey, `RUSLE_C` for your rotation) and `CURVE_NUMBER` for
+better numbers. Downloads are cached in `<TASK_PREFIX>-field/cache`.
+
+For accurate designs, fly bare ground (after harvest) with ground control points and turn on the
+DTM in WebODM. **The designs are preliminary**: have NRCS or a licensed engineer check and stake
+them before building or applying for cost share, and call 811 before digging.
 
 ## Other scripts
 
