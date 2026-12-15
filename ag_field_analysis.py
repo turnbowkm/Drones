@@ -4092,7 +4092,7 @@ def waterway_page(pdf, T, s, CTX):
            f"{usd(W['cost']['seeding'])} ({usd(COST_SEED_USD_AC)}/ac), + {usd(COST_MOBILIZATION_USD)} mobilization = "
            f"{usd(s['cost_w'] or 0)}" + (f" (WASCOBs instead: {usd(s['cost_b'])})" if s.get("cost_b") else "")
            + ". The seeded area also comes out of crop production.",
-           f"Recommended for system {s['id']}: {'YES' if s['choice'] == 'waterway' else 'no'} - {s['why']}.",
+           s.get("note") or f"Recommended for system {s['id']}: {'YES' if s['choice'] == 'waterway' else 'no'} - {s['why']}.",
            "Seed a sod-forming grass and keep it out of the crop rotation; a stone or tile outlet may be needed where "
            "the waterway leaves the field. Long waterways with wet bottoms usually need tile under them."]
     fig.text(0.05, 0.31 - hh - 0.02, "\n".join(textwrap.fill("• " + t_, 135, subsequent_indent="   ") for t_ in txt),
