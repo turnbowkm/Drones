@@ -450,14 +450,11 @@ def ww_profile_axes(ax, L, ink="#191919"):
 
 def ww_section_axes(ax, sec, title=True):
     o, ex_, de_ = sec["off_ft"], sec["ex_ft"], sec["de_ft"]
-    ax.fill_between(o, ex_, de_, where=de_ > ex_, color="#b08850", alpha=0.85, lw=0, label="Fill")
-    ax.fill_between(o, de_, ex_, where=de_ < ex_, color="#f18a59", alpha=0.7, lw=0, label="Cut")
-    if sec.get("wl_ft") is not None:
-        wl = sec["wl_ft"]
-        ax.fill_between(o, de_, wl, where=(de_ < wl) & (np.abs(o) <= sec["T_ft"] / 2), color=ag.WATER_LIGHT, lw=0,
-                        label="Design flow (tall grass)")
-    ax.plot(o, ex_, color="#666666", lw=0.9, ls="--", label="Existing")
-    ax.plot(o, de_, color="#191919", lw=1.3, label="Design")
+    # the basin sections' scheme: solid fill / cut / water, cut under the water hatched
+    ag.draw_cut_fill(ax, o, ex_, de_, sec.get("wl_ft"), np.abs(o) <= sec["T_ft"] / 2, fill_c=BERM, cut_c=BORROW,
+                     hatch_c=BORROW, labels=True, water_label="Design flow (tall grass)")
+    ax.plot(o, ex_, color="#191919", lw=1, ls="--", zorder=3, label="Existing")
+    ax.plot(o, de_, color="#191919", lw=1.3, zorder=3, label="Design")
     for x_ in (-sec["T_ft"] / 2, sec["T_ft"] / 2):
         ax.axvline(x_, color=ag.GREEN, lw=0.7, ls=":")
     lo = np.nanmin(np.concatenate([ex_, de_]))
@@ -962,7 +959,8 @@ def write_report(F, D, P, C, path, field_name="", ww=None, ww_params=None):
                 "Cut (-) / fill (+), ft; blue = water at the design storm")
         rows = [[b["id"], ag.WASCOB_TYPES[b["type"]]["label"], f"{b['area_m2'] / ag.M2_PER_AC:.1f}",
                  f"{b['length_ft']:.0f}", f"{b['fill_m3'] * ag.M3_TO_CY:,.0f}",
-                 ag.usd(b["cost"]["earthwork"] + b["cost"].get("cutoff", 0)), ag.usd(b["cost"]["riser"]),
+                 ag.usd(b["cost"]["earthwork"] + b["cost"].get("cutoff", 0) + b["cost"].get("tile_fill", 0)),
+                 ag.usd(b["cost"]["riser"]),
                  f"{b['tile_in']} in x {b['cost']['tile_ft']:,.0f} ft = {ag.usd(b['cost']['tile'])}",
                  ag.usd(b["cost"]["seeding"]), ag.usd(b["cost"]["total"]),
                  "review" if b["flags"] or b.get("overlaps") else "OK"] for b in D]
@@ -971,7 +969,8 @@ def write_report(F, D, P, C, path, field_name="", ww=None, ww_params=None):
                      f"{sum(b['fill_m3'] for b in D) * ag.M3_TO_CY:,.0f}", "", "", "", "", ag.usd(total), ""])
         tax = fig.add_axes([0.05, 0.08, 0.90, 0.34])
         tax.axis("off")
-        ag.table(tax, rows, ["Basin", "Type", "Drains\nac", "Length\nft", "Fill\ncy", "Earthwork\n+ cutoff", "Riser",
+        ag.table(tax, rows, ["Basin", "Type", "Drains\nac", "Length\nft", "Fill\ncy", "Earthwork\n+ cutoff, cover",
+                             "Riser",
                              "Outlet tile", "Seeding", "Est. cost", "Checks"], [0, 1 - min(1, 0.06 * (len(rows) + 1)), 1,
                                                                                min(1, 0.06 * (len(rows) + 1))],
                  [0.11, 0.10, 0.06, 0.07, 0.06, 0.09, 0.07, 0.19, 0.08, 0.09, 0.06], fs=6.6)
@@ -1467,6 +1466,7 @@ app_ui = ui.page_sidebar(
                     num("ww_sec", "Sections every ft", WW0["sec"], 25, 25),
                     num("c_ww", "Shaping $/cy", WW0["earth"], 0.25, 0, tip="Waterway shaping, per cy of cut."),
                     col_widths=(6, 6), gap="0.5rem"),
+                ui.input_switch("ww_on_map", "Show the waterway on the WASCOB map", True),
                 ui.div("Velocity is checked in short grass, depth in tall grass. Manning n comes from the retardance "
                        "class and V x R (USDA Ag. Handbook 667). Seeding uses the Costs panel's $/ac.",
                        class_="hint"),
@@ -1703,6 +1703,7 @@ def server(input, output, session):
     pop_for = reactive.value(None)           # basin whose popup is open
     EH = {"hist": []}                        # undo history for the edge editor
     field_key = reactive.value(0)            # a new map widget per loaded field
+    map_gen = reactive.value(0)              # bumped when a new map widget is up: the layers draw onto it
     hover = reactive.value(None)
     MS = {}                                  # this session's map layers
     counter = {"n": 0}
@@ -2101,6 +2102,8 @@ def server(input, output, session):
               ("Top width", f"{b.get('top_ft', 0):g} ft"),
               ("Cutoff", f"{b.get('cutoff_ft', 0):,.0f} ft = {ag.usd(b['cost'].get('cutoff', 0))}"
                if b.get("cutoff_ft", 0) > 0 and b.get("cost") else "none")]
+        if b.get("tile_fill_cy", 0) > 0.5:
+            kv.append(("Tile cover fill", f"up to {b['tile_fill_ft']:.1f} ft, {b['tile_fill_cy']:,.0f} cy"))
         h = [f'<div class="pop"><h6>{b["id"]} · {ag.WASCOB_TYPES[b["type"]]["label"]}</h6>',
              f'<div class="sub">{"ridge length set by you" if setlen else "ridge length from the design storage"}</div>',
              '<div class="kv">' + "".join(f"<div><span>{k}</span><b>{v}</b></div>" for k, v in kv) + "</div>",
@@ -2272,8 +2275,8 @@ def server(input, output, session):
             m.add(ImageOverlay(url=F["ref_url"], bounds=F["photo_bounds"], name="USGS lidar relief (reference only)"))
         m.add(ImageOverlay(url=F["photo_url"], bounds=F["photo_bounds"], name="Drone photo + relief (used for design)"))
         groups = {}
-        for k, name in (("paths", "Flow paths"), ("passes", "Planter passes"), ("basins", "WASCOBs"),
-                        ("edge", "Field edge")):
+        for k, name in (("paths", "Flow paths"), ("passes", "Planter passes"), ("waterway", "Grassed waterway"),
+                        ("basins", "WASCOBs"), ("edge", "Field edge")):
             groups[k] = LayerGroup(name=name)
             m.add(groups[k])
         m.add(LayersControl(position="topright", collapsed=True))
@@ -2283,9 +2286,11 @@ def server(input, output, session):
         m.fit_bounds(ll_bounds(F, F["field"]))
         MS.clear()
         MS.update(map=m, groups=groups, draw=None)
+        with reactive.isolate():
+            map_gen.set(map_gen.get() + 1)
         return m
 
-    ORDER = ("paths", "passes", "basins", "edge")
+    ORDER = ("paths", "passes", "waterway", "basins", "edge")
 
     def put(key, layers):
         """Replace a layer group and re-add the groups drawn above it (Leaflet stacks by add order)."""
@@ -2298,6 +2303,7 @@ def server(input, output, session):
                 G[k].layers = keep
 
     def map_ready():
+        map_gen.get()
         return map.widget is not None and FIELD.get() is not None and "groups" in MS
 
     # flow paths that can take a basin, the main flow systems and their outlets
@@ -2351,6 +2357,51 @@ def server(input, output, session):
                                   name="First pass", style={"color": "#191919", "weight": 2.2, "opacity": 0.9}))
         put("passes", layers)
 
+    # the grassed waterway from the waterway tab: its top width, centerline, and reaches to review in red
+    @reactive.effect
+    def _layer_waterway():
+        if not map_ready():
+            return
+        F = FIELD.get()
+        s_ = ww() if input.ww_on_map() else None
+        layers = []
+        if s_ is not None and s_["W"]["reaches"]:
+            W = s_["W"]
+            band, cl, bad = [], [], []
+            flagged = [r for r in W["reaches"] if r["flag"]]
+            for L in W["lines"]:
+                xy = np.asarray(L["line"].coords, float)
+                if len(xy) < 2:
+                    continue
+                st = np.asarray(L["st"], float)
+                tw = np.asarray(L["T"], float)
+                if len(st) != len(xy):               # widths are along the stations: put them on the vertices
+                    sv = np.r_[0, np.cumsum(np.hypot(*np.diff(xy, axis=0).T))]
+                    tw = np.interp(sv, st, tw)
+                    st = sv
+                d = np.gradient(xy, axis=0)
+                d /= np.maximum(np.hypot(d[:, 0], d[:, 1]), 1e-9)[:, None]
+                nrm = np.c_[d[:, 1], -d[:, 0]] * (tw / 2)[:, None]
+                poly = Polygon(np.r_[xy + nrm, (xy - nrm)[::-1]]).buffer(0)
+                if not poly.is_empty:
+                    band.append(feat(to_ll(F, poly)))
+                cl.append(feat(to_ll(F, L["line"])))
+                for r in flagged:
+                    if r["seg"] == L["seg"]:
+                        m = (st * FT >= r["sta0"]) & (st * FT <= r["sta1"] + 1e-6)
+                        if m.sum() >= 2:
+                            bad.append(feat(to_ll(F, LineString(xy[m]))))
+            if band:
+                layers.append(GeoJSON(data=fc(band), name="Waterway (top width)",
+                                      style={"color": "#2f9e44", "weight": 1, "opacity": 0.9, "fillColor": "#69db7c",
+                                             "fillOpacity": 0.4}))
+            layers.append(GeoJSON(data=fc(cl), name="Waterway centerline",
+                                  style={"color": "#1f3b2f", "weight": 2, "opacity": 0.95, "dashArray": "8 4"}))
+            if bad:
+                layers.append(GeoJSON(data=fc(bad), name="Waterway: review",
+                                      style={"color": "#d62828", "weight": 4, "opacity": 0.95}))
+        put("waterway", layers)
+
     # field edge (and the photo edge, dotted, once it has been changed)
     @reactive.effect
     def _layer_edge():
@@ -2394,6 +2445,11 @@ def server(input, output, session):
             if data:
                 layers.append(GeoJSON(data=fc(data), name=name, style=st))
         net = D[0].get("net") if D else None
+        if net and net.get("fill_cy", 0) > 0.5:          # fill ridge over tile that is short of cover
+            g_ = mask_geom(F, net["mound"] > 0.01)
+            if g_ is not None:
+                layers.append(GeoJSON(data=fc([feat(g_)]), name="Tile cover fill",
+                                      style={"stroke": False, "fillColor": "#c9a227", "fillOpacity": 0.85}))
         if net:
             tl = []
             for r_ in net["reaches"]:

@@ -226,7 +226,10 @@ TILE_GRADE = 0.005        # Outlet tile grade (ft/ft) assumed when one basin is 
 TILE_N = 0.015            # Manning n of the tile
 TILE_MIN_GRADE = 0.002    # Tile is laid at least this steep (ft/ft) all the way to its outlet
 TILE_MIN_COVER_FT = 2.5   # ...and at least this deep under the finished ground (berms built, borrow dug)
-TILE_MAX_DEPTH_FT = 10.0  # Deeper than this is flagged (trenching gets hard)
+TILE_MAX_DEPTH_FT = 10.0  # ...but never deeper than this below the existing ground (the realistic trenching limit)
+TILE_FILL_TOP_FT = 6.0    # Where the tile can't get its cover at grade, a low ridge of fill goes over it: top width
+TILE_FILL_SIDE = 8.0      # ...and side slopes (H:V, flat enough to farm across)
+TILE_FILL_MAX_FT = 3.0    # More fill than this over the tile is flagged (reroute it, or find a lower outlet)
 TILE_OUTLET_SEARCH_M = 150.0  # Past the field edge, how far down the drainage way to look for the tile outlet
 TILE_OUTLET_DATA_M = 10.0     # The outlet counts as checked when the drone terrain runs this far past the field edge
 TILE_OUTLET_ABOVE_FT = 0.5    # The outlet pipe empties this far above the channel / ditch bottom (free outfall)
@@ -1145,6 +1148,7 @@ def tile_network(T, B):
     has_z = np.isfinite(T["z"]).ravel()
     fieldf = T["field"].ravel()
     cover = TILE_MIN_COVER_FT / M_TO_FT
+    max_d = TILE_MAX_DEPTH_FT / M_TO_FT
     pipe_m = TILE_OUTLET_PIPE_FT / M_TO_FT
     flags = {}
 
@@ -1226,11 +1230,14 @@ def tile_network(T, B):
         n = max(2, int(L / step) + 1)
         t = np.linspace(0, 1, n)[1:]
         d = t * L
-        G = sample(T, g2, D_["x"] + (U["x"] - D_["x"]) * t, D_["y"] + (U["y"] - D_["y"]) * t) - cover
+        px, py = D_["x"] + (U["x"] - D_["x"]) * t, D_["y"] + (U["y"] - D_["y"]) * t
+        G = sample(T, g2, px, py) - cover
+        # lowest invert allowed: TILE_MAX_DEPTH_FT under the existing ground (the trench is dug before the berms)
+        Fl = sample(T, z0, px, py) - max_d
         if D_["kind"] == "outlet":
             G = np.where(d > pipe_m, G, np.inf)
         G[-1] = min(G[-1], U["G"])
-        return {"u": e_u, "d": e_d, "L": L, "dd": d, "G": G, "lim": float(np.min(G - TILE_MIN_GRADE * d))}
+        return {"u": e_u, "d": e_d, "L": L, "dd": d, "G": G, "F": Fl, "lim": float(np.min(G - TILE_MIN_GRADE * d))}
 
     def caps(E):
         ups = {}
@@ -1278,7 +1285,6 @@ def tile_network(T, B):
     o_inv = max(min(o_nat, cap[0]), lo)
     outlet["inv"] = o_inv
     o_drop = o_nat - o_inv
-    short = {}
     ups = {}
     for e in edges:
         ups.setdefault(e["d"], []).append(e)
@@ -1288,23 +1294,19 @@ def tile_network(T, B):
         nd = stack.pop()
         i_d = nodes[nd]["inv"]
         for e in ups.get(nd, []):
+            # as steep as full cover allows (the shallowest trench), up to the cap the runs above need...
             smax = float(np.min((e["G"] - i_d) / e["dd"]))
             inv_u = min(cap[e["u"]], i_d + smax * e["L"])
-            if inv_u < i_d + TILE_MIN_GRADE * e["L"] - 1e-6:     # only when the outlet can't go low enough
-                inv_u = i_d + TILE_MIN_GRADE * e["L"]
-                short["_any"] = max(short.get("_any", 0.0), o_inv - cap[0])
+            # ...but at least TILE_MIN_GRADE, and never deeper than TILE_MAX_DEPTH_FT anywhere along the run. Those
+            # two always win: where they leave the tile short of cover, fill goes over it (below).
+            smin = max(TILE_MIN_GRADE, float(np.max((e["F"] - i_d) / e["dd"])))
+            inv_u = max(inv_u, i_d + smin * e["L"])
             nodes[e["u"]]["inv"] = inv_u
             stack.append(e["u"])
     for k_, e in enumerate(edges):
         e["slope"] = (nodes[e["u"]]["inv"] - nodes[e["d"]]["inv"]) / max(e["L"], 1e-9)
         nodes[e["u"]]["down"] = k_
     nodes[0]["down"] = None
-    if short.get("_any", 0) > 0.01:
-        msg = (f"tile: too flat to lay all the tile at {TILE_MIN_GRADE * 100:g}% with {TILE_MIN_COVER_FT:g} ft of "
-               f"cover even with the outlet {TILE_OUTLET_MAX_DROP_FT:g} ft down: short of cover by up to "
-               f"{short['_any'] * M_TO_FT:.1f} ft (raise the ground over it, or find a lower outlet)")
-        for q in risers:
-            flags.setdefault(q["id"], []).append(msg)
     outlet["drop_ft"] = o_drop * M_TO_FT
 
     # flows, and each edge's riser list
@@ -1329,7 +1331,11 @@ def tile_network(T, B):
         # the trench is dug from the existing ground before the berms go on top (they only add cover)
         g0 = sample(T, T["_z0full"], U["x"] + (D_["x"] - U["x"]) * s, U["y"] + (D_["y"] - U["y"]) * s)
         dist_out = (1 - s) * L if D_["kind"] == "outlet" else np.full(n, np.inf)
-        cov = (g - iv)[dist_out > pipe_m] if (dist_out > pipe_m).any() else g[:1] - iv[:1]
+        need = dist_out > pipe_m
+        # fill over the tile wherever it is short of cover (none over the rigid outlet pipe)
+        fill = np.where(need, np.maximum(cover - (g - iv), 0.0), 0.0)
+        fill[fill < 0.02] = 0.0
+        cov = (g + fill - iv)[need] if need.any() else g[:1] - iv[:1]
         qq = e["q"]
         d_in = (qq * TILE_N / (0.463 * math.sqrt(e["slope"]))) ** 0.375 * 12 if qq > 0 else 4
         reaches.append({"u": e["u"], "d": e["d"], "xy": [(U["x"], U["y"]), (D_["x"], D_["y"])],
@@ -1338,6 +1344,9 @@ def tile_network(T, B):
                         "inv1": D_["inv"], "depth_max_ft": float(np.nanmax(np.fmax(g0, g) - iv)) * M_TO_FT,
                         "trench_max_ft": float(np.nanmax(g0 - iv)) * M_TO_FT,
                         "cover_min_ft": float(np.min(cov)) * M_TO_FT,
+                        "cover_bare_ft": float(np.min((g - iv)[need])) * M_TO_FT if need.any() else None,
+                        "fill_s": s * L, "fill_h": fill, "fill_max_ft": float(fill.max()) * M_TO_FT,
+                        "fill_len_ft": float((fill > 0).sum()) * L / max(n - 1, 1) * M_TO_FT,
                         "from": U["id"] if U["kind"] == "riser" else "junction",
                         "to": D_["id"] if D_["kind"] != "junction" else "junction",
                         "outside": D_["kind"] == "outlet"})
@@ -1350,9 +1359,45 @@ def tile_network(T, B):
         a_ft2 = math.pi * (r_["size_in"] / 12) ** 2 / 4
         r_["v_fps"] = r_["q_cfs"] / a_ft2
         r_["label"] = f"{r_['size_in']} in @ {r_['grade_min'] * 100:.2f}%"
-        if r_["trench_max_ft"] > TILE_MAX_DEPTH_FT:         # on the basin whose own run it is
+        if r_["trench_max_ft"] > TILE_MAX_DEPTH_FT + 0.05:  # on the basin whose own run it is
             flags.setdefault(r_["from"], []).append(f"tile: trench up to {r_['trench_max_ft']:.0f} ft deep (from "
                                                     "the existing ground)")
+
+    # cover fill: a low, farmable ridge over the tile where it can't get TILE_MIN_COVER_FT at grade within
+    # TILE_MAX_DEPTH_FT (flat ground, or a run that has to stay shallow to get over higher ground below it).
+    # Top TILE_FILL_TOP_FT wide over the tile, sides at TILE_FILL_SIDE:1. It is built into the finished ground.
+    H, Wd = T["shape"]
+    mound = np.zeros((H, Wd))
+    half, side = TILE_FILL_TOP_FT / 2 / M_TO_FT, TILE_FILL_SIDE
+    for r_ in reaches:
+        r_["fill_cy"] = 0.0
+        if r_["fill_max_ft"] <= 0:
+            continue
+        (xu, yu), (xd, yd) = r_["xy"]
+        reach_m = half + side * r_["fill_max_ft"] / M_TO_FT + cell
+        c0_ = max(int((min(xu, xd) - reach_m - T["x0"]) / cell), 0)
+        c1_ = min(int((max(xu, xd) + reach_m - T["x0"]) / cell) + 1, Wd)
+        q0_ = max(int((T["y1"] - max(yu, yd) - reach_m) / cell), 0)
+        q1_ = min(int((T["y1"] - min(yu, yd) + reach_m) / cell) + 1, H)
+        if c1_ <= c0_ or q1_ <= q0_:
+            continue
+        X_, Y_ = np.meshgrid(T["x0"] + (np.arange(c0_, c1_) + 0.5) * cell,
+                             T["y1"] - (np.arange(q0_, q1_) + 0.5) * cell)
+        L = max(r_["len_m"], 1e-9)
+        ux_, uy_ = (xd - xu) / L, (yd - yu) / L
+        sp = np.clip((X_ - xu) * ux_ + (Y_ - yu) * uy_, 0, L)
+        dist = np.hypot(X_ - (xu + sp * ux_), Y_ - (yu + sp * uy_))
+        h = np.interp(sp, r_["fill_s"], r_["fill_h"])
+        m_ = np.where(h > 0, np.maximum(h - np.maximum(dist - half, 0) / side, 0), 0)
+        r_["fill_cy"] = float(m_.sum()) * cell * cell * M3_TO_CY
+        mound[q0_:q1_, c0_:c1_] = np.maximum(mound[q0_:q1_, c0_:c1_], m_)
+    g2 = g2 + mound
+    for r_ in reaches:
+        if r_["fill_max_ft"] > TILE_FILL_MAX_FT:
+            flags.setdefault(r_["from"], []).append(
+                f"tile: needs {r_['fill_max_ft']:.1f} ft of fill over it to keep {TILE_MIN_COVER_FT:g} ft of cover "
+                f"(staying within {TILE_MAX_DEPTH_FT:g} ft deep at {TILE_MIN_GRADE * 100:g}% or steeper): reroute "
+                "it, or find a lower outlet")
     reaches.sort(key=lambda r_: -r_["inv0"])
     for r in risers:
         r["inv"] = float(nodes[r["node"]]["inv"])
@@ -1371,7 +1416,8 @@ def tile_network(T, B):
     if msg:                                    # on the basin(s) whose tile runs to the outlet
         for bid in {r_["from"] for r_ in reaches if nodes[r_["d"]]["kind"] == "outlet"} or ids:
             flags.setdefault(bid, []).append(msg)
-    return {"reaches": reaches, "risers": risers, "outlets": [outlet], "nodes": nodes, "g2": g2, "flags": flags}
+    return {"reaches": reaches, "risers": risers, "outlets": [outlet], "nodes": nodes, "g2": g2, "flags": flags,
+            "mound": mound, "fill_cy": sum(r_["fill_cy"] for r_ in reaches)}
 
 
 def reach_samples(T, net, r, step=None):
@@ -1399,7 +1445,9 @@ def write_tile_csv(path, nets, T, crs=None):
                 f.write(f"{sid},tile {k + 1},{r['from']},{r['to']},{r['size_in']},{r['len_ft']:.0f},"
                         f"{r['grade_min'] * 100:.2f},{r['inv0'] * M_TO_FT:.2f},{r['inv1'] * M_TO_FT:.2f},"
                         f"{r['depth_max_ft']:.1f},{r['cover_min_ft']:.1f},{r['q_cfs']:.2f},{r['v_fps']:.2f},"
-                        f"{xu:.2f},{yu:.2f},{xd:.2f},{yd:.2f},,,\"carries {' + '.join(r['basins'])}\"\n")
+                        f"{xu:.2f},{yu:.2f},{xd:.2f},{yd:.2f},,,\"carries {' + '.join(r['basins'])}"
+                        + (f"; cover fill up to {r['fill_max_ft']:.1f} ft over {r['fill_len_ft']:.0f} ft "
+                           f"({r['fill_cy']:.0f} cy)" if r.get("fill_max_ft", 0) > 0 else "") + "\"\n")
             for o in net["outlets"]:
                 f.write(f"{sid},outlet,,,{o['size_in']},{TILE_OUTLET_PIPE_FT:g},,,{o['inv'] * M_TO_FT:.2f},,,,,,,"
                         f"{o['x']:.2f},{o['y']:.2f},{o['ground'] * M_TO_FT:.2f},,\"rigid outlet pipe with animal guard, "
@@ -1437,11 +1485,16 @@ def add_costs(T, B):
         if own:
             b["tile_in"] = own[0]["size_in"]
         b["flags"] = [f for f in b["flags"] if not f.startswith(("tile:", "tile outlet:"))] + net["flags"].get(bid, [])
+        fill_cy = sum(r["fill_cy"] for r in own)
         k = {"earthwork": b["fill_m3"] * M3_TO_CY * COST_EARTH_USD_CY, "riser": COST_RISER_USD, "tile": tile_usd,
              "cutoff": b.get("cutoff_cy", 0.0) * COST_CUTOFF_USD_CY,
+             "tile_fill": fill_cy * COST_EARTH_USD_CY,
              "seeding": b.get("grass_ac", 0.0) * COST_SEED_USD_AC}
         k["total"] = sum(k.values())
         k["tile_ft"] = sum(r["len_ft"] for r in own)
+        k["tile_fill_cy"] = fill_cy
+        b["tile_fill_cy"] = fill_cy
+        b["tile_fill_ft"] = max((r["fill_max_ft"] for r in own), default=0.0)
         b["cost"] = k
     return sum(b["cost"]["total"] for b in B)
 
@@ -3160,13 +3213,20 @@ def tile_route(net, riser_id):
     return out_
 
 
+def fill_txt(r_):
+    """Cover fill over a tile run for tables: max height (ft) / volume (cy), or '-' when it needs none."""
+    return f"{r_['fill_max_ft']:.1f} / {r_['fill_cy']:,.0f}" if r_.get("fill_max_ft", 0) > 0 else "-"
+
+
 def tile_page(pdf, T, net, title, B=None):
     """Tile profiles from risers to the outlet (finished ground, tile invert, sizes and grades) and a table of
     every straight run: what a contractor needs to lay it to grade."""
     o = net["outlets"][0]
     fig = page(title, f"Straight runs, each at one even grade, falling from the risers to the outlet: at least "
                       f"{TILE_MIN_GRADE * 100:g}% fall and {TILE_MIN_COVER_FT:g} ft of cover under the finished ground "
-                      f"(berms built, borrow dug). Each run is sized for the full-head flow of every riser above it "
+                      f"(berms built, borrow dug), trenched no deeper than {TILE_MAX_DEPTH_FT:g} ft. Where that leaves "
+                      f"the tile short of cover, a low ridge of fill ({TILE_FILL_TOP_FT:g} ft top, "
+                      f"{TILE_FILL_SIDE:g}:1 sides) is built over it. Each run is sized for the full-head flow of every riser above it "
                       f"(flowing full, n = {TILE_N:g}) and never gets smaller downstream. Stable outlet: the last "
                       f"{TILE_OUTLET_PIPE_FT:g} ft is rigid pipe with an animal guard, emptying "
                       f"{TILE_OUTLET_ABOVE_FT:g} ft above the channel bottom onto riprap. Elevations: survey datum (ft).")
@@ -3219,16 +3279,20 @@ def tile_page(pdf, T, net, title, B=None):
             ax.spines[sp].set_visible(False)
     rows_ = [[f"{i + 1}", r_["from"], r_["to"], " + ".join(r_["basins"]), f"{r_['size_in']}", f"{r_['len_ft']:,.0f}",
               f"{r_['grade_min'] * 100:.2f}", f"{r_['inv0'] * M_TO_FT:.2f}", f"{r_['inv1'] * M_TO_FT:.2f}",
-              f"{r_['depth_max_ft']:.1f}", f"{r_['cover_min_ft']:.1f}", f"{r_['q_cfs']:.2f}", f"{r_['v_fps']:.1f}"]
+              f"{r_['depth_max_ft']:.1f}", f"{r_['cover_min_ft']:.1f}", fill_txt(r_), f"{r_['q_cfs']:.2f}",
+              f"{r_['v_fps']:.1f}"]
              for i, r_ in enumerate(net["reaches"])]
     rows_.append(["Outlet", "", "", "", f"{o['size_in']}", f"{TILE_OUTLET_PIPE_FT:g} rigid", "", "",
-                  f"{o['inv'] * M_TO_FT:.2f}", "", "", "", "ok" if o["stable"] and o.get("drop_ft", 0) < 0.05 else "check"])
+                  f"{o['inv'] * M_TO_FT:.2f}", "", "", "", "",
+                  "ok" if o["stable"] and o.get("drop_ft", 0) < 0.05 else "check"])
     tax = fig.add_axes([0.04, 0.06, 0.92, 0.30])
     tax.axis("off")
     hh = min(1.0, 0.075 * (len(rows_) + 1))
     table(tax, rows_, ["#", "From", "To", "Carries", "Size\nin", "Length\nft", "Grade\n%", "Invert\nupper ft",
-                       "Invert\nlower ft", "Max\ndepth ft", "Min\ncover ft", "Flow\ncfs", "Velocity\nft/s"],
-          [0, 1 - hh, 1, hh], [0.05, 0.07, 0.07, 0.19, 0.05, 0.08, 0.06, 0.08, 0.08, 0.07, 0.07, 0.06, 0.07], fs=6.2)
+                       "Invert\nlower ft", "Max\ndepth ft", "Min\ncover ft", "Cover fill\nft / cy", "Flow\ncfs",
+                       "Velocity\nft/s"],
+          [0, 1 - hh, 1, hh], [0.04, 0.06, 0.06, 0.15, 0.05, 0.07, 0.06, 0.08, 0.08, 0.07, 0.07, 0.09, 0.06, 0.06],
+          fs=6.0)
     fl = sorted({f for fs_ in net["flags"].values() for f in fs_})
     if fl:
         fig.text(0.05, 0.05, "\n".join(textwrap.fill("Check: " + f_.replace("tile outlet: ", "outlet: ")
@@ -3275,12 +3339,14 @@ def profile_samples(T, net, B, runs, step=None):
         ri = np.clip(np.floor((T["y1"] - ys) / T["cell"]).astype(int), 0, fp.shape[0] - 1)
         ci = np.clip(np.floor((xs - T["x0"]) / T["cell"]).astype(int), 0, fp.shape[1] - 1)
         z0 = sample(T, T["_z0full"], xs, ys)
+        mo = sample(T, net["mound"], xs, ys) if "mound" in net else np.zeros(len(st))
         for j in range(len(st)):
-            rows.append((S0 + st[j], xs[j], ys[j], z0[j], g[j], wl[ri[j], ci[j]], iv[j], fp[ri[j], ci[j]], run))
+            rows.append((S0 + st[j], xs[j], ys[j], z0[j], g[j], wl[ri[j], ci[j]], iv[j], fp[ri[j], ci[j]], run, mo[j]))
         S0 += run["len_m"]
     a = lambda i: np.array([r_[i] for r_ in rows], float)  # noqa: E731
     return {"s": a(0) * M_TO_FT, "x": a(1), "y": a(2), "z0": a(3) * M_TO_FT, "g": a(4) * M_TO_FT,
-            "wl": a(5) * M_TO_FT, "inv": a(6) * M_TO_FT, "fp": a(7).astype(int), "run": [r_[8] for r_ in rows]}
+            "wl": a(5) * M_TO_FT, "inv": a(6) * M_TO_FT, "fp": a(7).astype(int), "run": [r_[8] for r_ in rows],
+            "fill": np.maximum(a(9), 0) * M_TO_FT}
 
 
 def sta(ft):
@@ -3307,7 +3373,11 @@ def system_profile_pages(pdf, T, B, net, title):
                    "scale exaggerated.")
         ax = fig.add_axes([0.08, 0.53, 0.86, 0.33])
         s, z0, g, inv, wl = P["s"], P["z0"], P["g"], P["inv"], P["wl"]
-        ax.fill_between(s, z0, g, where=g > z0 + 0.03, color="#8b5a2b", alpha=0.85, lw=0, label="Berm (fill)")
+        gb = g - P["fill"]                             # finished ground without the cover fill over the tile
+        ax.fill_between(s, z0, gb, where=gb > z0 + 0.03, color="#8b5a2b", alpha=0.85, lw=0, label="Berm (fill)")
+        if (P["fill"] > 0.03).any():
+            ax.fill_between(s, gb, g, where=P["fill"] > 0.03, color="#c9a227", alpha=0.85, lw=0,
+                            label="Cover fill over tile")
         ax.fill_between(s, g, z0, where=g < z0 - 0.03, color="#f2a65a", alpha=0.75, lw=0, label="Borrow (cut)")
         wet = np.isfinite(wl) & (wl > g)
         ax.fill_between(s, g, np.where(wet, wl, g), where=wet, color="#2a7bd6", alpha=0.55, lw=0,
@@ -3368,7 +3438,10 @@ def system_profile_pages(pdf, T, B, net, title):
         ax2.axhline(TILE_MIN_COVER_FT, color="#c0392b", lw=0.8, ls="--")
         ax2.text(Ltot * 1.01, TILE_MIN_COVER_FT, f" min cover {TILE_MIN_COVER_FT:g}", fontsize=5.5,
                  color="#c0392b", va="center")
-        ax2.set_ylim(max(TILE_MAX_DEPTH_FT, np.nanmax(dep) + 0.5), 0)
+        ax2.axhline(TILE_MAX_DEPTH_FT, color="#7a7a7a", lw=0.8, ls=":")
+        ax2.text(Ltot * 1.01, TILE_MAX_DEPTH_FT, f" max trench {TILE_MAX_DEPTH_FT:g}", fontsize=5.5,
+                 color="#555555", va="center")
+        ax2.set_ylim(max(TILE_MAX_DEPTH_FT + 0.5, np.nanmax(dep) + 0.5), 0)
         ax2.set_ylabel("Depth, ft", fontsize=6.5)
         ax2.set_xticks(tk)
         ax2.set_xticklabels([sta(t) for t in tk], fontsize=6)
@@ -3490,7 +3563,13 @@ def specs_page(pdf, B, net, title):
         f"Riser and outlet tile: riser at the basin's low spot by the berm with a {RISER_HEIGHT_FT:g} ft standpipe and "
         "the orifice in the table, on firm bedding. Lay the tile in straight runs to the riser of the basin below "
         f"and on to the outlet at the grades and inverts on the tile page, at least {TILE_MIN_COVER_FT:g} ft "
-        "under the finished ground, with laser grade control and compacted backfill around the pipe.",
+        f"under the finished ground and no deeper than {TILE_MAX_DEPTH_FT:g} ft below the existing ground, with laser "
+        "grade control and compacted backfill around the pipe."
+        + (f" Cover fill: where the tile page shows it, build a low ridge of compacted fill over the tile "
+           f"({TILE_FILL_TOP_FT:g} ft top, {TILE_FILL_SIDE:g}:1 sides) to give it {TILE_MIN_COVER_FT:g} ft of cover "
+           f"({net['fill_cy']:,.0f} cy in all), borrowed from a shallow, smooth strip beside the line (no haul-in), "
+           "and keep it in place: it protects the tile and the riser connection from equipment and frost."
+           if net and net.get("fill_cy", 0) > 0.5 else ""),
         (f"Outlet: last {TILE_OUTLET_PIPE_FT:g} ft rigid pipe with an animal guard, invert "
          f"{o['inv'] * M_TO_FT:.2f} ft, {TILE_OUTLET_ABOVE_FT:g} ft above the channel bottom, onto riprap; the "
          "outlet must be stable (638)." if o else "Outlet: stable, with a rigid outlet pipe, animal guard and riprap."),
@@ -4029,7 +4108,10 @@ def wascob_plan_page(pdf, T, s, wascob_dz, CTX):
            "shrink, so the earthwork balances with no haul-in. Elevations are in the survey's datum (feet).",
            f"Est. cost (installed, edit the COST_ settings to local prices): fill {usd(COST_EARTH_USD_CY)}/cy, riser "
            f"{usd(COST_RISER_USD)} each, outlet tile sized for the flow it carries and laid to grade to the outlet (shared tile split by flow), seeding "
-           f"{usd(COST_SEED_USD_AC)}/ac, foundation cutoff {usd(COST_CUTOFF_USD_CY)}/cy; + {usd(COST_MOBILIZATION_USD)} mobilization = {usd(s['cost_b'] or 0)} for "
+           f"{usd(COST_SEED_USD_AC)}/ac, foundation cutoff {usd(COST_CUTOFF_USD_CY)}/cy"
+           + (f", cover fill over shallow tile {sum(b_.get('tile_fill_cy', 0) for b_ in B):,.0f} cy at the fill price"
+              if sum(b_.get("tile_fill_cy", 0) for b_ in B) > 0.5 else "")
+           + f"; + {usd(COST_MOBILIZATION_USD)} mobilization = {usd(s['cost_b'] or 0)} for "
            f"system {s['id']}" + (f" (grassed waterway instead: {usd(s['cost_w'])})." if s.get("cost_w") else ".")]
     cut_ = [f"{b_['id']} {b_['cutoff_ft']:.0f} ft" for b_ in B if b_.get("cutoff_ft", 0) > 0]
     txt.append("Top widths (638 Table 1): " + ", ".join(f"{b_['id']} {b_.get('top_ft', 0):g} ft" for b_ in B) + ". "
@@ -4105,6 +4187,23 @@ def ww_shape_text():
     return (f"Trapezoidal ({WW_SIDE_SLOPE:g}:1 side slopes)" if WW_SHAPE == "trapezoid" else "Parabolic")
 
 
+def draw_cut_fill(ax, x, ex, de, wl=None, wet=None, fill_c="#b08850", cut_c="#f18a59", hatch_c="#e8743b",
+                  labels=False, water_label="Water, 10-yr storm"):
+    """Cut / fill / water in a section or profile, the scheme of the basin sections: solid colors (no see-through
+    overlap, which blends into purple), water solid light blue, and cut under the water hatched over it."""
+    if wl is not None:
+        wet = (de < wl) if wet is None else (wet & (de < wl))
+        ax.fill_between(x, de, wl, where=wet, color=WATER_LIGHT, lw=0, zorder=1,
+                        label=water_label if labels else None)
+    else:
+        wet = np.zeros(len(x), bool)
+    ax.fill_between(x, ex, de, where=de > ex, color=fill_c, lw=0, zorder=2, label="Fill" if labels else None)
+    ax.fill_between(x, de, ex, where=(de < ex) & ~wet, color=cut_c, lw=0, zorder=2, label="Cut" if labels else None)
+    if wet.any():
+        ax.fill_between(x, de, ex, where=(de < ex) & wet, facecolor="none", edgecolor=hatch_c, hatch="////", lw=0,
+                        zorder=2, label="Cut under water" if labels else None)
+
+
 def waterway_sections(T, s):
     """Cross sections across each waterway line every WW_SECTION_EVERY_FT (offsets: left of the flow is -)."""
     W = s["W"]
@@ -4127,7 +4226,12 @@ def waterway_sections(T, s):
             half = Tm / 2 + WW_TIE_M + W["spread"]["width_ft"] / M_TO_FT + 4
             o = np.linspace(-half, half, 241)
             xs, ys = pc.x + o * nx_, pc.y + o * ny_
+            sft = sm * M_TO_FT
+            r_ = next((q for q in W["reaches"] if q.get("seg") == L.get("seg") and q["sta0"] <= sft <= q["sta1"] + 1e-6),
+                      None)
+            bot = float(np.interp(sm, st, L["bot"])) * M_TO_FT
             secs.append({"line": li, "sta_ft": sm * M_TO_FT, "off_ft": o * M_TO_FT,
+                         "wl_ft": bot + r_["Dc"] if r_ is not None else None,
                          "ex_ft": sample(T, zfull, xs, ys) * M_TO_FT, "de_ft": sample(T, zdes, xs, ys) * M_TO_FT,
                          "T_ft": Tm * M_TO_FT, "D_ft": float(np.interp(sm, st, L["D"])) * M_TO_FT,
                          "B_ft": float(np.interp(sm, st, L["B"])) * M_TO_FT if "B" in L else 0.0,
@@ -4143,16 +4247,19 @@ def waterway_sections_page(pdf, T, s):
         chunk = secs[p0:p0 + per]
         fig = page(f"System {s['id']}: Grassed Waterway Cross Sections" + (f" ({p0 // per + 1})" if len(secs) > per else ""),
                    f"Looking downstream, every {WW_SECTION_EVERY_FT:g} ft. Dashed = existing ground, black = design; "
-                   "brown = fill, orange = cut. The thin layer beside the channel is where the extra cut is spread "
+                   "brown = fill, orange = cut, blue = the design flow (tall grass), hatched = cut under that water. "
+                   "The thin layer beside the channel is where the extra cut is spread "
                    "(or fill borrowed) so the earthwork balances. waterway_sections.csv has every point for staking.")
         for k, sec in enumerate(chunk):
             r_, c_ = divmod(k, 2)
             ax = fig.add_axes([0.08 + c_ * 0.47, 0.725 - r_ * 0.21, 0.40, 0.145])
             o, ex_, de_ = sec["off_ft"], sec["ex_ft"], sec["de_ft"]
-            ax.fill_between(o, ex_, de_, where=de_ > ex_, color="#b08850", alpha=0.85, lw=0)
-            ax.fill_between(o, de_, ex_, where=de_ < ex_, color="#f18a59", alpha=0.7, lw=0)
-            ax.plot(o, ex_, color="#666666", lw=0.8, ls="--")
-            ax.plot(o, de_, color="#191919", lw=1.1)
+            draw_cut_fill(ax, o, ex_, de_, sec.get("wl_ft"), np.abs(o) <= sec["T_ft"] / 2, labels=k == 0,
+                          water_label="Design flow (tall grass)")
+            ax.plot(o, ex_, color="#666666", lw=0.8, ls="--", zorder=3, label="Existing" if k == 0 else None)
+            ax.plot(o, de_, color="#191919", lw=1.1, zorder=3, label="Design" if k == 0 else None)
+            if k == 0:
+                ax.legend(fontsize=5.5, frameon=False, loc="lower left", bbox_to_anchor=(0.0, 1.12), ncol=6)
             ax.axvline(-sec["T_ft"] / 2, color=GREEN, lw=0.6, ls=":")
             ax.axvline(sec["T_ft"] / 2, color=GREEN, lw=0.6, ls=":")
             cut_a = float(np.trapezoid(np.clip(ex_ - de_, 0, None), o)) if hasattr(np, "trapezoid") else float(np.trapz(np.clip(ex_ - de_, 0, None), o))
