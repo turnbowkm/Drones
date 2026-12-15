@@ -396,24 +396,42 @@ def ww_line_name(i):
     return "Main" if i == 0 else f"Branch {i}"
 
 
-def write_ww_report(F, s, path, field_name=""):
-    """PDF of one waterway: plan, profile and reach table, then the cross sections (the field report's pages)."""
-    from matplotlib.backends.backend_pdf import PdfPages
+def report_ctx(F):
     T = F["T"]
     fb = F["field"].bounds
     pad = 0.04 * max(fb[2] - fb[0], fb[3] - fb[1])
-    CTX = {"rgb": F["rgb"], "rgb_ext": ag.grid_ext(T), "field": F["field"],
-           "ext": [fb[0] - pad, fb[2] + pad, fb[1] - pad, fb[3] + pad]}
+    return {"rgb": F["rgb"], "rgb_ext": ag.grid_ext(T), "field": F["field"],
+            "ext": [fb[0] - pad, fb[2] + pad, fb[1] - pad, fb[3] + pad]}
+
+
+def ww_pages(pdf, F, s, field_name="", note=None):
+    """The waterway pages: plan, main profile and reach table, cross sections, then each branch's profile."""
+    T = F["T"]
+    s = dict(s, note=note or "Laid out in the WASCOB Designer: "
+             + ", ".join(ww_line_name(L["seg"]) for L in s["W"]["lines"]) + f" of flow system {s['id']}.")
+    ag.waterway_page(pdf, T, s, report_ctx(F))
+    ag.waterway_sections_page(pdf, T, s)
+    for L in s["W"]["lines"][1:]:                       # profiles of the branches (the first page has the main)
+        fig = ag.page(f"System {s['id']}: Grassed Waterway Profile, {ww_line_name(L['seg'])}",
+                      (field_name + ". ") if field_name else "")
+        ax = fig.add_axes([0.10, 0.62, 0.84, 0.25])
+        ww_profile_axes(ax, L)
+        pdf.savefig(fig, dpi=200)
+        plt.close(fig)
+
+
+def ww_shares_basins(F, s, D):
+    """True when WASCOBs in D sit on the waterway's flow lines (then they are alternatives, not both built)."""
+    sysd = next(q for q in F["systems"] if q["id"] == s["id"])
+    cells = {c for L in s["W"]["lines"] for c in sysd["segs"][L["seg"]]}
+    return any(int(b["cell"]) in cells for b in D)
+
+
+def write_ww_report(F, s, path, field_name=""):
+    """PDF of one waterway: plan, profile and reach table, then the cross sections (the field report's pages)."""
+    from matplotlib.backends.backend_pdf import PdfPages
     with PdfPages(path) as pdf:
-        ag.waterway_page(pdf, T, s, CTX)
-        ag.waterway_sections_page(pdf, T, s)
-        for L in s["W"]["lines"][1:]:                       # profiles of the branches (the first page has the main)
-            fig = ag.page(f"System {s['id']}: Grassed Waterway Profile, {ww_line_name(L['seg'])}",
-                          (field_name + ". ") if field_name else "")
-            ax = fig.add_axes([0.10, 0.62, 0.84, 0.25])
-            ww_profile_axes(ax, L)
-            pdf.savefig(fig, dpi=200)
-            plt.close(fig)
+        ww_pages(pdf, F, s, field_name)
 
 
 def ww_profile_axes(ax, L, ink="#191919"):
@@ -868,9 +886,20 @@ def basin_rows(designs):
 # ==========================================
 # PDF REPORT (the report script's own pages, for the layout drawn here)
 # ==========================================
-def write_report(F, D, P, C, path, field_name=""):
+def write_report(F, D, P, C, path, field_name="", ww=None, ww_params=None):
     """A PDF of this layout: summary and costs, the basins in 3D, then plan, sections and quantities (4 basins a
-    page), drawn with the same pages as the field report."""
+    page), drawn with the same pages as the field report. Then the grassed waterway (ww), if one is designed."""
+    has_ww = ww is not None and bool(ww["W"]["reaches"])
+    if not D:
+        from matplotlib.backends.backend_pdf import PdfPages
+        apply_params(P)
+        apply_costs(C)
+        if ww_params:
+            apply_ww(ww_params)
+        with PdfPages(path) as pdf:
+            if has_ww:
+                ww_pages(pdf, F, ww, field_name)
+        return path
     from matplotlib.backends.backend_pdf import PdfPages
     T = F["T"]
     apply_params(P)
@@ -902,9 +931,14 @@ def write_report(F, D, P, C, path, field_name=""):
                 "win": window(B)}
 
     with PdfPages(path) as pdf:
+        alt = has_ww and ww_shares_basins(F, ww, D)
+        ww_txt = ("" if not has_ww else
+                  f" Grassed waterway on system {ww['id']} ({ww['W']['length_ft']:,.0f} ft, {ag.usd(ww['cost_w'])}): "
+                  + ("an alternative to these basins on the same flow path, " if alt else "")
+                  + "pages after the basins.")
         fig = ag.page("WASCOB Layout" + (f": {field_name}" if field_name else ""),
                       f"{len(D)} basins drawn in the WASCOB Designer, {time.strftime('%B %d, %Y')}. Terrain: "
-                      f"{T.get('src', 'drone')}.")
+                      f"{T.get('src', 'drone')}." + ww_txt)
         ax = ag.mapax(fig, [0.06, 0.50, 0.88, 0.40], CTX, alpha=0.75)
         lim = max(1.0, float(np.nanpercentile(np.abs(dz[dz != 0]), 98)) * ag.M_TO_FT) if (dz != 0).any() else 1
         ax.imshow(np.where(dz != 0, dz * ag.M_TO_FT, np.nan), extent=ag.grid_ext(T), origin="upper",
@@ -958,6 +992,12 @@ def write_report(F, D, P, C, path, field_name=""):
             ag.tile_page(pdf, T, D[0]["net"], "Risers and Outlet Tile")
         ag.system_profile_pages(pdf, T, D, D[0].get("net"), "System")
         ag.specs_page(pdf, D, D[0].get("net"), "Construction Specifications and O&M")
+        if has_ww:
+            if ww_params:
+                apply_ww(ww_params)
+            ww_pages(pdf, F, ww, field_name, note=(
+                f"An alternative to the WASCOBs on this flow path: build one or the other. Waterway "
+                f"{ag.usd(ww['cost_w'])}, WASCOB layout {ag.usd(total)}." if alt else None))
     return path
 
 
@@ -2831,13 +2871,15 @@ def server(input, output, session):
     def dl_pdf():
         F = FIELD.get()
         D = designs()
-        if F is None or not D:
-            ui.notification_show("Place some basins first.", type="warning")
+        W_ = ww()
+        if F is None or (not D and (W_ is None or not W_["W"]["reaches"])):
+            ui.notification_show("Place some basins or design a waterway first.", type="warning")
             return
         path = os.path.join(F["out_dir"], "wascob_app_report.pdf")
         with ui.Progress() as pg:
             pg.set(0.3, message="Drawing the report pages...")
-            write_report(F, D, params(), cost_params(), path, field_name=input.prefix() or "")
+            write_report(F, D, params(), cost_params(), path, field_name=input.prefix() or "", ww=W_,
+                         ww_params=ww_params())
         with open(path, "rb") as fh:
             yield fh.read()
 
