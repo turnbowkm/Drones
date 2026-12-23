@@ -571,7 +571,7 @@ them before building or applying for cost share, and call 811 before digging.
 | `roofdetector.py` | Finds roof faces from a LAZ file using slope and aspect. Run it from the QGIS Script Editor. |
 | `roof_face_detection_marimo.py` | The same roof-face detection as a standalone [marimo](https://marimo.io) notebook (no QGIS): `marimo edit roof_face_detection_marimo.py` |
 | `dji_mission_planner_app.R` | R/Shiny version of the waypoint planner |
-| `deer_tpi_analysis.R` | Topographic Position Index (TPI) terrain analysis for deer hunting (separate from the roof pipeline) |
+| `deer_tpi_analysis.R` | Topographic Position Index (TPI) terrain analysis for deer hunting (separate from the roof pipeline). Run `Rscript deer_tpi_analysis.R <lat> <lon> [radius_miles]` to download USGS elevation, or set `DEM_FILE` |
 
 ## Troubleshooting
 

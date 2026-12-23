@@ -9,11 +9,104 @@ library(leafem)
 library(dplyr)
 
 # =============================================================================
-# 1. LOAD LOCAL DEM & PROJECT
+# SETTINGS: WHERE TO ANALYSE
 # =============================================================================
-cat("Loading local DEM...\n")
-dem <- rast("C:/Users/kevin.turnbow/GIS/pitts.tif")
-dem_utm <- project(dem, "EPSG:32616")
+# Fill in LAT / LON (decimal degrees, US only) to download the elevation from
+# USGS, or leave them NA to use DEM_FILE. From a terminal you can instead run:
+#   Rscript deer_tpi_analysis.R <lat> <lon> [radius_miles]
+LAT          <- NA      # e.g.  38.1234
+LON          <- NA      # e.g. -88.1234   (negative in the US)
+RADIUS_MILES <- 1       # How far around the point to analyse
+
+DEM_FILE     <- "C:/Users/kevin.turnbow/GIS/pitts.tif"
+
+args <- suppressWarnings(as.numeric(commandArgs(trailingOnly = TRUE)))
+if (length(args) >= 1) {
+  LAT <- args[1]
+  LON <- args[2]
+  if (length(args) >= 3) RADIUS_MILES <- args[3]
+  if (anyNA(c(LAT, LON, RADIUS_MILES))) stop("Usage: Rscript deer_tpi_analysis.R <lat> <lon> [radius_miles]")
+}
+if (is.na(LAT) != is.na(LON)) stop("Set both LAT and LON, or leave both NA to use DEM_FILE.")
+
+# =============================================================================
+# 1. LOAD DEM & PROJECT
+# =============================================================================
+USGS_RES_M    <- 3     # Cell size requested from USGS
+EDGE_BUFFER_M <- 250   # Extra ground so broad TPI is reliable out to the radius
+
+# Best available USGS 3DEP elevation (1 m lidar where flown), in metres
+download_3dep <- function(e, epsg) {
+  n   <- round(c(e$xmax - e$xmin, e$ymax - e$ymin) / USGS_RES_M)
+  url <- paste0(
+    "https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage",
+    sprintf("?bbox=%.0f,%.0f,%.0f,%.0f", e$xmin, e$ymin, e$xmax, e$ymax),
+    "&bboxSR=", epsg, "&imageSR=", epsg, sprintf("&size=%d,%d", n[1], n[2]),
+    "&format=tiff&pixelType=F32&interpolation=RSP_BilinearInterpolation&f=image")
+  f <- tempfile(fileext = ".tif")
+  download.file(url, f, mode = "wb", quiet = TRUE)
+  r <- rast(f)
+  crs(r) <- paste0("EPSG:", epsg)
+  r
+}
+
+# Fallback: USGS seamless 1/3 arc-second (~10 m) tiles, named by their NW corner
+download_10m <- function(e, epsg) {
+  ll    <- project(e, from = paste0("EPSG:", epsg), to = "EPSG:4326") |> extend(0.001)
+  tiles <- expand.grid(n = ceiling(ll$ymin):ceiling(ll$ymax),
+                       w = ceiling(-ll$xmax):ceiling(-ll$xmin))
+  id    <- sprintf("n%02dw%03d", as.integer(tiles$n), as.integer(tiles$w))
+  parts <- lapply(paste0("/vsicurl/https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/",
+                         id, "/USGS_13_", id, ".tif"),
+                  function(u) crop(rast(u), ll, snap = "out"))
+  r <- if (length(parts) > 1) do.call(merge, parts) else parts[[1]]
+  # Tiles are NAD83. Treat as WGS84 (1-2 m apart, well under a cell) so this does
+  # not depend on datum-shift grid files being installed.
+  crs(r) <- "EPSG:4326"
+  project(r, rast(e, resolution = 10, crs = paste0("EPSG:", epsg)), method = "bilinear")
+}
+
+check_dem <- function(r) {
+  r <- ifel(r < -1000, NA, r)
+  rng <- global(r, "range", na.rm = TRUE)
+  if (!isTRUE(rng[[2]] > rng[[1]])) stop("no elevation data at this location")
+  r
+}
+
+centre <- NULL
+if (!is.na(LAT)) {
+  if (LON > 0) stop("LON is positive: US longitudes are negative, e.g. -88.1234")
+  if (LAT < 18 || LAT > 72 || LON < -180 || LON > -65) stop("LAT / LON is outside the US. Is the order lat, lon?")
+  if (RADIUS_MILES <= 0 || RADIUS_MILES > 5) stop("RADIUS_MILES must be above 0 and at most 5.")
+
+  radius_m <- RADIUS_MILES * 1609.344
+  epsg     <- 32600 + min(floor((LON + 180) / 6) + 1, 60)   # UTM zone for this longitude
+  centre   <- st_sfc(st_point(c(LON, LAT)), crs = 4326) |> st_transform(epsg)
+  xy       <- unname(round(st_coordinates(centre)[1, ]))
+  half     <- ceiling((radius_m + EDGE_BUFFER_M) / 30) * 30
+  area     <- ext(xy[1] - half, xy[1] + half, xy[2] - half, xy[2] + half)
+
+  cat(sprintf("Downloading USGS elevation: %.5f, %.5f (%.1f mile radius)...\n", LAT, LON, RADIUS_MILES))
+  options(timeout = max(300, getOption("timeout")))
+  try_dem <- function(download) {
+    tryCatch({
+      r <- suppressWarnings(download(area, epsg))
+      check_dem(r)
+    }, error = function(err) NULL)
+  }
+  dem_utm <- try_dem(download_3dep)
+  if (is.null(dem_utm)) {
+    cat("  Detailed USGS data unavailable, trying the 10 m data...\n")
+    dem_utm <- try_dem(download_10m)
+  }
+  if (is.null(dem_utm)) stop("Could not get USGS elevation here. Check LAT / LON and your internet connection.")
+  names(dem_utm) <- "elevation"
+  writeRaster(dem_utm, "dem_download.tif", overwrite = TRUE)
+} else {
+  cat("Loading local DEM...\n")
+  dem     <- rast(DEM_FILE)
+  dem_utm <- project(dem, "EPSG:32616")
+}
 
 cat(sprintf("DEM resolution: %.1f m x %.1f m\n", res(dem_utm)[1], res(dem_utm)[2]))
 
@@ -239,6 +332,12 @@ if (length(pinch_cells) > 0) {
 cat(sprintf("  Found %d pinch points\n", nrow(pinch_pts)))
 
 hunting_features <- bind_rows(saddle_pts, pinch_pts)
+if (!is.null(centre) && nrow(hunting_features) > 0) {
+  # Drop anything in the edge buffer, where TPI is unreliable
+  d <- st_distance(st_transform(hunting_features, st_crs(centre)), centre)
+  hunting_features <- hunting_features[as.numeric(d) <= radius_m, ]
+  cat(sprintf("  %d features within %.1f miles\n", nrow(hunting_features), RADIUS_MILES))
+}
 for (col in c("rise_m", "fall_m", "relief_m", "width_m")) {
   if (!col %in% names(hunting_features)) {
     hunting_features[[col]] <- rep(NA_real_, nrow(hunting_features))
