@@ -183,8 +183,12 @@ SADDLE_SPACING_M    <- 100
 BARRIER_SLOPE       <- 20    # Degrees: steeper ground is treated as a travel barrier
 BARRIER_MIN_AREA_M2 <- 500   # Ignore steep patches smaller than this
 PINCH_MAX_WIDTH_M   <- 80    # Widest gap between barriers that counts as a pinch
+PINCH_MIN_WIDTH_M   <- 20    # Narrower gaps are mostly ravine beds and DEM noise
+PINCH_MIN_SQUEEZE   <- 3     # Ground at BOTH ends must be this many times wider
+PINCH_LOOK_M        <- 150   # How far each way to look for that wider ground
 PINCH_MIN_RUN_M     <- 75    # Travelable ground needed on both ends of the gap
-PINCH_SPACING_M     <- 120
+PINCH_SPACING_M     <- 200
+PINCH_KEEP          <- 10    # Keep only this many of the strongest pinch points
 
 # Keep points in the order given (best first), dropping any within min_dist (m)
 # of a point already kept.
@@ -291,17 +295,23 @@ if (isTRUE(global(barrier, "max", na.rm = TRUE)[[1]] == 1)) {
 
 if (length(pinch_cells) > 0) {
   xy     <- xyFromCell(dem_p, pinch_cells)
-  dists  <- seq(res_p / 2, max(PINCH_MAX_WIDTH_M, PINCH_MIN_RUN_M) + res_p, by = res_p / 2)
+  dists  <- seq(res_p / 2, max(PINCH_MAX_WIDTH_M, PINCH_MIN_RUN_M, PINCH_LOOK_M) + res_p, by = res_p / 2)
   angles <- seq(0, 345, by = 15) * pi / 180
 
   # Distance from each point to the first barrier in each direction (Inf = none),
   # and how far you can travel before hitting a barrier or the edge of the data
-  hit <- run <- matrix(Inf, nrow(xy), length(angles))
+  hit <- run <- opening <- matrix(Inf, nrow(xy), length(angles))
   for (k in seq_along(angles)) {
     v <- sample_ray(barrier, xy, rep(angles[k], nrow(xy)), dists)
     first <- function(m) apply(m, 1, function(b) if (any(b)) dists[which(b)[1]] else Inf)
     hit[, k] <- first(!is.na(v) & v == 1)
     run[, k] <- first(is.na(v) | v == 1)
+
+    # Widest ground reached this way: twice the largest clearance from a barrier
+    clear <- sample_ray(d_barrier, xy, rep(angles[k], nrow(xy)), dists)
+    clear[is.na(clear) | outer(run[, k], dists, "<=") |
+            matrix(dists > PINCH_LOOK_M, nrow(xy), length(dists), byrow = TRUE)] <- 0
+    opening[, k] <- 2 * apply(clear, 1, max)
   }
   hit[run < hit] <- Inf              # left the data before reaching a barrier
 
@@ -310,17 +320,21 @@ if (length(pinch_cells) > 0) {
   axis   <- max.col(-replace(widths, is.infinite(widths), 1e9), ties.method = "first")
   width  <- widths[cbind(seq_along(axis), axis)]
 
-  # Open travel both ways through the gap (within 30 degrees of perpendicular)
-  open_run <- function(centre) {
-    reach <- sapply(-2:2, function(o) run[cbind(seq_along(axis), (centre + o - 1) %% 24 + 1)])
-    apply(matrix(reach, nrow = length(axis)), 1, max)
+  # Best value looking one way through the gap (within 30 degrees of the travel
+  # direction, which is perpendicular to the gap)
+  look_through <- function(m, centre) {
+    v <- sapply(-2:2, function(o) m[cbind(seq_along(axis), (centre + o - 1) %% 24 + 1)])
+    apply(matrix(v, nrow = length(axis)), 1, max)
   }
-  through <- pmin(open_run(axis + 6), open_run(axis + 18))
+  through <- pmin(look_through(run, axis + 6),     look_through(run, axis + 18))
+  ends    <- pmin(look_through(opening, axis + 6), look_through(opening, axis + 18))
 
   cand <- data.frame(x = xy[, 1], y = xy[, 2], feature_type = "pinch_point",
-                     elev = dem_p[pinch_cells][, 1], width_m = width, through = through) |>
-    filter(width_m <= PINCH_MAX_WIDTH_M, through >= PINCH_MIN_RUN_M) |>
-    arrange(width_m) |>              # narrowest gaps win when thinning
+                     elev = dem_p[pinch_cells][, 1], width_m = width,
+                     squeeze = ends / width, through = through) |>
+    filter(width_m >= PINCH_MIN_WIDTH_M, width_m <= PINCH_MAX_WIDTH_M,
+           through >= PINCH_MIN_RUN_M, squeeze >= PINCH_MIN_SQUEEZE) |>
+    arrange(desc(squeeze)) |>        # strongest funnels win when thinning
     select(-through)
 
   if (nrow(cand) > 0) {
@@ -338,11 +352,21 @@ if (!is.null(centre) && nrow(hunting_features) > 0) {
   hunting_features <- hunting_features[as.numeric(d) <= radius_m, ]
   cat(sprintf("  %d features within %.1f miles\n", nrow(hunting_features), RADIUS_MILES))
 }
-for (col in c("rise_m", "fall_m", "relief_m", "width_m")) {
+for (col in c("rise_m", "fall_m", "relief_m", "width_m", "squeeze")) {
   if (!col %in% names(hunting_features)) {
     hunting_features[[col]] <- rep(NA_real_, nrow(hunting_features))
   }
 }
+
+# Rank within each type, 1 = best (points are already in best-first order)
+hunting_features <- hunting_features |>
+  group_by(feature_type) |>
+  mutate(rank = row_number()) |>
+  ungroup() |>
+  filter(feature_type != "pinch_point" | rank <= PINCH_KEEP)
+cat(sprintf("  Keeping %d saddles and %d pinch points\n",
+            sum(hunting_features$feature_type == "saddle"),
+            sum(hunting_features$feature_type == "pinch_point")))
 
 # =============================================================================
 # 5. EXPORT OUTPUTS & MAP GENERATION
@@ -430,12 +454,13 @@ if (nrow(hunting_features) > 0) {
       fillOpacity = 0.85,
       radius      = 6,
       weight      = 1,
-      popup       = ~paste0("<b>", feature_type, "</b><br>Elev: ", round(elev, 1), " m",
+      popup       = ~paste0("<b>", feature_type, " #", rank, "</b><br>Elev: ", round(elev, 1), " m",
                             ifelse(is.na(relief_m), "",
                                    paste0("<br>Ridge rise: ", round(rise_m, 1), " m",
                                           "<br>Side fall: ", round(fall_m, 1), " m")),
                             ifelse(is.na(width_m), "",
-                                   paste0("<br>Gap width: ", round(width_m), " m"))),
+                                   paste0("<br>Gap width: ", round(width_m), " m",
+                                          "<br>Opens to: ", round(squeeze, 1), "x wider both ends"))),
       group       = "Hunting Features"
     ) |>
     addLegend(
