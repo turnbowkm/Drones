@@ -9,11 +9,104 @@ library(leafem)
 library(dplyr)
 
 # =============================================================================
-# 1. LOAD LOCAL DEM & PROJECT
+# SETTINGS: WHERE TO ANALYSE
 # =============================================================================
-cat("Loading local DEM...\n")
-dem <- rast("C:/Users/kevin.turnbow/GIS/pitts.tif")
-dem_utm <- project(dem, "EPSG:32616")
+# Fill in LAT / LON (decimal degrees, US only) to download the elevation from
+# USGS, or leave them NA to use DEM_FILE. From a terminal you can instead run:
+#   Rscript deer_tpi_analysis.R <lat> <lon> [radius_miles]
+LAT          <- NA      # e.g.  38.1234
+LON          <- NA      # e.g. -88.1234   (negative in the US)
+RADIUS_MILES <- 1       # How far around the point to analyse
+
+DEM_FILE     <- "C:/Users/kevin.turnbow/GIS/pitts.tif"
+
+args <- suppressWarnings(as.numeric(commandArgs(trailingOnly = TRUE)))
+if (length(args) >= 1) {
+  LAT <- args[1]
+  LON <- args[2]
+  if (length(args) >= 3) RADIUS_MILES <- args[3]
+  if (anyNA(c(LAT, LON, RADIUS_MILES))) stop("Usage: Rscript deer_tpi_analysis.R <lat> <lon> [radius_miles]")
+}
+if (is.na(LAT) != is.na(LON)) stop("Set both LAT and LON, or leave both NA to use DEM_FILE.")
+
+# =============================================================================
+# 1. LOAD DEM & PROJECT
+# =============================================================================
+USGS_RES_M    <- 3     # Cell size requested from USGS
+EDGE_BUFFER_M <- 250   # Extra ground so broad TPI is reliable out to the radius
+
+# Best available USGS 3DEP elevation (1 m lidar where flown), in metres
+download_3dep <- function(e, epsg) {
+  n   <- round(c(e$xmax - e$xmin, e$ymax - e$ymin) / USGS_RES_M)
+  url <- paste0(
+    "https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage",
+    sprintf("?bbox=%.0f,%.0f,%.0f,%.0f", e$xmin, e$ymin, e$xmax, e$ymax),
+    "&bboxSR=", epsg, "&imageSR=", epsg, sprintf("&size=%d,%d", n[1], n[2]),
+    "&format=tiff&pixelType=F32&interpolation=RSP_BilinearInterpolation&f=image")
+  f <- tempfile(fileext = ".tif")
+  download.file(url, f, mode = "wb", quiet = TRUE)
+  r <- rast(f)
+  crs(r) <- paste0("EPSG:", epsg)
+  r
+}
+
+# Fallback: USGS seamless 1/3 arc-second (~10 m) tiles, named by their NW corner
+download_10m <- function(e, epsg) {
+  ll    <- project(e, from = paste0("EPSG:", epsg), to = "EPSG:4326") |> extend(0.001)
+  tiles <- expand.grid(n = ceiling(ll$ymin):ceiling(ll$ymax),
+                       w = ceiling(-ll$xmax):ceiling(-ll$xmin))
+  id    <- sprintf("n%02dw%03d", as.integer(tiles$n), as.integer(tiles$w))
+  parts <- lapply(paste0("/vsicurl/https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/",
+                         id, "/USGS_13_", id, ".tif"),
+                  function(u) crop(rast(u), ll, snap = "out"))
+  r <- if (length(parts) > 1) do.call(merge, parts) else parts[[1]]
+  # Tiles are NAD83. Treat as WGS84 (1-2 m apart, well under a cell) so this does
+  # not depend on datum-shift grid files being installed.
+  crs(r) <- "EPSG:4326"
+  project(r, rast(e, resolution = 10, crs = paste0("EPSG:", epsg)), method = "bilinear")
+}
+
+check_dem <- function(r) {
+  r <- ifel(r < -1000, NA, r)
+  rng <- global(r, "range", na.rm = TRUE)
+  if (!isTRUE(rng[[2]] > rng[[1]])) stop("no elevation data at this location")
+  r
+}
+
+centre <- NULL
+if (!is.na(LAT)) {
+  if (LON > 0) stop("LON is positive: US longitudes are negative, e.g. -88.1234")
+  if (LAT < 18 || LAT > 72 || LON < -180 || LON > -65) stop("LAT / LON is outside the US. Is the order lat, lon?")
+  if (RADIUS_MILES <= 0 || RADIUS_MILES > 5) stop("RADIUS_MILES must be above 0 and at most 5.")
+
+  radius_m <- RADIUS_MILES * 1609.344
+  epsg     <- 32600 + min(floor((LON + 180) / 6) + 1, 60)   # UTM zone for this longitude
+  centre   <- st_sfc(st_point(c(LON, LAT)), crs = 4326) |> st_transform(epsg)
+  xy       <- unname(round(st_coordinates(centre)[1, ]))
+  half     <- ceiling((radius_m + EDGE_BUFFER_M) / 30) * 30
+  area     <- ext(xy[1] - half, xy[1] + half, xy[2] - half, xy[2] + half)
+
+  cat(sprintf("Downloading USGS elevation: %.5f, %.5f (%.1f mile radius)...\n", LAT, LON, RADIUS_MILES))
+  options(timeout = max(300, getOption("timeout")))
+  try_dem <- function(download) {
+    tryCatch({
+      r <- suppressWarnings(download(area, epsg))
+      check_dem(r)
+    }, error = function(err) NULL)
+  }
+  dem_utm <- try_dem(download_3dep)
+  if (is.null(dem_utm)) {
+    cat("  Detailed USGS data unavailable, trying the 10 m data...\n")
+    dem_utm <- try_dem(download_10m)
+  }
+  if (is.null(dem_utm)) stop("Could not get USGS elevation here. Check LAT / LON and your internet connection.")
+  names(dem_utm) <- "elevation"
+  writeRaster(dem_utm, "dem_download.tif", overwrite = TRUE)
+} else {
+  cat("Loading local DEM...\n")
+  dem     <- rast(DEM_FILE)
+  dem_utm <- project(dem, "EPSG:32616")
+}
 
 cat(sprintf("DEM resolution: %.1f m x %.1f m\n", res(dem_utm)[1], res(dem_utm)[2]))
 
@@ -59,103 +152,221 @@ sd_fine  <- global(tpi_fine,  "sd", na.rm = TRUE)[[1]]
 sd_broad <- global(tpi_broad, "sd", na.rm = TRUE)[[1]]
 slope_threshold <- 5
 
+# Codes follow Weiss (2001) and match lf_labels in the map section:
+#                 fine low   fine mid            fine high
+#   broad low        1          4                    8
+#   broad mid        2          5 (flat) / 6         9
+#   broad high       3          7                   10
 landforms <- ifel(
   tpi_broad < -sd_broad,
-  ifel(tpi_fine < -sd_fine, 1, ifel(tpi_fine > sd_fine, 3, 2)),
+  ifel(tpi_fine < -sd_fine, 1, ifel(tpi_fine > sd_fine, 8, 4)),
   ifel(tpi_broad > sd_broad,
-       ifel(tpi_fine < -sd_fine, 8, ifel(tpi_fine > sd_fine, 10, 9)),
-       ifel(tpi_fine < -sd_fine, 4, ifel(tpi_fine > sd_fine, 7,
+       ifel(tpi_fine < -sd_fine, 3, ifel(tpi_fine > sd_fine, 10, 7)),
+       ifel(tpi_fine < -sd_fine, 2, ifel(tpi_fine > sd_fine, 9,
                                          ifel(slope_r < slope_threshold, 5, 6))))
 )
 names(landforms) <- "landform_class"
 
 # =============================================================================
-# 4. IDENTIFY SADDLES & PINCH POINTS (TIGHTENED)
+# 4. IDENTIFY SADDLES & PINCH POINTS
 # =============================================================================
 cat("Extracting saddle and pinch point candidates...\n")
 
-agg_fact <- round(100 / res(dem_utm)[1])   
-dem_agg  <- aggregate(dem_utm, fact = max(agg_fact, 1))
+# Starting values: tune these against saddles / trails you already know.
+SMOOTH_SIGMA_M      <- 10    # Gaussian smoothing applied before finding saddles
+SADDLE_MAX_SLOPE    <- 1.5   # Degrees, on the smoothed DEM (a saddle centre is flat)
+SADDLE_MIN_TPI      <- 0.5   # Broad TPI: must sit on high ground, not a valley floor
+SADDLE_SEARCH_M     <- 150   # How far to look for the ridge rising / sides falling
+SADDLE_MIN_RELIEF_M <- 1     # Ridge must rise, and sides must fall, at least this much
+SADDLE_SPACING_M    <- 100
 
-thin_points <- function(pts_raw, min_dist) {
-  if (nrow(pts_raw) == 0) return(pts_raw)
-  keep <- rep(FALSE, nrow(pts_raw))
-  keep[1] <- TRUE
-  if (nrow(pts_raw) > 1) {
-    for (i in seq(2, nrow(pts_raw))) {
-      dists <- st_distance(pts_raw[i, ], pts_raw[keep, , drop = FALSE])
-      if (min(dists) > min_dist) keep[i] <- TRUE
-    }
+BARRIER_SLOPE       <- 20    # Degrees: steeper ground is treated as a travel barrier
+BARRIER_MIN_AREA_M2 <- 500   # Ignore steep patches smaller than this
+PINCH_MAX_WIDTH_M   <- 80    # Widest gap between barriers that counts as a pinch
+PINCH_MIN_WIDTH_M   <- 20    # Narrower gaps are mostly ravine beds and DEM noise
+PINCH_MIN_SQUEEZE   <- 3     # Ground at BOTH ends must be this many times wider
+PINCH_LOOK_M        <- 150   # How far each way to look for that wider ground
+PINCH_MIN_RUN_M     <- 75    # Travelable ground needed on both ends of the gap
+PINCH_SPACING_M     <- 200
+PINCH_KEEP          <- 10    # Keep only this many of the strongest pinch points
+
+# Keep points in the order given (best first), dropping any within min_dist (m)
+# of a point already kept.
+thin_points <- function(pts, min_dist) {
+  xy   <- st_coordinates(pts)
+  keep <- integer(0)
+  for (i in seq_len(nrow(xy))) {
+    d <- sqrt((xy[keep, 1] - xy[i, 1])^2 + (xy[keep, 2] - xy[i, 2])^2)
+    if (all(d > min_dist)) keep <- c(keep, i)
   }
-  return(pts_raw[keep, ])
+  pts[keep, ]
 }
 
-# --- SADDLES (Strictly tuned to true ridge depressions) ---
-# A saddle must be locally lower than its immediate surroundings (tpi_fine < 0) 
-# but sitting on an overall macro-elevation high (tpi_broad > 0).
-saddle_mask <- (
-  tpi_fine       > -3.0 &
-  tpi_fine       < -0.5 &   # Must be a local depression relative to immediate neighborhood
-  tpi_broad      > 0.5  &   # Must sit atop the broader ridge network (not a valley floor)
-  tpi_broad      < 4.5  &   # Filters out massive peaks
-  slope_r        > 3    &   # Filters out dead flats
-  slope_r        < 20
-)
-
-saddle_rast <- mask(dem_utm, classify(saddle_mask, cbind(0, NA)))
-saddle_pts_raw <- as.points(saddle_rast, na.rm = TRUE) |> st_as_sf()
-
-if (nrow(saddle_pts_raw) > 0) {
-  saddle_pts_raw$elev <- terra::extract(dem_utm, vect(saddle_pts_raw))[, 2]
-  saddle_pts_raw$cell_id <- cellFromXY(dem_agg, st_coordinates(saddle_pts_raw))
-  
-  saddle_pts_thin <- saddle_pts_raw |>
-    group_by(cell_id) |>
-    slice_min(elev, n = 1, with_ties = FALSE) |>
-    ungroup() |>
-    arrange(elev)
-  
-  # Enforce a wider minimum spacing (100m) to isolate primary ridge crossings
-  saddle_pts <- thin_points(saddle_pts_thin, units::set_units(100, "m")) |> 
-    st_transform(4326)
-  saddle_pts$feature_type <- "saddle"
-  cat(sprintf("  Found %d refined saddle candidates\n", nrow(saddle_pts)))
-} else {
-  saddle_pts <- st_sf(feature_type = character(), elev = numeric(), geometry = st_sfc(), crs = 4326)
+# Sample raster r outward from each point along bearing theta (radians, one per
+# point). Returns a points x distances matrix.
+sample_ray <- function(r, xy, theta, dists) {
+  x <- outer(cos(theta), dists) + xy[, 1]
+  y <- outer(sin(theta), dists) + xy[, 2]
+  matrix(terra::extract(r, cbind(c(x), c(y)))[, 1], nrow = nrow(xy))
 }
 
-# --- PINCH POINTS (Strictly tuned to ridge finger bottlenecks) ---
-pinch_mask <- (
-  tpi_fine       > 1.0  &   # Distinct local spine
-  tpi_fine       > tpi_broad & # Strongly elevated above broad context
-  slope_r        > 6    &   # Confined side-slopes
-  slope_r        < 20       
-)
-pinch_rast <- mask(dem_utm, classify(pinch_mask, cbind(0, NA)))
-pinch_pts_raw <- as.points(pinch_rast, na.rm = TRUE) |> st_as_sf()
-
-if (nrow(pinch_pts_raw) > 0) {
-  pinch_pts_raw$elev <- terra::extract(dem_utm, vect(pinch_pts_raw))[, 2]
-  pinch_pts_raw$cell_id <- cellFromXY(dem_agg, st_coordinates(pinch_pts_raw))
-  
-  pinch_pts_thin <- pinch_pts_raw |>
-    group_by(cell_id) |>
-    slice_max(elev, n = 1, with_ties = FALSE) |>
-    ungroup() |>
-    arrange(desc(elev))
-  
-  pinch_pts <- thin_points(pinch_pts_thin, units::set_units(120, "m")) |> 
-    st_transform(4326)
-  pinch_pts$feature_type <- "pinch_point"
-  cat(sprintf("  Found %d refined pinch point candidates\n", nrow(pinch_pts)))
-} else {
-  pinch_pts <- st_sf(feature_type = character(), elev = numeric(), geometry = st_sfc(), crs = 4326)
+empty_features <- function() {
+  st_sf(feature_type = character(), elev = numeric(),
+        geometry = st_sfc(crs = crs(dem_utm))) |> st_transform(4326)
 }
 
-hunting_features <- bind_rows(
-  saddle_pts |> select(feature_type, elev),
-  pinch_pts  |> select(feature_type, elev)
-)
+# --- SADDLES ---
+# At the centre of a saddle the ground is flat, curving up along the ridge and
+# down off both sides. Look for near-zero slope with opposite curvatures
+# (negative Hessian determinant) on a smoothed DEM.
+dem_s <- focal(dem_utm, w = focalMat(dem_utm, max(SMOOTH_SIGMA_M, res_m), "Gauss"),
+               fun = "sum")
+slope_s <- terrain(dem_s, v = "slope", unit = "degrees")
+
+zxx <- focal(dem_s, w = matrix(c(0,0,0, 1,-2,1, 0,0,0), 3, byrow = TRUE) / res_m^2, fun = "sum")
+zyy <- focal(dem_s, w = matrix(c(0,1,0, 0,-2,0, 0,1,0), 3, byrow = TRUE) / res_m^2, fun = "sum")
+zxy <- focal(dem_s, w = matrix(c(-1,0,1, 0,0,0, 1,0,-1), 3, byrow = TRUE) / (4 * res_m^2), fun = "sum")
+
+# One candidate per flat spot: the cell with the lowest slope within ~15 m
+slope_min   <- focal(slope_s, w = to_odd_cells(15, res_m), fun = "min", na.rm = TRUE)
+saddle_mask <- slope_s < SADDLE_MAX_SLOPE &
+  (zxx * zyy - zxy^2) < -1e-8 &
+  tpi_broad > SADDLE_MIN_TPI &
+  slope_s <= slope_min
+
+saddle_cells <- cells(saddle_mask, 1)[[1]]
+saddle_pts   <- empty_features()
+
+if (length(saddle_cells) > 0) {
+  xy <- xyFromCell(dem_utm, saddle_cells)
+  z  <- dem_s[saddle_cells][, 1]
+
+  # Direction of strongest upward curvature = the ridge line through the saddle
+  ridge_dir <- 0.5 * atan2(2 * zxy[saddle_cells][, 1],
+                           zxx[saddle_cells][, 1] - zyy[saddle_cells][, 1])
+  dists   <- seq(res_m, SADDLE_SEARCH_M, by = max(res_m, 5))
+  offsets <- c(-30, -15, 0, 15, 30) * pi / 180   # allow for a curving ridge
+
+  # Highest rise / deepest fall relative to the saddle, looking one way
+  look <- function(dir, sgn) {
+    vals <- lapply(offsets, function(o) sgn * (sample_ray(dem_s, xy, dir + o, dists) - z))
+    v <- do.call(cbind, vals)
+    v[is.na(v)] <- -Inf
+    apply(v, 1, max)
+  }
+  rise <- pmin(look(ridge_dir, 1),           look(ridge_dir + pi, 1))
+  fall <- pmin(look(ridge_dir + pi / 2, -1), look(ridge_dir - pi / 2, -1))
+
+  cand <- data.frame(x = xy[, 1], y = xy[, 2], feature_type = "saddle",
+                     elev = dem_utm[saddle_cells][, 1],
+                     rise_m = rise, fall_m = fall, relief_m = pmin(rise, fall)) |>
+    filter(relief_m >= SADDLE_MIN_RELIEF_M) |>
+    arrange(desc(relief_m))          # best-defined saddles win when thinning
+
+  if (nrow(cand) > 0) {
+    saddle_pts <- st_as_sf(cand, coords = c("x", "y"), crs = crs(dem_utm)) |>
+      thin_points(SADDLE_SPACING_M) |>
+      st_transform(4326)
+  }
+}
+cat(sprintf("  Found %d saddles\n", nrow(saddle_pts)))
+
+# --- PINCH POINTS ---
+# Narrow gaps of travelable ground squeezed between steep slopes. This is terrain
+# only: water, field edges and timber lines are not in the DEM. Worked at ~5 m.
+dem_p <- aggregate(dem_utm, fact = max(round(5 / res_m), 1), na.rm = TRUE)
+res_p <- res(dem_p)[1]
+
+barrier <- terrain(dem_p, v = "slope", unit = "degrees") >= BARRIER_SLOPE
+steep   <- patches(ifel(barrier, 1, NA), directions = 8)
+steep_n <- freq(steep)
+small   <- steep_n$value[steep_n$count * res_p^2 < BARRIER_MIN_AREA_M2]
+if (length(small) > 0) barrier[steep %in% small] <- 0
+
+pinch_pts   <- empty_features()
+pinch_cells <- integer(0)
+if (isTRUE(global(barrier, "max", na.rm = TRUE)[[1]] == 1)) {
+  # Candidates: mid-gap cells (locally farthest from a barrier) close to one
+  d_barrier   <- mask(distance(ifel(barrier == 1, 1, NA)), barrier)
+  d_max       <- focal(d_barrier, w = 3, fun = "max", na.rm = TRUE)
+  pinch_cells <- cells(d_barrier > 0 & d_barrier <= PINCH_MAX_WIDTH_M / 2 + res_p &
+                         d_barrier >= d_max - res_p / 2, 1)[[1]]
+}
+
+if (length(pinch_cells) > 0) {
+  xy     <- xyFromCell(dem_p, pinch_cells)
+  dists  <- seq(res_p / 2, max(PINCH_MAX_WIDTH_M, PINCH_MIN_RUN_M, PINCH_LOOK_M) + res_p, by = res_p / 2)
+  angles <- seq(0, 345, by = 15) * pi / 180
+
+  # Distance from each point to the first barrier in each direction (Inf = none),
+  # and how far you can travel before hitting a barrier or the edge of the data
+  hit <- run <- opening <- matrix(Inf, nrow(xy), length(angles))
+  for (k in seq_along(angles)) {
+    v <- sample_ray(barrier, xy, rep(angles[k], nrow(xy)), dists)
+    first <- function(m) apply(m, 1, function(b) if (any(b)) dists[which(b)[1]] else Inf)
+    hit[, k] <- first(!is.na(v) & v == 1)
+    run[, k] <- first(is.na(v) | v == 1)
+
+    # Widest ground reached this way: twice the largest clearance from a barrier
+    clear <- sample_ray(d_barrier, xy, rep(angles[k], nrow(xy)), dists)
+    clear[is.na(clear) | outer(run[, k], dists, "<=") |
+            matrix(dists > PINCH_LOOK_M, nrow(xy), length(dists), byrow = TRUE)] <- 0
+    opening[, k] <- 2 * apply(clear, 1, max)
+  }
+  hit[run < hit] <- Inf              # left the data before reaching a barrier
+
+  # Width = shortest barrier-to-barrier line through the point
+  widths <- hit[, 1:12] + hit[, 13:24]
+  axis   <- max.col(-replace(widths, is.infinite(widths), 1e9), ties.method = "first")
+  width  <- widths[cbind(seq_along(axis), axis)]
+
+  # Best value looking one way through the gap (within 30 degrees of the travel
+  # direction, which is perpendicular to the gap)
+  look_through <- function(m, centre) {
+    v <- sapply(-2:2, function(o) m[cbind(seq_along(axis), (centre + o - 1) %% 24 + 1)])
+    apply(matrix(v, nrow = length(axis)), 1, max)
+  }
+  through <- pmin(look_through(run, axis + 6),     look_through(run, axis + 18))
+  ends    <- pmin(look_through(opening, axis + 6), look_through(opening, axis + 18))
+
+  cand <- data.frame(x = xy[, 1], y = xy[, 2], feature_type = "pinch_point",
+                     elev = dem_p[pinch_cells][, 1], width_m = width,
+                     squeeze = ends / width, through = through) |>
+    filter(width_m >= PINCH_MIN_WIDTH_M, width_m <= PINCH_MAX_WIDTH_M,
+           through >= PINCH_MIN_RUN_M, squeeze >= PINCH_MIN_SQUEEZE) |>
+    arrange(desc(squeeze)) |>        # strongest funnels win when thinning
+    select(-through)
+
+  if (nrow(cand) > 0) {
+    pinch_pts <- st_as_sf(cand, coords = c("x", "y"), crs = crs(dem_utm)) |>
+      thin_points(PINCH_SPACING_M) |>
+      st_transform(4326)
+  }
+}
+cat(sprintf("  Found %d pinch points\n", nrow(pinch_pts)))
+
+hunting_features <- bind_rows(saddle_pts, pinch_pts)
+if (!is.null(centre) && nrow(hunting_features) > 0) {
+  # Drop anything in the edge buffer, where TPI is unreliable
+  d <- st_distance(st_transform(hunting_features, st_crs(centre)), centre)
+  hunting_features <- hunting_features[as.numeric(d) <= radius_m, ]
+  cat(sprintf("  %d features within %.1f miles\n", nrow(hunting_features), RADIUS_MILES))
+}
+for (col in c("rise_m", "fall_m", "relief_m", "width_m", "squeeze")) {
+  if (!col %in% names(hunting_features)) {
+    hunting_features[[col]] <- rep(NA_real_, nrow(hunting_features))
+  }
+}
+
+# Rank within each type, 1 = best (points are already in best-first order)
+hunting_features <- hunting_features |>
+  group_by(feature_type) |>
+  mutate(rank = row_number()) |>
+  ungroup() |>
+  filter(feature_type != "pinch_point" | rank <= PINCH_KEEP)
+cat(sprintf("  Keeping %d saddles and %d pinch points\n",
+            sum(hunting_features$feature_type == "saddle"),
+            sum(hunting_features$feature_type == "pinch_point")))
 
 # =============================================================================
 # 5. EXPORT OUTPUTS & MAP GENERATION
@@ -163,6 +374,8 @@ hunting_features <- bind_rows(
 cat("Writing outputs...\n")
 if(nrow(hunting_features) > 0) {
   st_write(hunting_features, "hunting_features.shp", delete_dsn = TRUE, quiet = TRUE)
+} else {
+  cat("  No features found: any existing hunting_features.shp is from an earlier run\n")
 }
 writeRaster(tpi_fine,   "tpi_fine.tif",   overwrite = TRUE)
 writeRaster(tpi_broad,  "tpi_broad.tif",  overwrite = TRUE)
@@ -241,7 +454,13 @@ if (nrow(hunting_features) > 0) {
       fillOpacity = 0.85,
       radius      = 6,
       weight      = 1,
-      popup       = ~paste0("<b>", feature_type, "</b><br>Elev: ", round(elev, 1), " m"),
+      popup       = ~paste0("<b>", feature_type, " #", rank, "</b><br>Elev: ", round(elev, 1), " m",
+                            ifelse(is.na(relief_m), "",
+                                   paste0("<br>Ridge rise: ", round(rise_m, 1), " m",
+                                          "<br>Side fall: ", round(fall_m, 1), " m")),
+                            ifelse(is.na(width_m), "",
+                                   paste0("<br>Gap width: ", round(width_m), " m",
+                                          "<br>Opens to: ", round(squeeze, 1), "x wider both ends"))),
       group       = "Hunting Features"
     ) |>
     addLegend(
